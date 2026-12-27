@@ -360,6 +360,13 @@ fn spawn_logged(mut cmd: Command, log: &Path) -> std::io::Result<Child> {
     cmd.stdout(file.try_clone()?).stderr(file);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // A program that was only just written may still be "busy" for a moment.
+    for _ in 0..50 {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(20)),
+            result => return result,
+        }
+    }
     cmd.spawn()
 }
 

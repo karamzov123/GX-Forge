@@ -129,17 +129,17 @@ rejoins it at a merge.
 
 The lap does not have to be finished to be driven.
 
-- **Split** (C in TRACK/OPEN, or right-click → Split here): the road gets
+- **Split** (K, or right-click → Split here): the road gets
   two ends that still touch. Nothing is removed.
 - **Draw road** (N): click points on the ground for a new road; a first
   click on a road end continues that road. Enter finishes.
 - **Join**: drag one end onto another.
-- **Connect** (K in OPEN): generates a short road from the selected end to
+- **Connect** (J): generates a short road from the selected end to
   the nearest other end, leaving and arriving along both headings.
 - **Close** (O): joins the lap road's two ends.
-- **Whole road** (R in OPEN, or click a free road's body): move and turn it
+- **Whole road** (click a free road's body): move and turn it
   as one thing; **Insert** makes it part of the lap where it lies.
-- `.` and `,` in OPEN mode walk from road end to road end.
+- `.` and `,` walk from road end to road end.
 
 **Gaps.** A gap is a stretch with no road; machines must jump it.
 

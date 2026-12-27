@@ -1206,7 +1206,7 @@ impl TrackTab {
         // Every right-click menu leads into Texture mode (left again by an F key).
         if self.mode != super::commands::Mode::Texture {
             ui.separator();
-            if ui.button("Texture mode  (F6)").on_hover_text("Designs: how roads are drawn — their meshes, textures and where each is used. F1 to F5 leave it").clicked() {
+            if ui.button("Texture mode  (F4)").on_hover_text("Designs: how roads are drawn — their meshes, textures and where each is used. F1 to F5 leave it").clicked() {
                 self.set_mode(super::commands::Mode::Texture);
                 result = Some(Ok(()));
             }

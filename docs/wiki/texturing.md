@@ -1,6 +1,6 @@
 # Texturing
 
-All texturing happens in **Texture mode** (F6, or "Texture mode" in any
+All texturing happens in **Texture mode** (F4, or "Texture mode" in any
 right-click menu; only an F key leaves it). In this mode the 3D view draws
 the lap road with its real textures, and Inspect becomes the designer.
 

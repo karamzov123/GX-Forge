@@ -380,7 +380,7 @@ impl TrackTab {
     pub(super) fn sections_tab(&mut self, ui: &mut egui::Ui) {
         if self.mode != super::commands::Mode::Texture {
             ui.weak("What the road is drawn with, section by section. Sections are picked and marked in the 3D view in Texture mode.");
-            if ui.button("Texture mode (F6)").clicked() {
+            if ui.button("Texture mode (F4)").clicked() {
                 self.set_mode(super::commands::Mode::Texture);
             }
             ui.add_space(4.0);
