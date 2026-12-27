@@ -2,104 +2,118 @@
 
 # GX Forge
 
-**A track editor for F-Zero GX: draw a course, dress it, race it.**
+**A complete track editor for F-Zero GX.**
 
 [![Build](https://github.com/karamzov123/GX-Forge/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/karamzov123/GX-Forge/actions/workflows/build.yml)
-[![Release](https://img.shields.io/github/v/release/karamzov123/GX-Forge?include_prereleases&label=download&color=e60033)](https://github.com/karamzov123/GX-Forge/releases)
-![Windows and Linux](https://img.shields.io/badge/runs%20on-Windows%20%7C%20Linux-2b6cb0)
+[![Release](https://img.shields.io/github/v/release/karamzov123/GX-Forge?include_prereleases&label=release&color=e60033)](https://github.com/karamzov123/GX-Forge/releases)
+![Windows and Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-2b6cb0)
+[![License: CC0 1.0](https://img.shields.io/badge/license-CC0%201.0-lightgrey)](LICENSE)
 
-[Download](https://github.com/karamzov123/GX-Forge/releases) · [Guide](#guide) · [Full manual](docs/wiki/README.md) · [Build it yourself](#build-it-yourself)
+[Download](https://github.com/karamzov123/GX-Forge/releases) · [Documentation](docs/wiki/README.md) · [Commands and keys](docs/wiki/commands.md) · [Report an issue](https://github.com/karamzov123/GX-Forge/issues)
 
-<img src="docs/pictures/editor.jpg" width="100%" alt="GX Forge with a track open: settings on the left, the 3D view, and the lap as a timeline below">
+<img src="docs/pictures/editor.jpg" width="100%" alt="GX Forge: course settings, the 3D viewport and the lap timeline">
 
 </div>
 
-## What it does
+GX Forge covers the full course-building workflow in one application: road geometry, track surfaces, scenery, texturing, atmosphere and AI racing lines. It generates native game data, including collision, checkpoints and the minimap, and launches the finished course directly in the game.
 
-- **Roads:** draw in 3D with banks, hills, tunnels, pipes, open edges, gaps and splits, or start from one of the game's own roads
-- **Pads and surfaces:** boost, recovery, jump, ice, dirt, damage
-- **Scenery and textures:** everything on your disc, or your own `.glb` and `.png` files
-- **Sky, fog, rain and lighting**, with ready-made moods
-- **Rivals:** racing lines made for your track, and a simulated race inside the editor
-- **Checks:** tells you what the game will object to before you build
-- **One button** from the editor to the starting grid
-- **Sharing:** a `.fzcourse` file with your track and none of the game's data
+## Editing modes
 
-> [!IMPORTANT]
-> You need your own USA disc (`GFZE01`) as a plain `.iso`. No game data is included here.
+Each mode has its own tools, shortcuts and panel layout. The editor switches to the right mode as you select items, and every command remains available throughout.
 
-## Guide
+| Mode | Key | Purpose |
+|---|---|---|
+| **Track** | `F1` | Road geometry: control points, banking, branches, gaps, tubes and rails |
+| **Surface** | `F2` | Boost pads, recovery strips, jump plates, ice, dirt and damage zones |
+| **Decorate** | `F3` | Scenery placement, from the game's own models or custom assets |
+| **Texture** | `F4` | Road designs, painted areas, materials and color adjustment |
+| **Studio** | `F6` | Animation, atmosphere, lighting, trigger zones and course rules |
 
-### 1. Set up
+## Road construction
 
-[Download](https://github.com/karamzov123/GX-Forge/releases) and unpack GX Forge, then start `gx-editor`. In **File → Paths…**, choose your disc and the game to test in: one made with [FZGX-Native](https://github.com/karamzov123/FZGX-Native), or Dolphin.
+<img src="docs/pictures/road.jpg" align="right" width="46%" alt="A selected control point with its movement and banking handles">
 
-### 2. Start a track
+- Spline-based roads with full control of elevation and banking, including inverted sections
+- Pipes, cylinders and tunnels
+- Branching routes, each with its own pads, rails and geometry
+- Gaps, open edges and shaped cross-sections: bowls, humps, valleys and banked sides
+- Parametric turns, hairpins, chicanes, S-bends, hills and helixes, previewed before they are applied
+- Road sections imported from the original courses, with their original appearance
 
-Pick a starting shape on the first page, or **File → New track project…**.
+<br clear="right">
 
-<img src="docs/pictures/start.jpg" width="75%" alt="The first page, with three starting shapes">
+## Scenery and texturing
 
-### 3. Shape the road (F1)
+<img src="docs/pictures/decorate.jpg" align="right" width="46%" alt="The model library and preview in Decorate mode">
 
-Click a white point, then drag it or its arrows; the road follows. The toolbar draws new roads and branches, splits the road and opens gaps. **Shapes** adds ready-made turns, hills and helixes.
+- A searchable library of models and textures from every course on your disc
+- Custom `.glb` models and `.png` textures
+- Stamp, align, randomize and array tools for placing objects along the road
+- Reusable road designs with individually editable surfaces, trim, walls and lane markings
+- Non-destructive hue, saturation, brightness, contrast and tint adjustment
 
-<img src="docs/pictures/road.jpg" width="75%" alt="A selected point with its arrows; the orange road is a branch">
+<br clear="right">
 
-### 4. Add pads and surfaces (F2)
+## Atmosphere and animation
 
-Click the road where you want one, then choose it in the toolbar. The list on the right shows everything on the track.
+<img src="docs/pictures/studio.jpg" align="right" width="46%" alt="World and Atmosphere in the Studio">
 
-<img src="docs/pictures/pads.jpg" width="75%" alt="Boost pads and an ice patch on the road, with the list of items beside it">
+- Eleven venue skies, or a custom panorama and skyline
+- Fog, rain, snow, dust and embers, with presets as a starting point
+- Separate lighting for the course and the machines
+- Keyframed objects and moving platforms
+- Spotlights, lens flares, trigger zones and hazards
 
-### 5. Decorate (F3)
+<br clear="right">
 
-Open **Assets**, find a model from any of the game's courses, and drag it into the view. Your own `.glb` files work the same way.
+## Navigation and control
 
-<img src="docs/pictures/decorate.jpg" width="75%" alt="The model library with a preview, beside the track">
+GX Forge is designed for fast, precise work on courses thousands of units long.
 
-### 6. Give it a look (F4)
+- **Camera:** orbit, pan and zoom, or fly freely with `W` `A` `S` `D` at adjustable speed. Frame a selection, switch to a top view, or recall up to nine saved viewpoints.
+- **Direct manipulation:** move, raise, bank, rotate and duplicate in the viewport. Work planes extend the same controls to vertical surfaces.
+- **Timeline:** the entire lap laid out flat, with a lane for each type of item. Select, trim, copy and rearrange as in a video editor.
+- **Command palette:** press `;` to find and run any command by name.
+- **Precision:** snapping, numeric fields, distance markers and live coordinates.
+- **Safe editing:** full undo history, autosave and recovery.
+- **Customization:** reassignable shortcuts and a separate panel arrangement for each mode.
 
-Drag a texture onto the road or a barrier, or take the whole look of a road from one of the game's courses.
+## Testing and distribution
 
-<img src="docs/pictures/texture.jpg" width="75%" alt="Texture mode, with the textures of the game's courses">
+<img src="docs/pictures/race.jpg" align="right" width="40%" alt="A GX Forge course running in the game">
 
-### 7. Set the mood (F6)
+- **Validation** identifies problems that would prevent a build and flags risky geometry as you work.
+- **Drive-through and simulation** preview the lap and a five-machine race inside the editor.
+- **Build & Test** places you on the starting grid in [FZGX-Native](https://github.com/karamzov123/FZGX-Native) or Dolphin, with up to 29 rivals.
+- **AI racing lines** are generated for each course and can be edited.
+- **Export** produces a mod folder, a disc image, or a `.fzcourse` package that contains no game data and can be shared freely.
 
-The Studio holds the sky, fog, rain, lighting, moving objects and course rules.
+<br clear="right">
 
-<img src="docs/pictures/studio.jpg" width="75%" alt="World and Atmosphere in the Studio">
+## Requirements
 
-### 8. Try it, then race it
+- Windows or Linux, 64-bit
+- An F-Zero GX disc image, USA version (`GFZE01`), in `.iso` format. No game data is included with GX Forge.
+- For testing: a game built with [FZGX-Native](https://github.com/karamzov123/FZGX-Native), or [Dolphin](https://dolphin-emu.org)
 
-**Sim** runs a quick race in the editor. **▶ Build & Test** builds the track and puts you on its grid in the real game.
+To begin, download the [latest release](https://github.com/karamzov123/GX-Forge/releases), start `gx-editor`, and select your disc image and game under **File → Paths…**. The [documentation](docs/wiki/getting-started.md) covers creating a first track.
 
-<img src="docs/pictures/sim.jpg" width="49%" alt="A simulated race in the editor"> <img src="docs/pictures/race.jpg" width="41%" alt="A track made with GX Forge, in the game">
+## Status
 
-### 9. Share it
+GX Forge is in prerelease. The Windows version has been tested under Wine but not yet on Windows itself, and courses have not been verified on GameCube hardware. Each custom course replaces one of the original course slots.
 
-**Build…**, then **Course Pack**, makes a `.fzcourse` file. Never share a track's `template` or `builds` folder: they hold data of the game.
+A track's `template` and `builds` folders contain data from your disc and must not be distributed. Share the `.fzcourse` package instead.
 
-**Handy keys:** `Ctrl+S` save · `Ctrl+Z` undo · `;` find any command · `F5` Build & Test · [all keys](docs/wiki/commands.md)
-
-The [full manual](docs/wiki/README.md) explains every part.
-
-## Good to know
-
-- This is a prerelease: please [report](https://github.com/karamzov123/GX-Forge/issues) what goes wrong.
-- The Windows version was tested under Wine, not yet on a Windows PC. Tracks were not tried on a real GameCube.
-- Each track takes the place of one of the game's courses. Only the USA version of the game is supported.
-
-## Build it yourself
+## Building from source
 
 ```bash
-cargo build --release      # target/release/gx-editor and target/release/gx
+cargo build --release
 ```
 
-Rust 1.88 or newer. There is also a [command line](docs/wiki/cli.md), and a page on [how it works](docs/wiki/how-it-works.md).
+Requires Rust 1.88 or later. The executables `gx-editor` and `gx`, the [command-line tool](docs/wiki/cli.md), are written to `target/release`. The internals are described in [How it works](docs/wiki/how-it-works.md).
 
-## Thanks
+## Credits
 
-What is known about the game's formats comes from the [F-Zero GX decompilation](https://github.com/karamzov123/fzero-gx-decomp), rayanht/fzgx (CC0; the LZ and `line__` code are ports of its tools) and gfz-documentation. No code of other track editors was used. Much of this program was written with AI coding assistants under human direction and testing.
+Format research draws on the [F-Zero GX decompilation](https://github.com/karamzov123/fzero-gx-decomp), rayanht/fzgx (CC0; the LZ and `line__` implementations are ported from its tools) and gfz-documentation. GX Forge is an independent implementation and contains no code from other track editors. It was developed with AI coding assistance under human direction and testing.
 
-[CC0 1.0](LICENSE). F-Zero is a trademark of Nintendo, which has nothing to do with this project.
+Released under [CC0 1.0](LICENSE). F-Zero is a trademark of Nintendo. This project is not affiliated with or endorsed by Nintendo.
