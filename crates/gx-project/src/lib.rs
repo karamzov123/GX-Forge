@@ -1827,7 +1827,8 @@ fn publish_directory_noreplace(source: &Path, destination: &Path) -> io::Result<
             "destination exists",
         ));
     }
-    fs::rename(source, destination)
+    // Windows calls a taken name "access denied".
+    fs::rename(source, destination).map_err(|e| if destination.exists() { io::ErrorKind::AlreadyExists.into() } else { e })
 }
 
 fn io_err(path: &Path, source: io::Error) -> ProjectError {

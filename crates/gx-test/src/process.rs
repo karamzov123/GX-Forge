@@ -75,7 +75,8 @@ impl GuestMemory for ProcessMemory {
     }
 }
 
-#[cfg(test)]
+// `/proc` is Linux's.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

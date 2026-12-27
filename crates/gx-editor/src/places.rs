@@ -55,6 +55,10 @@ pub fn list_dir(dir: &Path) -> Result<(Vec<Entry>, usize), String> {
 /// where it is when inside `root`, else a copy in `root/assets/`.
 pub fn copy_in(root: &Path, file: &Path) -> Result<String, String> {
     let relative = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    // Something in the track folder that leads out of it is not the track's.
+    if file.starts_with(root) {
+        gx_project::no_links(root, file)?;
+    }
     let root_abs = root.canonicalize().map_err(|e| e.to_string())?;
     let file_abs = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
     if let Ok(inside) = file_abs.strip_prefix(&root_abs) {
@@ -153,22 +157,27 @@ mod tests {
         assert_eq!(std::fs::read(track.path().join("assets/rock.glb")).unwrap(), b"one", "never overwritten");
     }
 
+    /// A full path on every system.
+    fn full(path: &str) -> PathBuf {
+        PathBuf::from(if cfg!(windows) { format!("C:{path}") } else { path.to_owned() })
+    }
+
     #[test]
     fn places_persist_in_egui_memory() {
         let ctx = egui::Context::default();
         assert!(places(&ctx).is_empty());
-        set_places(&ctx, &[PathBuf::from("/music/samples"), PathBuf::from("/art")]);
-        assert_eq!(places(&ctx), vec![PathBuf::from("/music/samples"), PathBuf::from("/art")]);
+        set_places(&ctx, &[full("/music/samples"), full("/art")]);
+        assert_eq!(places(&ctx), vec![full("/music/samples"), full("/art")]);
     }
 
     #[test]
     fn places_survive_a_save_and_restore_of_egui_memory() {
         let ctx = egui::Context::default();
-        set_places(&ctx, &[PathBuf::from("/music/samples")]);
+        set_places(&ctx, &[full("/music/samples")]);
         let saved = ctx.memory(serde_json::to_string).unwrap();
         let restored = egui::Context::default();
         restored.memory_mut(|m| *m = serde_json::from_str(&saved).unwrap());
-        assert_eq!(places(&restored), vec![PathBuf::from("/music/samples")]);
+        assert_eq!(places(&restored), vec![full("/music/samples")]);
     }
 
     #[test]
@@ -184,8 +193,8 @@ mod tests {
         }
         assert_eq!(normalize_place("."), Some(std::path::absolute(&cwd).unwrap()));
         let ctx = egui::Context::default();
-        ctx.data_mut(|d| d.insert_persisted(egui::Id::new(PLACES_ID), vec!["relative/art".to_string(), "/abs".to_string()]));
-        assert_eq!(places(&ctx), vec![PathBuf::from("/abs")], "a relative stored place is ignored");
+        ctx.data_mut(|d| d.insert_persisted(egui::Id::new(PLACES_ID), vec!["relative/art".to_string(), full("/abs").display().to_string()]));
+        assert_eq!(places(&ctx), vec![full("/abs")], "a relative stored place is ignored");
     }
 
     #[test]

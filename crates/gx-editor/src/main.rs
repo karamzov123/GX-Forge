@@ -2960,7 +2960,7 @@ mod tests {
                 "--course",
                 "7",
                 "--expect-coli",
-                "/tmp/project/coli.bin",
+                &std::path::Path::new("/tmp/project").join("coli.bin").display().to_string(),
                 "--dump-mem1",
                 "/tmp/mem1.bin",
             ]
@@ -2975,7 +2975,7 @@ mod tests {
                 "--course",
                 "7",
                 "--expect-coli",
-                "/tmp/project/coli.bin",
+                &std::path::Path::new("/tmp/project").join("coli.bin").display().to_string(),
             ]
         );
     }
