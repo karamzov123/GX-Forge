@@ -685,7 +685,7 @@ fn build_generated_track_reproduces_the_accepted_slot9_build() -> TestResult {
     // width through the map camera (was 8 pixels to each side; 27aeed6a…),
     // accepted in race g8. Since 2026-12-27 pictures no model uses are left
     // out, and ten COLI values differ by rounding (under 1e-14).
-    assert_eq!(asset("stage/st01.tpl.lz"), "ae1bafb5691782bc55781f9aca59027a7348979094269332e6c8b419d47a16da");
+    assert_eq!(asset("stage/st01.tpl.lz"), "953b601a1c34b80c8472e363c193eff3b486440173e2e06c1198c4ddf8cddf1b");
     assert_eq!(asset("stage/selst01.gma.lz"), "f1214777d953ec0b63a9f236d5e445ffd9015d812812dad901673a63288f8137");
     Ok(())
 }

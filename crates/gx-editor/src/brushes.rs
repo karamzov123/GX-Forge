@@ -109,7 +109,7 @@ impl TrackTab {
         match tex {
             TextureRef::Png(p) => {
                 // One outside the folder is no picture: the folder itself.
-                TextureDrag::Png(gx_project::own_file(self.workspace.root(), p).unwrap_or_else(|| self.workspace.root().to_path_buf()))
+                TextureDrag::Png(gx_project::find_own(self.workspace.root(), p).unwrap_or_else(|_| self.workspace.root().to_path_buf()))
             }
             TextureRef::Retail { stage, texture } => TextureDrag::Retail { stage: *stage, texture: *texture },
         }

@@ -370,7 +370,7 @@ fn path_field(ui: &mut egui::Ui, id: &str, current: &str, hint: &str) -> Option<
 
 /// Whether the asset at `path` (relative to `root`) exists, for the panel.
 fn asset_status(root: &std::path::Path, path: &str) -> egui::RichText {
-    let Some(full) = gx_project::own_file(root, path) else {
+    let Ok(full) = gx_project::find_own(root, path) else {
         return egui::RichText::new("not in the track folder").color(egui::Color32::from_rgb(230, 80, 80));
     };
     match std::fs::metadata(&full) {

@@ -290,6 +290,8 @@ const THUMB: usize = 64;
 
 pub struct AssetLibrary {
     root: PathBuf,
+    /// The person's own folders: models in them may be shown by a full path.
+    places: Vec<PathBuf>,
     iso: PathBuf,
     search: String,
     stages: HashMap<u8, Arc<(StageFiles, Vec<CatalogModel>)>>,
@@ -548,6 +550,7 @@ impl AssetLibrary {
         let (tx, rx) = channel();
         Self {
             root,
+            places: Vec::new(),
             iso,
             search: String::new(),
             stages: HashMap::new(),
@@ -814,6 +817,17 @@ impl AssetLibrary {
         }
     }
 
+    /// The file of a model: one of the track's own, or one in the person's
+    /// places (a track that names such a path itself gets nothing else).
+    fn model_file(&self, path: &str) -> Result<PathBuf, String> {
+        let full = std::path::Path::new(path);
+        let up = full.components().any(|c| c == std::path::Component::ParentDir);
+        if full.is_absolute() && !up && self.places.iter().any(|place| full.starts_with(place)) {
+            return Ok(full.to_path_buf());
+        }
+        gx_project::find_own(&self.root, path)
+    }
+
     /// The preview mesh of `asset`, loading it if needed.
     pub fn mesh(&mut self, asset: &Asset) -> Option<Mesh> {
         if let Some(mesh) = self.meshes.get(asset) {
@@ -858,8 +872,15 @@ impl AssetLibrary {
                 });
             }
             Asset::Glb(path) => {
+                let file = match self.model_file(path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        self.mesh_errors.insert(asset.clone(), error);
+                        return None;
+                    }
+                };
                 self.mesh_loading.insert(asset.clone());
-                let (tx, asset, file) = (self.tx.clone(), asset.clone(), self.root.join(path));
+                let (tx, asset) = (self.tx.clone(), asset.clone());
                 std::thread::spawn(move || {
                     let result = std::fs::metadata(&file)
                         .map_err(|e| e.to_string())
@@ -881,6 +902,11 @@ impl AssetLibrary {
     /// time (decoded and shrunk there).
     pub fn thumb(&mut self, entry: &Entry) -> Option<&Result<egui::TextureHandle, String>> {
         let key = (entry.path.clone(), entry.modified);
+        if entry.path.starts_with(&self.root)
+            && let Err(error) = gx_project::no_links(&self.root, &entry.path)
+        {
+            return Some(self.thumbs.entry(key).or_insert(Err(error)));
+        }
         if !self.thumbs.contains_key(&key) && !self.thumb_loading.contains(&key) {
             if self.thumb_queue.is_none() {
                 let (queue, jobs) = channel::<ThumbKey>();
@@ -915,6 +941,7 @@ impl AssetLibrary {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.places = places(ctx);
         let mut processed = 0usize;
         let mut more_pending = false;
         while let Ok(loaded) = self.rx.try_recv() {
@@ -3678,6 +3705,10 @@ mod tests {
         }
         let (entries, _) = library.dir(&root).unwrap().as_ref().unwrap().clone();
         assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["junk.glb"]);
+        for outside in ["//host/share/a.glb", "/etc/hosts", "../a.glb"] {
+            let asset = Asset::Glb(outside.into());
+            assert!(library.mesh(&asset).is_none() && library.failed(&asset).is_some_and(|e| e.contains("own folder")), "{outside}");
+        }
         let junk = Asset::Glb("junk.glb".into());
         let start = std::time::Instant::now();
         while library.mesh(&junk).is_none() && library.failed(&junk).is_none() && start.elapsed() < std::time::Duration::from_secs(10) {

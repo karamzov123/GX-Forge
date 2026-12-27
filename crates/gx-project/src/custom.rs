@@ -80,13 +80,35 @@ pub struct CustomAssets {
 pub fn own_file(root: &Path, path: &str) -> Option<std::path::PathBuf> {
     let path = path.trim();
     let own = !path.is_empty() && !path.starts_with(['/', '\\', '~']) && !path.contains(':') && !path.split(['/', '\\']).any(|part| part == "..");
-    own.then(|| root.join(path))
+    own.then(|| path.split(['/', '\\']).fold(root.to_path_buf(), |file, part| file.join(part)))
 }
 
-/// The bytes of a file a layout names ([`own_file`]), at most `limit`.
+/// [`own_file`] as it is on the disk: a link inside the track folder may
+/// lead out of it, so none is followed.
+pub fn find_own(root: &Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let file = own_file(root, path).ok_or_else(|| format!("{path}: only files inside the track's own folder can be used; copy it there"))?;
+    no_links(root, &file)?;
+    Ok(file)
+}
+
+/// That no part of `file` below `root` is a link.
+pub fn no_links(root: &Path, file: &Path) -> Result<(), String> {
+    let below = file.strip_prefix(root).map_err(|_| format!("{}: not in the track folder", file.display()))?;
+    let mut at = root.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(format!("{} is a link; put the file itself into the track folder", at.display())),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", at.display())),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of a file a layout names ([`find_own`]), at most `limit`.
 pub fn read_own(root: &Path, path: &str, limit: u64, what: &str) -> Result<Vec<u8>, ProjectError> {
-    let file = own_file(root, path)
-        .ok_or_else(|| ProjectError::Verification(format!("{what} {path}: only files inside the track's own folder can be used; copy it there")))?;
+    let file = find_own(root, path).map_err(|e| ProjectError::Verification(format!("{what} {e}")))?;
     read_limited(&file, limit, what)
 }
 
@@ -488,6 +510,19 @@ mod tests {
         assert!(read_own(dir.path(), "a.png", 3, "x").is_err(), "too large");
         for bad in ["", "/etc/hosts", "//host/share/a.png", r"\\host\share\a.png", r"\a.png", r"C:\a.png", "C:a.png", "../a.png", r"b\..\..\a.png", "~/a.png"] {
             assert_eq!(own_file(dir.path(), bad), None, "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            std::fs::write(other.path().join("b.png"), b"1").unwrap();
+            std::os::unix::fs::symlink(other.path(), dir.path().join("art")).unwrap();
+            std::os::unix::fs::symlink(other.path().join("b.png"), dir.path().join("b.png")).unwrap();
+            assert!(read_own(dir.path(), "b.png", 4, "x").unwrap_err().to_string().contains("is a link"));
+            assert!(read_own(dir.path(), "art/b.png", 4, "x").unwrap_err().to_string().contains("is a link"));
+            // A name with a backslash is opened as the same path that was checked.
+            std::os::unix::fs::symlink(other.path().join("b.png"), dir.path().join(r"x\b.png")).unwrap();
+            assert!(read_own(dir.path(), r"x\b.png", 4, "x").is_err());
+            assert!(no_links(dir.path(), &dir.path().join(r"x\b.png")).is_err());
         }
     }
 }

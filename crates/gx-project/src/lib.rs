@@ -19,8 +19,8 @@ use thiserror::Error;
 
 mod custom;
 pub use custom::{
-    BarrierTexture, CUSTOM_PREFIX, CustomAssets, CustomReport, CustomVisuals, MAX_PNG_BYTES, MAX_TEXTURE_SIDE, own_file, read_own, RoadTexture, SceneryModel,
-    SceneryPart, TextureSource,
+    BarrierTexture, CUSTOM_PREFIX, CustomAssets, CustomReport, CustomVisuals, MAX_PNG_BYTES, MAX_TEXTURE_SIDE, RoadTexture, SceneryModel,
+    SceneryPart, TextureSource, find_own, no_links, own_file, read_own,
 };
 mod build;
 pub use build::{BuildReport, GmaReport, SURFACE_ART, SurfaceArt, TrackVisuals};
