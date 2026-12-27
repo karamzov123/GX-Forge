@@ -56,8 +56,9 @@ pub fn list_dir(dir: &Path) -> Result<(Vec<Entry>, usize), String> {
 pub fn copy_in(root: &Path, file: &Path) -> Result<String, String> {
     let relative = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
     // Something in the track folder that leads out of it is not the track's.
-    if file.starts_with(root) {
-        gx_project::no_links(root, file)?;
+    let (root_full, file_full) = (std::path::absolute(root).map_err(|e| e.to_string())?, std::path::absolute(file).map_err(|e| e.to_string())?);
+    if file_full.starts_with(&root_full) {
+        gx_project::no_links(&root_full, &file_full)?;
     }
     let root_abs = root.canonicalize().map_err(|e| e.to_string())?;
     let file_abs = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;
@@ -213,5 +214,16 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(copied, "assets/rock-2.glb");
         assert_eq!(std::fs::read(&locked).unwrap(), b"precious");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_link_in_the_track_folder_is_not_copied_in() {
+        let (track, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(other.path().join("b.png"), b"1").unwrap();
+        std::os::unix::fs::symlink(other.path().join("b.png"), track.path().join("b.png")).unwrap();
+        assert!(copy_in(track.path(), &track.path().join("b.png")).unwrap_err().contains("is a link"));
+        assert!(copy_in(&track.path().join("."), &track.path().join("b.png")).unwrap_err().contains("is a link"));
+        assert_eq!(copy_in(track.path(), &other.path().join("b.png")).unwrap(), "assets/b.png");
     }
 }
