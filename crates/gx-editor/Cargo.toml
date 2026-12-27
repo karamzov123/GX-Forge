@@ -1,0 +1,29 @@
+[package]
+name = "gx-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "gx-editor"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33.3", features = ["persistence"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+gx-formats = { path = "../gx-formats" }
+gx-project = { path = "../gx-project" }
+gx-track = { path = "../gx-track" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+tempfile.workspace = true
+
+[target."cfg(unix)".dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

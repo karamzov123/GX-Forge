@@ -1,0 +1,22 @@
+/target
+*.iso
+*.ciso
+*.rvz
+*.gcm
+*.rel
+*.dol
+/retail/
+__pycache__/
+.direnv/
+# game files and personal state: never commit
+/template/
+*.lz
+*.gma
+*.tpl
+/builds/
+/traces/
+/trace*
+/editor.json
+/layout.json
+/.envrc
+/.worktrees/

@@ -1,0 +1,51 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux, exe: "" }
+          - { os: windows-latest, name: windows, exe: ".exe" }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo test --workspace --locked
+      - if: matrix.name == 'linux'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --release --locked -p gx-editor -p gx-cli
+      - name: Package
+        run: |
+          d=GX-Forge-${{ matrix.name }}; mkdir -p "$d/examples"
+          cp target/release/gx-editor${{ matrix.exe }} target/release/gx${{ matrix.exe }} README.md LICENSE "$d/"
+          cp -r docs "$d/docs"; cp -r examples/layouts "$d/examples/layouts"
+          if [ ${{ matrix.name }} = windows ]; then 7z a "$d.zip" "$d"; else tar czf "$d.tar.gz" "$d"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GX-Forge-${{ matrix.name }}
+          path: GX-Forge-${{ matrix.name }}.*
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true }
+      - run: |
+          sha256sum GX-Forge-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "GX Forge ${GITHUB_REF_NAME#v}" --notes "" GX-Forge-* SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
