@@ -31,14 +31,14 @@ pub struct StageLimits {
 
 /// Retail maxima: COLI course 44, COLI peak course 44, GMA course 28, TPL
 /// course 35, total course 35. Every retail course has exactly one static
-/// collider record.
+/// collider record; more are moving parts of a made track.
 pub const RETAIL_LIMITS: StageLimits = StageLimits {
     coli_decompressed: 1_192_881,
     coli_load_peak: 2_089_728,
     gma_decompressed: 4_315_520,
     tpl_decompressed: 2_390_688,
     stage_decompressed_total: 5_632_889,
-    static_records: 1,
+    static_records: gx_formats::coli_layout::MAX_STATIC_CELLS as u32,
 };
 
 /// The loader-visible sizes of one course's stage output.
@@ -65,7 +65,7 @@ pub enum BudgetError {
         actual: usize,
         limit: usize,
     },
-    #[error("{0} static collider records; every retail course has exactly 1")]
+    #[error("{0} static collider records; a course has 1, and up to 32 moving parts")]
     StaticRecords(u32),
 }
 
@@ -137,7 +137,7 @@ impl StageFootprint {
             self.stage_decompressed_total(),
             limits.stage_decompressed_total,
         )?;
-        if self.static_records != limits.static_records {
+        if !(1..=limits.static_records).contains(&self.static_records) {
             return Err(BudgetError::StaticRecords(self.static_records));
         }
         Ok(())
@@ -187,10 +187,12 @@ mod tests {
     }
 
     #[test]
-    fn static_record_count_must_match_retail() {
+    fn a_course_has_its_own_static_record_and_a_few_moving_ones() {
         let mut other = footprint();
-        other.static_records = 2;
-        assert_eq!(other.check(&RETAIL_LIMITS), Err(BudgetError::StaticRecords(2)));
+        for (count, fits) in [(0, false), (1, true), (33, true), (34, false)] {
+            other.static_records = count;
+            assert_eq!(other.check(&RETAIL_LIMITS), if fits { Ok(()) } else { Err(BudgetError::StaticRecords(count)) });
+        }
     }
 
     #[test]

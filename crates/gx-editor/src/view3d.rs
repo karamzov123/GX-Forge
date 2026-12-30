@@ -2,6 +2,7 @@
 //! camera bookmarks, the top view, fly speed, the overlay bar and the
 //! shortcuts window.
 
+use crate::kit::Choices as _;
 use super::TrackTab;
 use crate::camera::{Camera, V3, add, cross, norm, norm_len, scale, sub};
 use eframe::egui;
@@ -43,16 +44,20 @@ pub(super) struct ViewState {
     pub sim: Option<crate::simulate::SimState>,
     pub play_rate: f32,
     pub help_open: bool,
+    /// What is looked for in the shortcuts window.
+    pub help_find: String,
     /// Draw the game's checkpoint nodes across the road.
     pub show_nodes: bool,
     /// Show the textured road preview even outside Texture mode (`Alt+T`).
-    pub show_textures: bool,
+    pub show_textures: Option<bool>,
     /// Show the venue skybox dome and distance fog in the 3D viewport.
     pub show_skybox: bool,
     /// Preview the track with full in-game venue lighting & road shader contrast.
     pub game_lighting: bool,
-    /// Cached key for the uploaded custom panoramic skybox PNG (0 = none).
-    pub skybox_key: u64,
+    /// Textures that move in the race stand still.
+    pub still_textures: bool,
+    /// How long they have moved, in seconds.
+    pub texture_clock: f64,
     /// Grid for dragged points (world units), when snapping.
     pub point_grid: Option<f32>,
     /// The last control point or route point selected (a double-click on
@@ -76,10 +81,121 @@ pub(super) struct ViewState {
     pub guides_menu_at: Option<egui::Pos2>,
     /// Timestamp of the last scroll wheel change to `fly_speed`, for the fading HUD pill.
     pub fly_speed_shown: Option<std::time::Instant>,
+    /// The options as they were last read or kept (`None`: not read yet).
+    pub remembered: Option<Options>,
+    /// Flying with no button held (`Z`), until `Z` or Esc.
+    pub flying: bool,
+    /// The camera was free before it flew.
+    pub was_free: bool,
+    /// The last scrolling was a trackpad's.
+    pub trackpad: bool,
 }
 
 /// The keyboard camera of the 3D views (Track and Reshape):
-/// Hold Right Mouse Button (or enable "Always-on WASD fly" in Preferences) +
+/// What scrolling with two fingers does in a 3D view. Trackpads scroll in
+/// pixels and mouse wheels in lines, on Wayland and macOS; X11 and Windows
+/// call both lines, and a trackpad has to be chosen there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TwoFingers {
+    #[default]
+    Guess,
+    Trackpad,
+    Wheel,
+}
+
+const TWO_FINGERS: crate::settings::Pref = crate::settings::Pref { name: "two_fingers", legacy: "gx_two_fingers" };
+/// Whether the camera was ever moved: until then the view says how.
+const CAMERA_MOVED: crate::settings::Pref = crate::settings::Pref { name: "camera_moved", legacy: "gx_camera_moved" };
+
+pub(super) fn camera_was_moved(ctx: &egui::Context) -> bool {
+    crate::settings::get(ctx, CAMERA_MOVED).unwrap_or(false)
+}
+
+pub(super) fn camera_moved(ctx: &egui::Context) {
+    let _ = crate::settings::set(ctx, CAMERA_MOVED, true);
+}
+
+impl TwoFingers {
+    pub const ALL: [TwoFingers; 3] = [TwoFingers::Guess, TwoFingers::Trackpad, TwoFingers::Wheel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TwoFingers::Guess => "tell by itself",
+            TwoFingers::Trackpad => "a trackpad",
+            TwoFingers::Wheel => "a mouse wheel",
+        }
+    }
+
+    pub fn get(ctx: &egui::Context) -> TwoFingers {
+        crate::settings::get(ctx, TWO_FINGERS).unwrap_or_default()
+    }
+
+    pub fn set(ctx: &egui::Context, to: TwoFingers) {
+        let _ = crate::settings::set(ctx, TWO_FINGERS, to);
+    }
+}
+
+/// A movement of the fingers on a trackpad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Finger {
+    /// Orbit, or look around when flying.
+    Look(egui::Vec2),
+    Slide(egui::Vec2),
+    /// How many times nearer.
+    Zoom(f32),
+}
+
+impl Finger {
+    pub fn apply(self, camera: &mut Camera, free: bool, size: [f32; 2]) {
+        match self {
+            Finger::Look(d) if free => camera.look(d.x, d.y),
+            Finger::Look(d) => camera.orbit(d.x, d.y),
+            Finger::Slide(d) => camera.pan(d.x, d.y, size),
+            Finger::Zoom(nearer) => camera.zoom(1.0 / nearer),
+        }
+    }
+}
+
+/// This frame's scrolling in a 3D view: what a trackpad did, and the wheel's
+/// (smoothed) scroll. `trackpad`: whether the last scrolling was one's.
+pub(crate) fn scrolling(ctx: &egui::Context, trackpad: &mut bool) -> (Vec<Finger>, f32) {
+    let kind = TwoFingers::get(ctx);
+    let line = ctx.options(|o| o.input_options.line_scroll_speed);
+    let (mut fingers, mut wheel) = (Vec::new(), 0.0);
+    ctx.input(|i| {
+        for event in &i.events {
+            match *event {
+                egui::Event::Zoom(nearer) if nearer > 0.0 => fingers.push(Finger::Zoom(nearer)),
+                egui::Event::MouseWheel { unit, delta, modifiers } => {
+                    let pixels = unit == egui::MouseWheelUnit::Point;
+                    *trackpad = kind == TwoFingers::Trackpad || (kind == TwoFingers::Guess && pixels);
+                    let d = if pixels { delta } else { delta * line };
+                    if *trackpad {
+                        fingers.push(if modifiers.command || modifiers.ctrl {
+                            Finger::Zoom((d.y * 0.005).exp())
+                        } else if modifiers.shift {
+                            Finger::Slide(d)
+                        } else {
+                            Finger::Look(d)
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !*trackpad {
+            wheel = i.smooth_scroll_delta.y;
+        }
+    });
+    (fingers, wheel)
+}
+
+/// While the camera flies, these keys are its own (with Shift or without).
+pub(super) fn flies_with(key: egui::Key) -> bool {
+    matches!(key, egui::Key::W | egui::Key::A | egui::Key::S | egui::Key::D | egui::Key::E | egui::Key::Q | egui::Key::C | egui::Key::Space)
+}
+
+/// Hold Right Mouse Button (or tap `Z`, or enable "Always-on WASD fly" in Preferences) +
 /// `W/A/S/D` to fly forward/back/strafe, `E/Q` (or `Space/C`) to rise/sink,
 /// `Shift` for 2.5× fast fly, and `Ctrl` for 1/3× precision fly.
 #[derive(Default)]
@@ -124,8 +240,10 @@ impl KeyCamera {
     }
 
     /// Move `camera` for the keys held this frame (`busy`: a non-orbit drag is on);
-    /// `centre` is what the orbit turns about. True when it moved.
-    pub fn fly(&self, ctx: &egui::Context, camera: &mut Camera, free: &mut bool, fly_speed: f32, centre: V3, busy: bool) -> bool {
+    /// `flying`: it was told to fly, with no button held; `centre` is what the
+    /// orbit turns about. True when it moved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fly(&self, ctx: &egui::Context, camera: &mut Camera, free: &mut bool, fly_speed: f32, centre: V3, busy: bool, flying: bool) -> bool {
         if ctx.wants_keyboard_input() {
             return false;
         }
@@ -135,7 +253,7 @@ impl KeyCamera {
                 i.key_down(egui::Key::Space),
                 i.key_down(egui::Key::C),
                 i.modifiers,
-                i.pointer.secondary_down(),
+                i.pointer.secondary_down() || flying,
             )
         });
         let active = rmb || (always_wasd_fly(ctx) && !busy);
@@ -186,11 +304,13 @@ impl Default for ViewState {
             sim: None,
             play_rate: 1.0,
             help_open: false,
+            help_find: String::new(),
             show_nodes: false,
-            show_textures: false,
+            show_textures: None,
             show_skybox: true,
             game_lighting: false,
-            skybox_key: 0,
+            still_textures: false,
+            texture_clock: 0.0,
             bookmark_boxes: Vec::new(),
             point_grid: None,
             last_picked: None,
@@ -202,6 +322,10 @@ impl Default for ViewState {
             quick_add_at: None,
             guides_menu_at: None,
             fly_speed_shown: None,
+            remembered: None,
+            flying: false,
+            was_free: false,
+            trackpad: false,
         }
     }
 }
@@ -379,14 +503,14 @@ pub(super) fn load_views(root: &std::path::Path) -> [Option<Camera>; 9] {
     views
 }
 
-/// The Filter tab's arrangement saved in a track project.
+/// The Outliner's arrangement saved in a track project.
 pub(super) fn load_filter(root: &std::path::Path) -> super::filter::FilterState {
     let json = std::fs::read_to_string(views_path(root)).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()).unwrap_or_default();
     super::filter::FilterState::from_json(&json["filter"])
 }
 
 /// Write the editor's state for this project beside the layout (through a
-/// sibling temporary file): the camera views and the Filter tab's arrangement.
+/// sibling temporary file): the camera views and the Outliner's arrangement.
 pub(super) fn save_views(root: &std::path::Path, views: &[Option<Camera>; 9], filter: &super::filter::FilterState) -> std::io::Result<()> {
     let slots: Vec<serde_json::Value> = views
         .iter()
@@ -403,17 +527,19 @@ pub(super) fn save_views(root: &std::path::Path, views: &[Option<Camera>; 9], fi
 
 pub(super) const VIEW_SHORTCUTS: &[(&str, &str)] = &[
     ("Camera", ""),
+    ("Z", "fly with W/A/S/D, E/Q (up, down) and no button held; Z or Esc stops"),
     ("Hold RMB + W/A/S/D", "fly forward / strafe (optional Always-on WASD in Preferences → View)"),
     ("Hold RMB + E / Q (or Space / C)", "fly straight up / down"),
     ("Hold RMB + Shift / Ctrl", "2.5× fast fly / 1/3× precision fly"),
     ("RMB drag / MMB drag", "orbit (look around when flying) / pan (Shift+MMB orbits)"),
+    ("Two fingers on a trackpad", "orbit (look around when flying) · with Shift: slide · with Ctrl, or a pinch: zoom"),
     ("Wheel (or RMB + Wheel)", "zoom in orbit · adjust fly speed when flying"),
     ("F / Home / T", "frame selection · frame whole track · top view (toggle)"),
     ("1…9 / Alt+1…9 / Alt+Shift+1…9", "recall / save / delete camera view"),
     ("Playtest & Build (every mode)", ""),
     ("P / Shift+P", "drive the lap (chase cam) · simulate 5-car ghost CPU race"),
     ("In Sim: Space / R / Tab / C / A", "pause · restart · cycle retail machine pack · follow cam · AI lines"),
-    ("F5 / Shift+F5 / Ctrl+Shift+B", "Build & Test (PC port / Dolphin) · stop game · Build Map Set"),
+    ("F5 / Shift+F5 / Ctrl+Shift+B", "Build & Test (PC port / Dolphin) · stop game · Export"),
     ("Editing & Sculpting in 3D", ""),
     ("Left-drag empty space", "box-select items and points (Shift adds)"),
     ("Click a point, drag it", "move on work plane (Alt: lift off work plane)"),
@@ -424,7 +550,7 @@ pub(super) const VIEW_SHORTCUTS: &[(&str, &str)] = &[
     ("[ ] / \\ / - =", "bank or turn 1° (Shift: 15°) · reset bank/yaw to 0° · narrow/widen road or shrink/grow objects"),
     ("Alt+S / Alt+L / Alt+M", "smooth points · level points (or snap objects to road) · mirror points"),
     ("S / H / Alt+H / Delete", "toggle snap · hide selection · unhide all · delete"),
-    ("Alt+drag (object) / Ctrl+D", "duplicate & drag copy · duplicate selection"),
+    ("Alt+drag / Shift+drag / Ctrl+drag an object", "height · turn · drag a copy (Ctrl+D: a copy beside it)"),
     ("Decorate (F3) & Texture (F4) Tools", ""),
     ("B / I / Esc", "Stamp Brush (F3) or Paint Brush (F4) · Eyedropper · exit brush"),
     ("A / R / Shift+R", "F3: Align to Road · Randomize · Array Along Road | F4: Full Width · Flip/Rot UV · Reset Adj"),
@@ -490,7 +616,49 @@ pub fn ticks_across(samples: &[RoadSample], at: &[f32], color: [u8; 4]) -> Vec<c
         .collect()
 }
 
-/// The view's remembered options (Preferences → View).
+/// The toolbar's Snap and View options, and the free camera's speed.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Options {
+    snap: Option<f32>,
+    nodes: bool,
+    game_lighting: bool,
+    still_textures: bool,
+    speed: f32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { snap: None, nodes: false, game_lighting: false, still_textures: false, speed: 1.0 }
+    }
+}
+
+const OPTIONS: crate::settings::Pref = crate::settings::Pref { name: "view", legacy: "gx_view_options" };
+
+impl ViewState {
+    fn options(&self) -> Options {
+        Options { snap: self.point_grid, nodes: self.show_nodes, game_lighting: self.game_lighting, still_textures: self.still_textures, speed: self.fly_speed }
+    }
+
+    /// Take up the last session's options in the first frame, and keep what
+    /// is changed after it (once the mouse is let go).
+    pub fn remember(&mut self, ctx: &egui::Context) {
+        if self.remembered.is_none()
+            && let Some(o) = crate::settings::get::<Options>(ctx, OPTIONS)
+        {
+            (self.point_grid, self.show_nodes, self.game_lighting, self.fly_speed) = (o.snap, o.nodes, o.game_lighting, o.speed.clamp(0.1, 20.0));
+            self.still_textures = o.still_textures;
+        }
+        let now = self.options();
+        if self.remembered.is_some_and(|last| last != now) && !ctx.input(|i| i.pointer.any_down()) {
+            let _ = crate::settings::set(ctx, OPTIONS, now);
+            self.remembered = Some(now);
+        }
+        self.remembered.get_or_insert(now);
+    }
+}
+
+/// The camera's saved views and the border (Preferences → View).
 pub(super) fn view_options(ui: &mut egui::Ui) {
     let mut colour = bookmark_colour(ui.ctx());
     ui.horizontal(|ui| {
@@ -501,27 +669,22 @@ pub(super) fn view_options(ui: &mut egui::Ui) {
     });
     ui.weak("Alt+1…9 saves the camera here; 1…9 returns to it.");
     let mut border = mode_border(ui.ctx());
-    if ui.checkbox(&mut border, "Mode-coloured border round the view").changed() {
+    if ui.check(&mut border, "Mode-coloured border round the view").changed() {
         let _ = crate::settings::set(ui.ctx(), MODE_BORDER, border);
     }
 }
 
 impl TrackTab {
-    /// Scroll the timeline so item `id` is in view (when it is not).
+    /// Scroll the strip so item `id` is in view (when it is not); the cursor
+    /// goes to the road it is on.
     pub(super) fn reveal_in_timeline(&mut self, id: crate::layout_doc::EffectRef) {
-        // The timeline flips to the route the item is on: a branch's route
-        // B for its pads (whole, from the fork), else route A.
-        // (A branch itself is in both: the view stays.)
+        // (A branch itself is on both roads: the cursor stays.)
         if !matches!(id, crate::layout_doc::EffectRef::Branch(_)) {
             self.show_route(id.branch());
         }
-        if id.branch().is_some() {
-            return;
-        }
-        let (Some(c), Some(track)) = (crate::items::clip(&self.doc.layout, id), self.samples()) else { return };
+        let (Some((from, to)), Some(track)) = (self.strip_span(id), self.samples()) else { return };
         let lap = track.1.last().map_or(0.0, |s| s.distance);
         let Some(view) = self.timeline.view else { return };
-        let (from, to) = c.span();
         if from < view.0 || to > view.1 {
             let half = (view.1 - view.0) / 2.0;
             let mid = (from + to) / 2.0;
@@ -539,7 +702,34 @@ pub fn chase_camera(samples: &[RoadSample], d: f32, fov_y: f32) -> Option<Camera
     Some(Camera::looking(eye, target, fov_y))
 }
 
+/// On the road at lap distance `d`, looking along it and a little up: half
+/// of what is seen is the sky.
+pub fn sky_camera(samples: &[RoadSample], d: f32, fov_y: f32) -> Option<Camera> {
+    let (centre, forward, _) = road_frame(samples, d)?;
+    let up = [0.0, 1.0, 0.0];
+    let level = [forward[0], 0.0, forward[2]];
+    // (In a loop the road can go straight up.)
+    let ahead = if crate::camera::norm_len(level) < 0.01 { [0.0, 0.0, -1.0] } else { crate::camera::norm(level) };
+    Some(Camera::looking(add(centre, scale(up, 20.0)), add(centre, add(scale(ahead, 100.0), scale(up, 28.0))), fov_y))
+}
+
+/// Over the road at lap distance `d`, looking along it: near enough that
+/// what stands beside the road does not hide it.
+pub fn over_road_camera(samples: &[RoadSample], d: f32, fov_y: f32) -> Option<Camera> {
+    let (centre, forward, up) = road_frame(samples, d)?;
+    Some(Camera::looking(add(centre, add(scale(forward, -70.0), scale(up, 60.0))), add(centre, scale(forward, 110.0)), fov_y))
+}
+
 impl TrackTab {
+    /// Put the camera over the road at lap distance `d`.
+    pub(super) fn see_road(&mut self, d: f32) {
+        if let Some(camera) = self.samples().and_then(|track| over_road_camera(&track.1, d, self.camera.fov_y)) {
+            self.camera = camera;
+            self.free_camera = false;
+            self.view3d.play = None;
+        }
+    }
+
     /// Advance the drive-through by `dt` seconds; the timeline cursor
     /// follows and the lap loops.
     pub(super) fn tick_play(&mut self, ctx: &egui::Context) {
@@ -563,7 +753,23 @@ impl TrackTab {
         ctx.request_repaint();
     }
 
+    /// Fly with W A S D and no button held, or stop: the camera is then again
+    /// of the kind it was.
+    pub(super) fn toggle_fly(&mut self) {
+        self.view3d.flying = !self.view3d.flying;
+        if self.view3d.flying {
+            self.view3d.was_free = self.free_camera;
+            self.free_camera = true;
+            self.view3d.swing = None;
+        } else {
+            self.free_camera = self.view3d.was_free;
+        }
+    }
+
     pub(super) fn toggle_play(&mut self) {
+        if self.view3d.flying {
+            self.toggle_fly();
+        }
         if self.view3d.play.take().is_some() {
             // Leave the camera where the drive stopped, flying free.
             self.free_camera = true;
@@ -627,6 +833,7 @@ impl TrackTab {
         let mut active = false;
         if let Some(sim) = &mut self.view3d.sim {
             sim.sync_ai_lines(&track.0, &track.1, &self.doc.layout, rev);
+            sim.tune(&crate::machines_page::tuned(ctx));
             sim.step(&track.1, &self.doc.layout, dt);
             follow_cam = sim.follow_camera(self.camera.fov_y);
             active = !sim.paused;
@@ -723,7 +930,7 @@ impl TrackTab {
                 }
             }
             let frame = egui::Frame::popup(&ctx.style())
-                .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 32, 240))
+                .fill(crate::theme::palette(ctx).shade)
                 .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(90, 200, 120)));
             let area = egui::Area::new(egui::Id::new("quick_add_popup"))
                 .order(egui::Order::Foreground)
@@ -778,7 +985,7 @@ impl TrackTab {
         if let Some(pos) = self.view3d.guides_menu_at {
             let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let frame = egui::Frame::popup(&ctx.style())
-                .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 32, 240))
+                .fill(crate::theme::palette(ctx).shade)
                 .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(80, 200, 235)));
             let area = egui::Area::new(egui::Id::new("guides_quick_popup"))
                 .order(egui::Order::Foreground)
@@ -790,10 +997,13 @@ impl TrackTab {
                         ui.separator();
                         self.guides_menu(ui);
                         ui.separator();
-                        ui.checkbox(&mut self.view3d.show_nodes, "Checkpoint nodes");
-                        ui.checkbox(&mut self.view3d.show_textures, "Textured road (Alt+T)");
+                        ui.check(&mut self.view3d.show_nodes, "Checkpoint nodes");
+                        let mut textured = self.road_is_textured();
+            if ui.check(&mut textured, "Textured road (Alt+T)").changed() {
+                self.view3d.show_textures = Some(textured);
+            }
                         let mut snap = self.timeline.snap;
-                        if ui.checkbox(&mut snap, "Snap grid & timeline (S)").changed() {
+                        if ui.check(&mut snap, "Snap grid & lap strip (S)").changed() {
                             let _ = self.run_command("view.snap");
                         }
                     });
@@ -832,7 +1042,7 @@ impl TrackTab {
                         egui::Frame::NONE
                             .fill(egui::Color32::from_rgba_unmultiplied(16, 22, 32, a_bg))
                             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(80, 200, 235, a_bg)))
-                            .corner_radius(6.0)
+                            .corner_radius(crate::theme::palette(ctx).corners())
                             .inner_margin(egui::Margin::symmetric(10, 5))
                             .show(ui, |ui| {
                                 ui.set_width(pill_w - 20.0);
@@ -841,7 +1051,7 @@ impl TrackTab {
                                         egui::RichText::new(format!("Fly speed  ×{speed:.2}"))
                                             .monospace()
                                             .strong()
-                                            .size(11.5)
+                                            .small()
                                             .color(egui::Color32::from_rgba_unmultiplied(220, 245, 255, a_fg)),
                                     );
                                 });
@@ -880,7 +1090,8 @@ impl TrackTab {
     /// Context-aware `=` / `-`:
     /// - Objects selected: scale them up/down.
     /// - Multiple control points selected: raise/lower all selected nodes' height (`±10` units).
-    /// - Otherwise: widen/narrow the road width (`±8` units).
+    /// - A lap point selected that has its own width: widen/narrow the road there.
+    /// - Otherwise: widen/narrow the road all along (`±8` units).
     pub(super) fn scale_or_widen(&mut self, up: bool) -> Result<(), String> {
         if let Some(stamp) = &mut self.stamp {
             let factor = if up { 1.15 } else { 1.0 / 1.15 };
@@ -918,7 +1129,28 @@ impl TrackTab {
             return Ok(());
         }
         let step = if up { 8.0 } else { -8.0 };
+        let wider = |width: f32| (width + step).clamp(24.0, 400.0).max(width.min(24.0)).min(width.max(400.0));
         let mut next = self.doc.layout.clone();
+        let picked = self.doc.selection();
+        let mut own: Vec<&mut f32> = match next.course.as_mut().and_then(|course| course.road.as_mut()) {
+            Some(road) => road.widths.iter_mut().collect(),
+            None => next.points.iter_mut().filter_map(|p| p.width.as_mut()).collect(),
+        };
+        let at = match picked {
+            Some(i) if self.doc.layout.is_course_road() => Some(i),
+            Some(i) if self.doc.layout.points[i].width.is_some() => Some(self.doc.layout.points[..i].iter().filter(|p| p.width.is_some()).count()),
+            _ => None,
+        };
+        if let Some(width) = at.and_then(|at| own.get_mut(at)) {
+            **width = wider(**width);
+            self.status = format!("the road is {:.0} wide here", **width);
+            return self.doc.set_layout(next);
+        }
+        own.into_iter().for_each(|width| *width = wider(*width));
+        if self.doc.layout.is_course_road() {
+            self.status = format!("the road is {step:+.0} wider all along");
+            return self.doc.set_layout(next);
+        }
         next.width = (next.width + step).clamp(24.0, 400.0);
         let width = next.width;
         self.doc.set_layout(next)?;
@@ -1128,7 +1360,8 @@ impl TrackTab {
         }
         crate::theme::bar_divider(ui);
         let non_default_view = self.view3d.show_nodes
-            || self.view3d.show_textures
+            || self.view3d.show_textures.is_some()
+            || self.view3d.game_lighting
             || self.view3d.plane != crate::work_plane::Plane::Floor;
         let view_label = if non_default_view { "View●" } else { "View" };
         ui.menu_button(view_label, |ui| {
@@ -1140,35 +1373,36 @@ impl TrackTab {
                 "Orbit camera".to_string()
             };
             ui.weak(cam_mode);
+            let mut flying = self.view3d.flying;
+            if ui.check(&mut flying, "Fly with W A S D (Z)").changed() {
+                self.toggle_fly();
+            }
             ui.separator();
             ui.weak("Work Plane (Ctrl+Arrows)");
             let plane = self.view3d.plane;
             let mut picked = plane;
             for p in crate::work_plane::Plane::ALL {
-                ui.radio_value(&mut picked, p, p.name());
+                ui.pick_value(&mut picked, p, p.name());
             }
             if picked != plane {
                 self.face_plane(picked);
             }
             ui.separator();
-            ui.checkbox(&mut self.view3d.show_nodes, "Checkpoint nodes");
-            ui.checkbox(&mut self.view3d.show_textures, "Textured road (Alt+T)");
-            ui.checkbox(&mut self.view3d.game_lighting, "Game lighting preview");
+            ui.check(&mut self.view3d.show_nodes, "Checkpoint nodes");
+            let mut textured = self.road_is_textured();
+            if ui.check(&mut textured, "Textured road (Alt+T)").changed() {
+                self.view3d.show_textures = Some(textured);
+            }
+            ui.check(&mut self.view3d.game_lighting, "Game lighting").on_hover_text("Light and fog as strong as in the game");
+            let mut moving = !self.view3d.still_textures;
+            if ui.check(&mut moving, "Moving textures").on_hover_text("Boost boards, signs and lights run as in the race; off, the view is drawn only when something changes").changed() {
+                self.view3d.still_textures = !moving;
+            }
             ui.separator();
             self.guides_menu(ui);
         })
         .response
-        .on_hover_text("Camera, work plane, nodes, textured road (Alt+T), and guides (V)");
-
-        let gl_btn = if self.view3d.game_lighting {
-            egui::Button::new("● Game Lit").min_size(egui::vec2(0.0, 22.0)).fill(crate::theme::palette(ui.ctx()).accent_fill)
-        } else {
-            egui::Button::new("Game Lit").min_size(egui::vec2(0.0, 22.0))
-        };
-        if ui.add(gl_btn).on_hover_text("Toggle accurate in-game venue lighting & road shader contrast").clicked() {
-            self.view3d.game_lighting = !self.view3d.game_lighting;
-        }
-        crate::theme::bar_divider(ui);
+        .on_hover_text("Work plane, checkpoint nodes, textured road (Alt+T), game lighting and guides (V)");
 
         let snap_on = self.view3d.point_grid.is_some();
         let snap_label = self.view3d.point_grid.map_or("Snap".to_string(), |g| format!("Snap {g:.0}"));
@@ -1188,7 +1422,7 @@ impl TrackTab {
 
         let simulating = self.view3d.sim.is_some();
         let sim_btn = if simulating {
-            egui::Button::new("■ Sim").min_size(egui::vec2(0.0, 22.0)).fill(crate::theme::palette(ui.ctx()).accent_fill)
+            egui::Button::new(egui::RichText::new("■ Sim").color(crate::theme::palette(ui.ctx()).text)).min_size(egui::vec2(0.0, 22.0)).fill(crate::theme::palette(ui.ctx()).accent_fill)
         } else {
             egui::Button::new("Sim").min_size(egui::vec2(0.0, 22.0))
         };
@@ -1214,7 +1448,7 @@ impl TrackTab {
                 .on_hover_text("Play / simulation speed");
         }
         let play_btn = if playing {
-            egui::Button::new(egui::RichText::new("■ Stop").strong()).min_size(egui::vec2(0.0, 22.0)).fill(egui::Color32::from_rgb(45, 95, 65))
+            egui::Button::new(egui::RichText::new("■ Stop").strong()).min_size(egui::vec2(0.0, 22.0)).fill(crate::theme::palette(ui.ctx()).go)
         } else {
             egui::Button::new("▶ Play").min_size(egui::vec2(0.0, 22.0))
         };
@@ -1228,10 +1462,23 @@ impl TrackTab {
     /// The shortcuts window (?).
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
         let mut open = self.view3d.help_open;
-        egui::Window::new("Shortcuts").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
+        crate::kit::dialog(ctx, "Shortcuts", &mut open).resizable(true).default_width(520.0).show(ctx, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.view3d.help_find).hint_text("Find a key or what it does…").desired_width(f32::INFINITY));
+            let find = self.view3d.help_find.trim().to_lowercase();
+            let wanted = |key: &str, what: &str| find.is_empty() || (!what.is_empty() && format!("{key} {what}").to_lowercase().contains(&find));
             egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
                 egui::Grid::new("view_shortcuts").num_columns(2).striped(true).show(ui, |ui| {
-                    for (key, what) in VIEW_SHORTCUTS {
+                    // Commands by name too, with the owner's keys.
+                    if !find.is_empty() {
+                        for command in super::commands::COMMANDS.iter().filter(|c| c.label.to_lowercase().contains(&find)) {
+                            if let Some((key, mode)) = self.key_of_anywhere(command.id) {
+                                ui.monospace(key);
+                                ui.label(if mode == self.mode { command.label.to_string() } else { format!("{} ({} mode)", command.label, mode.name().to_lowercase()) });
+                                ui.end_row();
+                            }
+                        }
+                    }
+                    for (key, what) in VIEW_SHORTCUTS.iter().filter(|(key, what)| wanted(key, what)) {
                         if what.is_empty() {
                             ui.strong(*key);
                         } else {
@@ -1241,9 +1488,11 @@ impl TrackTab {
                         ui.end_row();
                     }
                 });
-                ui.separator();
-                ui.strong("Timeline");
-                ui.label(super::timeline_ui::SHORTCUTS);
+                if find.is_empty() || super::timeline_ui::SHORTCUTS.to_lowercase().contains(&find) {
+                    ui.separator();
+                    ui.strong("Lap strip");
+                    ui.label(super::timeline_ui::SHORTCUTS);
+                }
             });
         });
         self.view3d.help_open = open;

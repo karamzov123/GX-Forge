@@ -1,14 +1,20 @@
-//! Texture mode's side panel: the track's designs — how its roads are
-//! drawn — and where each is used
+//! Texture mode's panel, "Road look": what each stretch of road looks
+//! like. A look is a `Design` in the layout: a road's cross-section of meshes
 //! (working notes "2026-10-08-texture-mode-design").
 
+use crate::kit::Choices as _;
+use super::sections::Piece;
 use super::{TrackTab, group};
 use crate::camera::Camera;
 use crate::scene::Line;
-use crate::tex_view::{Batch, TexView};
+use crate::game_view::{GameView, How, Prepared, has_partial_alpha};
 use eframe::egui;
-use gx_track::layout::{Adjust, Design, DesignPart, DesignUse, Layout, MaterialRef, SectionPoint, TextureRef};
+use gx_formats::gcmf::{DrawnLayer, DrawnMaterial, DrawnVertex, SUBMESH_DOUBLE_SIDED, SUBMESH_UNLIT};
+use gx_formats::texture::RgbaImage;
+use gx_project::road_art::{GameMesh, Textures, of_strips, vertex_of};
+use gx_track::layout::{Adjust, Design, DesignPart, Layout, MaterialRef, SectionPoint, TextureRef};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The preview's piece of road: this long, a cross-section every so far.
 const PIECE: f32 = 240.0;
@@ -18,60 +24,54 @@ const ROW: f32 = 20.0;
 pub(super) struct StageArt {
     pub gma: Vec<u8>,
     pub tpl: gx_formats::stage_tpl::File,
+    textures: Textures,
 }
 
-/// A design's meshes as textured triangles on a straight, level piece of
-/// road `width` wide, centred on the origin and running toward −z. Each
-/// mesh is drawn with its material's first texture (`texture(i)`: the
-/// pixels for the design's mesh `i`, or `None` to leave it out). `apart` (0 to 1) pulls the
-/// meshes away from one another: sideways from the middle and upward in
-/// order of height, so each is seen on its own.
-pub(super) fn preview_batches(design: &Design, width: f32, apart: f32, lit: Option<usize>, mut texture: impl FnMut(usize) -> Option<gx_formats::texture::RgbaImage>) -> Vec<Batch> {
+/// The material of a mesh whose own cannot be read: `image`, as it is.
+fn plain_material(image: RgbaImage, barrier: bool) -> GameMesh {
+    let translucent = barrier || has_partial_alpha(&image.rgba);
+    let flags = SUBMESH_DOUBLE_SIDED | if barrier { SUBMESH_UNLIT } else { 0 };
+    // (Repeated both ways; what is behind shows through its alpha.)
+    let layers = vec![DrawnLayer { texture: 0, flags: 0x14, strength: 0, blend: 0 }];
+    GameMesh { material: DrawnMaterial { flags, color: [255; 4], alpha: 255, blend: 0, translucent, layers }, textures: vec![Some(Arc::new(image))], triangles: Vec::new(), speeds: [[0.0; 2]; 4] }
+}
+
+/// The triangles between two lines of points, one after another along a road.
+fn between(line: &[[DrawnVertex; 2]], out: &mut Vec<[DrawnVertex; 3]>) {
+    for two in line.windows(2) {
+        let [[a, b], [c, d]] = [two[0], two[1]];
+        out.extend([[a, b, c], [b, d, c]]);
+    }
+}
+
+/// A design's meshes on a straight, level piece of road `width` wide, centred
+/// on the origin and running toward −z, each in its material (`art(i)`: the
+/// one of the design's mesh `i` without triangles, or `None` to leave it out)
+/// and with how bright it is. `apart` (0 to 1) pulls the meshes away from one
+/// another: sideways from the middle and upward in order of height, so each
+/// is seen on its own.
+pub(super) fn preview_meshes(design: &Design, width: f32, apart: f32, lit: Option<usize>, mut art: impl FnMut(usize) -> Option<GameMesh>) -> Vec<(GameMesh, f32)> {
     let rows = (PIECE / ROW) as usize;
-    let mut batches = Vec::new();
+    let mut meshes = Vec::new();
     for (place, shift, _) in mesh_places(design, width, apart) {
         let part = &design.parts[place];
-        let Some(image) = texture(place) else { continue };
-        // With a mesh picked, the others are dimmed.
-        let dim = if lit.is_some_and(|lit| lit != place) { 0.4 } else { 1.0 };
-        // The 11-float form has a colour before its texture coordinates.
-        let uv_at = usize::from(part.along.len() == 5);
-        if part.along.len() < uv_at + 2 {
-            continue;
-        }
-        let vertex = |point: &gx_track::layout::SectionPoint, row: usize| -> [f32; 6] {
+        let Some(mut mesh) = art(place) else { continue };
+        let vertex = |point: &SectionPoint, row: usize| {
             let along = row as f32 * ROW;
-            let n = point.normal;
-            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
-            // Lit from above and a little to the side, never black.
-            let shade = 0.5 + 0.5 * ((n[0] * 0.3 + n[1] * 0.95) / length).abs();
-            [
-                // (`across` counts toward the driver's left; the piece runs toward −z.)
-                -point.across * width - shift[0],
-                point.above + shift[1],
-                PIECE / 2.0 - along,
-                point.tail[uv_at] + part.along[uv_at] * along,
-                point.tail[uv_at + 1] + part.along[uv_at + 1] * along,
-                shade * dim,
-            ]
+            let [x, y, z] = point.normal;
+            // (`across` counts toward the driver's left; the piece runs toward −z.)
+            let mut v = vec![-point.across * width - shift[0], point.above + shift[1], PIECE / 2.0 - along, -x, y, -z];
+            let coloured = part.along.len() == 5;
+            v.extend(point.tail.iter().zip(&part.along).enumerate().map(|(k, (value, per))| if coloured && k == 0 { *value } else { value + per * along }));
+            vertex_of(&v)
         };
-        let mut vertices = Vec::new();
         for pair in part.points.windows(2) {
-            for row in 0..rows {
-                let quad = [vertex(&pair[0], row), vertex(&pair[1], row), vertex(&pair[0], row + 1), vertex(&pair[1], row + 1)];
-                for i in [0, 1, 2, 1, 3, 2] {
-                    vertices.extend_from_slice(&quad[i]);
-                }
-            }
+            between(&(0..=rows).map(|row| [vertex(&pair[0], row), vertex(&pair[1], row)]).collect::<Vec<_>>(), &mut mesh.triangles);
         }
-        let blend = if part.barrier || crate::tex_view::has_partial_alpha(&image.rgba) {
-            crate::tex_view::BlendMode::AlphaBlend
-        } else {
-            crate::tex_view::BlendMode::Opaque
-        };
-        batches.push(Batch { rgba: image.rgba, width: image.width, height: image.height, vertices, blend });
+        // With a mesh picked, the others are dimmed.
+        meshes.push((mesh, if lit.is_some_and(|lit| lit != place) { 0.4 } else { 1.0 }));
     }
-    batches
+    meshes
 }
 
 /// The shown meshes of `design` in the preview: each one's index, how far
@@ -102,26 +102,28 @@ pub(super) struct Designer {
     /// Where the preview was drawn this frame (a texture dropped there
     /// goes on the picked mesh).
     pub preview_rect: Option<egui::Rect>,
-    /// "New from a course's road": the course and the spot of its lap.
-    pub stage: u8,
-    pub at: f32,
+    /// The course a look was last taken from, and the spot of its lap.
+    pub last_course: Option<(u8, f32)>,
+    /// Looks taken from a course while the editor is open, by name: the
+    /// course, the spot, and the parts as they were read.
+    pub tried: HashMap<String, (u8, f32, Vec<DesignPart>)>,
+    /// The spot being typed or dragged in "Taken at".
+    spot_edit: Option<f32>,
     /// The live preview: its view, how far the meshes are pulled apart
     /// (0 to 1), and the retail art read for it (`None`: unreadable).
-    view: TexView,
+    view: GameView,
     camera: Camera,
     pub apart: f32,
     art: HashMap<u8, Option<StageArt>>,
-    /// The chosen course's road is what the preview shows (it is looked at
-    /// before it is added), at this settled course and spot.
-    pub looking: bool,
-    look: (u8, f32),
     /// The spot of road the preview last followed (see `spot_key`).
     spot: (Option<usize>, u32),
     /// Retail road designs captured for the preview, by course and spot.
     captures: HashMap<(u8, u32), Result<Design, String>>,
     /// The road drawn with its textures in the main 3D view, and the
     /// pixels read for the meshes so far (by material and own texture).
-    road_view: TexView,
+    pub(super) road_view: GameView,
+    /// The materials read so far, without triangles, by stage, model and submesh.
+    materials: HashMap<(u8, String, usize), Option<GameMesh>>,
     pub(super) images: HashMap<String, Option<gx_formats::texture::RgbaImage>>,
     /// Whose adjustment slider is held (its changes are one undo step).
     adjusting: Option<&'static str>,
@@ -130,35 +132,61 @@ pub(super) struct Designer {
     pub piece: Option<super::sections::Piece>,
 }
 
+/// Where on a course's lap its road is looked for, in order.
+const LOOK_SPOTS: [f32; 6] = [200.0, 600.0, 1200.0, 2400.0, 4000.0, 6000.0];
+
+/// The courses whose road cannot be taken as a look (their road's models
+/// have no cross-section to copy): not offered.
+const NO_LOOK: [u8; 4] = [14, 29, 36, 49];
+
+/// What the stretch is to look like.
+enum LookChoice {
+    Plain,
+    /// One of the track's looks.
+    Kept(usize),
+    /// A course's road, from a spot of its lap.
+    Course(u8, Option<f32>),
+}
+
+/// A course's road read for the stretch `from`–`to`.
+pub(super) struct CourseLook {
+    pub design: Design,
+    pub stage: u8,
+    pub at: f32,
+    pub from: f32,
+    pub to: f32,
+}
+
+/// The road of course `stage` as a look, from the spot `at` of its lap
+/// (`None`: the first of [`LOOK_SPOTS`] that can be read), and that spot.
+fn course_road(iso: &std::path::Path, stage: u8, at: Option<f32>, name: &str) -> Result<(Design, f32), String> {
+    let mut why = String::new();
+    for spot in at.map_or_else(|| LOOK_SPOTS.to_vec(), |at| vec![at]) {
+        match gx_project::designs::capture(iso, stage, spot, name) {
+            Ok((design, _)) => return Ok((design, spot)),
+            // (The first spot's reason: the others may be past the lap's end.)
+            Err(error) if why.is_empty() => why = error.to_string(),
+            Err(_) => {}
+        }
+    }
+    Err(format!("{name}'s road could not be read: {why}"))
+}
+
 /// How far the textured road is drawn above the road's own surface in the
 /// main view, and how far apart its cross-sections are.
 const ROAD_LIFT: f32 = 0.12;
 const ROAD_ROW: f32 = 16.0;
 
 /// `part` swept over `rows` (how far along the design each is, and the
-/// road's cross-section there) as textured triangles, `lift` above the road.
-pub(super) fn swept(part: &DesignPart, rows: &[(f32, gx_track::generate::CrossSection)], lift: f32, out: &mut Vec<f32>) {
-    let uv_at = usize::from(part.along.len() == 5);
-    if part.along.len() < uv_at + 2 || part.points.iter().any(|p| p.tail.len() < uv_at + 2) {
-        return;
-    }
+/// road's cross-section there) as triangles, `lift` above the road.
+pub(super) fn swept(part: &DesignPart, rows: &[(f32, gx_track::generate::CrossSection)], lift: f32, out: &mut Vec<[DrawnVertex; 3]>) {
     for pair in part.points.windows(2) {
-        let line: Vec<[[f32; 6]; 2]> = rows
-            .iter()
-            .map(|(along, section)| {
-                [0, 1].map(|k| {
-                    let v = gx_project::designs::section_vertex(part, *along, section, &pair[k]);
-                    let shade = 0.5 + 0.5 * (v[3] * 0.3 + v[4] * 0.95).abs().min(1.0);
-                    [v[0] + lift * section.up[0], v[1] + lift * section.up[1], v[2] + lift * section.up[2], v[6 + uv_at], v[7 + uv_at], shade]
-                })
-            })
-            .collect();
-        for two in line.windows(2) {
-            let quad = [two[0][0], two[0][1], two[1][0], two[1][1]];
-            for i in [0, 1, 2, 1, 3, 2] {
-                out.extend_from_slice(&quad[i]);
-            }
-        }
+        let vertex = |(along, section): &(f32, gx_track::generate::CrossSection), k: usize| {
+            let mut v = vertex_of(&gx_project::designs::section_vertex(part, *along, section, &pair[k]));
+            v.position = std::array::from_fn(|a| v.position[a] + lift * section.up[a]);
+            v
+        };
+        between(&rows.iter().map(|row| [vertex(row, 0), vertex(row, 1)]).collect::<Vec<_>>(), out);
     }
 }
 
@@ -231,7 +259,7 @@ pub(super) fn adjust_rows(ui: &mut egui::Ui, id: impl std::hash::Hash, now: &mut
         held |= egui::Popup::is_id_open(ui.ctx(), picker);
         ui.end_row();
         ui.label("Invert").on_hover_text("Every colour turned into its opposite, before the rest");
-        ui.checkbox(&mut now.invert, "");
+        ui.check(&mut now.invert, "");
         ui.end_row();
     });
     held
@@ -252,46 +280,105 @@ fn mesh_label(part: &gx_track::layout::DesignPart) -> String {
 impl Default for Designer {
     fn default() -> Self {
         let camera = Camera::looking([105.0, 55.0, 185.0], [0.0, 4.0, 0.0], 0.7);
-        Self { selected: None, mesh: None, preview_rect: None, stage: 1, at: 200.0, view: TexView::default(), camera, apart: 0.0, art: HashMap::new(), looking: false, look: (1, 200.0), spot: (None, u32::MAX), captures: HashMap::new(), road_view: TexView::over_scene(), images: HashMap::new(), adjusting: None, piece: None }
+        Self { selected: None, mesh: None, preview_rect: None, last_course: None, tried: HashMap::new(), spot_edit: None, view: GameView::alone(), camera, apart: 0.0, art: HashMap::new(), spot: (None, u32::MAX), captures: HashMap::new(), road_view: GameView::default(), materials: HashMap::new(), images: HashMap::new(), adjusting: None, piece: None }
     }
 }
 
+/// How long a part of the road is to begin with.
+const PART: f32 = 600.0;
+
+/// How strongly Texture mode shows the road behind buildings (0 to 1): what
+/// is being textured is never out of sight.
+pub(super) const HIDDEN_ROAD: f32 = 0.7;
+
 impl TrackTab {
-    /// A name no design has yet, starting from `base`.
-    fn free_design_name(&self, base: &str) -> String {
-        let taken = |name: &str| self.doc.layout.designs.iter().any(|d| d.name == name);
-        if !taken(base) {
-            return base.to_string();
+    /// The stretch of the lap road a look goes on: the marked stretch, else
+    /// the marked area's, else the picked look's, else the whole lap (`true`).
+    pub(super) fn look_target(&self) -> Result<(f32, f32, bool), String> {
+        if self.timeline.route.is_some() {
+            return Err("A look goes on the lap road only. On a branch, drag a texture onto the road".into());
         }
-        (2..).map(|n| format!("{base} {n}")).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
-    }
-
-    /// Capture the road design of the chosen course at the chosen spot and
-    /// add it to the track's designs, selected.
-    pub(super) fn capture_design(&mut self) -> Result<(), String> {
-        let (stage, at) = (self.designer.stage, self.designer.at);
-        let course = gx_track::courses::course_name(stage).map_or_else(|| format!("stage {stage}"), |(_, course)| course.to_string());
-        let name = self.free_design_name(&course);
-        let (design, notes) = gx_project::designs::capture(&self.retail_iso, stage, at, &name).map_err(|e| e.to_string())?;
-        let parts = design.parts.len();
-        self.doc.add_design(design)?;
-        self.designer.selected = Some(self.doc.layout.designs.len() - 1);
-        self.designer.looking = false;
-        self.status = format!("design {name:?}: {parts} meshes of {course}'s road{}", if notes.is_empty() { String::new() } else { format!(" · {}", notes.join("; ")) });
-        Ok(())
-    }
-
-    /// Use the selected design on the marked stretch of the lap road, or
-    /// (`whole`) on the whole lap.
-    pub(super) fn use_design(&mut self, whole: bool) -> Result<(), String> {
-        let design = self.designer.selected.and_then(|i| self.doc.layout.designs.get(i)).ok_or("Select a design first")?.name.clone();
         let lap = self.lap_length();
-        let (from, to) = match self.timeline.range.filter(|_| !whole && self.timeline.route.is_none()) {
-            Some(range) => range,
-            None if whole => (0.0, lap),
-            None => return Err("Mark a stretch of the road first (click the road, then Shift+click further on)".into()),
+        if self.doc.layout.open || lap <= 0.0 {
+            return Err("Close the lap first: a look goes on a whole lap road".into());
+        }
+        let area = self.areas.first().filter(|a| a.route.is_none()).map(|a| (a.from, a.to));
+        let picked = self.designer.piece.filter(|p| !matches!(p, Piece::Paint(..))).and_then(|p| self.piece_area(p)).map(|a| (a.from, a.to));
+        Ok(match self.timeline.range.or(area).or(picked).map(|(from, to)| (from.max(0.0), to.min(lap))) {
+            Some((from, to)) if from > 1.0 || to < lap - 1.0 => (from, to, false),
+            _ => (0.0, lap, true),
+        })
+    }
+
+    /// Draw the marked stretch (or the whole lap) as retail course `stage`
+    /// draws its road, at lap distance `at` of it (`None`: the first spot
+    /// that can be read). The disc is read on a worker;
+    /// [`Self::poll_course_look`] draws with what it finds.
+    pub(super) fn look_like_course(&mut self, stage: u8, at: Option<f32>) {
+        let (from, to) = match self.look_target() {
+            _ if self.look_rx.is_some() => {
+                self.status = "A course's road is still being read".into();
+                return;
+            }
+            Ok((from, to, _)) => (from, to),
+            Err(reason) => {
+                self.status = reason;
+                return;
+            }
         };
-        self.doc.add_design_use(DesignUse { design, from, to, adjust: None, hidden: false })
+        let name = gx_track::courses::course_name(stage).map_or_else(|| format!("Stage {stage:02}"), |(_, course)| course.to_string());
+        self.status = format!("Reading {name}'s road from the disc…");
+        let iso = self.retail_iso.clone();
+        self.look_rx = Some(crate::jobs::start(move || {
+            let (design, at) = course_road(&iso, stage, at, &name)?;
+            Ok(CourseLook { design, stage, at, from, to })
+        }));
+    }
+
+    pub(super) fn poll_course_look(&mut self, ctx: &egui::Context) {
+        let Some(ended) = crate::jobs::poll(&mut self.look_rx) else {
+            if self.look_rx.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            return;
+        };
+        match ended.result("Reading the course's road").and_then(|look| self.draw_course_look(look)) {
+            Ok(done) => self.edited_as(Ok(()), done),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Draw the stretch a course's road was read for with it.
+    pub(super) fn draw_course_look(&mut self, look: CourseLook) -> Result<String, String> {
+        let CourseLook { design, stage, at, from, to } = look;
+        let parts = design.parts.clone();
+        // (A look the track had already is the user's: it is not one tried out.)
+        let kept = self.doc.layout.designs.iter().any(|d| d.parts == parts && !self.designer.tried.contains_key(&d.name));
+        let name = self.draw_stretch(Some(design), from, to)?.unwrap_or_default();
+        self.designer.last_course = Some((stage, at));
+        if !kept {
+            self.designer.tried.insert(name, (stage, at, parts));
+        }
+        Ok(format!("{from:.0} – {to:.0} looks like {}", crate::asset_browser::stage_label(stage)))
+    }
+
+    /// Draw `from`–`to` with `design` (`None`: the plain road) in place of
+    /// what is there. A course's look that was only tried out, and is on no
+    /// road any more, goes from the track's looks again.
+    pub(super) fn draw_stretch(&mut self, design: Option<Design>, from: f32, to: f32) -> Result<Option<String>, String> {
+        let layout = &self.doc.layout;
+        let spare: Vec<String> = layout.designs.iter().filter(|d| self.designer.tried.get(&d.name).is_some_and(|t| t.2 == d.parts)).map(|d| d.name.clone()).collect();
+        let name = self.doc.draw_stretch(design, from, to, &spare)?;
+        // What was drawn is picked, and the preview goes to it.
+        self.designer.piece = name.is_some().then(|| Piece::Use(self.doc.layout.design_uses.len() - 1));
+        self.designer.mesh = None;
+        if self.timeline.range.is_none() && !(from..=to).contains(&self.timeline.cursor.unwrap_or(0.0)) {
+            self.timeline.cursor = Some(from + 0.5);
+        }
+        // The preview shows what is drawn there now.
+        self.designer.spot = (None, u32::MAX);
+        self.forget_textures();
+        Ok(name)
     }
 
     /// A retail stage's models and textures, from the source ISO (each
@@ -301,9 +388,63 @@ impl TrackTab {
         let art = self.designer.art.entry(stage).or_insert_with(|| {
             let disc = gx_formats::disc::Disc::open(&iso).ok()?;
             let read = |ext: &str| gx_formats::lz::decompress(&disc.read_raw(format!("stage/st{stage:02}.{ext}.lz").as_bytes()).ok()?).ok();
-            Some(StageArt { gma: read("gma")?, tpl: gx_formats::stage_tpl::File::parse(&read("tpl")?).ok()? })
+            let tpl = read("tpl")?;
+            Some(StageArt { gma: read("gma")?, tpl: gx_formats::stage_tpl::File::parse(&tpl).ok()?, textures: Textures::new(&tpl).ok()? })
         });
         art.as_ref()
+    }
+
+    /// The material `of` names, as the game draws it, without triangles.
+    fn material_art(&mut self, of: &MaterialRef) -> Option<GameMesh> {
+        let key = (of.stage, of.model.clone(), of.submesh);
+        if let Some(known) = self.designer.materials.get(&key) {
+            return known.clone();
+        }
+        self.stage_art(of.stage);
+        let art = self.designer.art.get_mut(&of.stage).and_then(Option::as_mut);
+        let read = art.and_then(|art| {
+            let (_, start, end) = gx_formats::gma::named_models(&art.gma).ok()?.into_iter().find(|m| m.0 == of.model)?;
+            let mut mesh = art.textures.meshes(&art.gma[start..end]).ok()?.into_iter().nth(of.submesh)?;
+            mesh.triangles = Vec::new();
+            Some(mesh)
+        });
+        self.designer.materials.insert(key, read.clone());
+        read
+    }
+
+    /// How a build draws `part`, without triangles: its material with the
+    /// textures and colours of its own, and `recolour` over them all.
+    fn part_art(&mut self, part: &DesignPart, recolour: Option<&Adjust>) -> Option<GameMesh> {
+        let Some(mut mesh) = self.material_art(&part.material) else {
+            let mut image = self.drawn_texture(part)?;
+            if let Some(recolour) = recolour {
+                recolour.apply(&mut image.rgba);
+            }
+            return Some(plain_material(image, part.barrier));
+        };
+        for k in 0..mesh.textures.len() {
+            if let Some(Some(texture)) = part.textures.get(k) {
+                mesh.textures[k] = self.kept_texture(&format!("own {texture:?}"), texture).map(Arc::new);
+            }
+            let steps: Vec<&Adjust> = part.adjustment(k).into_iter().chain(recolour).collect();
+            if let (Some(image), false) = (&mut mesh.textures[k], steps.is_empty()) {
+                let image = Arc::make_mut(image);
+                steps.into_iter().for_each(|step| step.apply(&mut image.rgba));
+            }
+        }
+        // (A build draws designs from both sides.)
+        mesh.material.flags |= SUBMESH_DOUBLE_SIDED;
+        Some(mesh)
+    }
+
+    /// The pixels of `texture`, read once and kept as `key`.
+    fn kept_texture(&mut self, key: &str, texture: &TextureRef) -> Option<RgbaImage> {
+        if let Some(image) = self.designer.images.get(key) {
+            return image.clone();
+        }
+        let image = self.ref_texture(texture);
+        self.designer.images.insert(key.to_string(), image.clone());
+        image
     }
 
     /// The pixels of a texture named by the layout: a PNG of the track
@@ -362,8 +503,12 @@ impl TrackTab {
         let key = hasher.finish();
         if !self.designer.view.has(key) {
             let apart = self.designer.apart;
-            let batches = preview_batches(design, width, apart, lit, |i| self.drawn_texture(&design.parts[i]));
-            self.designer.view.set(key, batches);
+            let unlit = self.roads_are_unlit();
+            let mut drawn = Prepared::default();
+            for (mesh, bright) in preview_meshes(design, width, apart, lit, |i| self.part_art(&design.parts[i], None)) {
+                drawn.add(&mesh, How { bright, unlit, ..How::default() }, std::iter::once(|v| v));
+            }
+            self.designer.view.set(key, drawn.sorted());
         }
         let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 190.0), egui::Sense::click_and_drag());
         self.designer.preview_rect = Some(rect);
@@ -394,22 +539,20 @@ impl TrackTab {
             top_col,
         );
         if self.designer.view.failed() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "the preview needs OpenGL", egui::FontId::proportional(13.0), egui::Color32::GRAY);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "the preview needs OpenGL", crate::theme::words(ui.painter().ctx()), egui::Color32::GRAY);
         } else {
-            let resolved = self.doc.layout.atmosphere.resolve(self.slot);
-            let mut atmo_gl = crate::gl_view::AtmosphereGl::from_resolved(&resolved);
+            let resolved = self.doc.layout.atmosphere.resolve(self.sky_slot());
+            let mut atmo_gl = crate::gl_view::AtmosphereGl::from_resolved(&resolved, self.slot);
             atmo_gl.fog_enabled = false;
-            ui.painter().add(self.designer.view.callback_with_atmosphere(rect, &self.designer.camera, Some(atmo_gl)));
+            ui.painter().add(self.designer.view.callback(rect, &self.designer.camera, Some(atmo_gl), 0.0, 0.0));
         }
         if response.dragged() {
             let d = response.drag_delta();
             self.designer.camera.orbit(d.x, d.y);
         }
-        if response.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                self.designer.camera.zoom((1.0 - scroll * 0.002).clamp(0.8, 1.25));
-            }
+        let scroll = crate::kit::wheel(ui, &response);
+        if scroll != 0.0 {
+            self.designer.camera.zoom((1.0 - scroll * 0.002).clamp(0.8, 1.25));
         }
         response.on_hover_text("drag: turn · wheel: zoom · click a mesh: pick it");
         ui.horizontal(|ui| {
@@ -549,11 +692,11 @@ impl TrackTab {
 
     /// The lap road as the game draws it, for the main 3D view: every
     /// stretch with the meshes and textures of what it is drawn with — a
-    /// design, a retail look's road (as it is at the look's middle) or the
-    /// plain road's surface. Tube stretches and gaps are left out.
-    pub(super) fn road_batches(&mut self) -> Vec<Batch> {
+    /// design or the plain road's surface (an imported look is drawn by
+    /// `crate::road_art`). Tube stretches and gaps are left out.
+    pub(super) fn road_meshes(&mut self) -> Vec<GameMesh> {
         let layout = self.doc.layout.clone();
-        let Some(track) = self.samples().filter(|_| !layout.open) else { return Vec::new() };
+        let Some(track) = self.samples() else { return Vec::new() };
         let (sampler, samples) = (&track.0, &track.1);
         let lap = sampler.length();
         let mut cuts = vec![0.0, lap];
@@ -568,11 +711,12 @@ impl TrackTab {
             let i = samples.partition_point(|s| s.distance < d).min(samples.len().saturating_sub(1));
             samples.get(i).is_some_and(|s| s.rim.len() <= 2) && !layout.gaps.iter().any(|g| (g.from..=g.to).contains(&d))
         };
-        let mut batches: Vec<Batch> = Vec::new();
+        let mut meshes: Vec<GameMesh> = Vec::new();
         let mut places: HashMap<String, Option<usize>> = HashMap::new();
         for cut in cuts.windows(2) {
             let (from, to) = (cut[0], cut[1]);
-            if to - from < 1.0 {
+            // (Looks need a closed lap; what is painted shows on any road.)
+            if to - from < 1.0 || layout.open {
                 continue;
             }
             let middle = (from + to) / 2.0;
@@ -583,12 +727,12 @@ impl TrackTab {
             let look = layout.looks.iter().find(|l| !l.hidden && (l.span().0..=l.span().1).contains(&middle));
             let (design, absolute) = match (used, look) {
                 (Some(design), _) => (design.clone(), false),
-                (None, Some(look)) => {
-                    let source = (((look.source_from + look.source_to) / 2.0) / 25.0).round() * 25.0;
-                    match self.captured(look.stage, source) {
-                        Ok(design) => (design, false),
-                        Err(_) => continue,
-                    }
+                // (The look itself is `road_art`'s; a build has the plain
+                // road's barriers beside it.)
+                (None, Some(_)) => {
+                    let mut barriers = plain.clone();
+                    barriers.parts.retain(|p| p.barrier);
+                    (barriers, true)
                 }
                 (None, None) => (plain.clone(), true),
             };
@@ -603,21 +747,13 @@ impl TrackTab {
                 }
             }
             for part in design.parts.iter().filter(|p| !p.hidden) {
-                let key = format!("{:?} {:?} {:?} {recolour:?}", part.material, part.textures.first(), part.adjustment(0));
+                let key = format!("{:?} {:?} {:?} {recolour:?}", part.material, part.textures, part.adjust);
                 let place = match places.get(&key) {
                     Some(place) => *place,
                     None => {
-                        let place = self.drawn_texture(part).map(|mut image| {
-                            if let Some(recolour) = &recolour {
-                                recolour.apply(&mut image.rgba);
-                            }
-                            let blend = if part.barrier || crate::tex_view::has_partial_alpha(&image.rgba) {
-                                crate::tex_view::BlendMode::AlphaBlend
-                            } else {
-                                crate::tex_view::BlendMode::Opaque
-                            };
-                            batches.push(Batch { rgba: image.rgba, width: image.width, height: image.height, vertices: Vec::new(), blend });
-                            batches.len() - 1
+                        let place = self.part_art(part, recolour.as_ref()).map(|mesh| {
+                            meshes.push(mesh);
+                            meshes.len() - 1
                         });
                         places.insert(key, place);
                         place
@@ -625,61 +761,64 @@ impl TrackTab {
                 };
                 let Some(place) = place else { continue };
                 for run in runs.iter().filter(|run| run.len() >= 2) {
-                    swept(part, run, ROAD_LIFT, &mut batches[place].vertices);
+                    swept(part, run, ROAD_LIFT, &mut meshes[place].triangles);
                 }
             }
         }
-        // The lap road's painted areas over it, each with its texture and its colours.
-        for paint in layout.paint.iter().filter(|p| !p.hidden) {
-            let key = format!("paint {:?}", paint.texture);
-            let image = match self.designer.images.get(&key) {
-                Some(image) => image.clone(),
-                None => {
-                    let image = self.ref_texture(&paint.texture);
-                    self.designer.images.insert(key, image.clone());
-                    image
-                }
-            };
-            let Some(mut image) = image else { continue };
+        // The painted areas over the lap road and the branches' roads, each with its texture and its colours.
+        let routes = self.preview.routes.clone();
+        let on_branches = crate::branch_edit::live_routes(&routes, &layout).filter_map(|r| Some((r.sampler.as_ref()?, &layout.branches[r.k].paint)));
+        let painted = std::iter::once((sampler, &layout.paint)).chain(on_branches).flat_map(|(on, paint)| paint.iter().map(move |p| (on, p)));
+        for (sampler, paint) in painted.filter(|(_, p)| !p.hidden) {
+            let Some(mut image) = self.kept_texture(&format!("paint {:?}", paint.texture), &paint.texture) else { continue };
             if let Some(adjust) = Adjust::some(paint.adjust.as_ref()) {
                 adjust.apply(&mut image.rgba);
             }
-            let mut vertices = Vec::new();
-            for strip in gx_track::generate::GeneratedTrack::paint_strips_on(sampler, paint, 2.5 * ROAD_LIFT) {
-                for three in strip.windows(3).filter(|three| three.iter().all(|v| v.len() >= 8)) {
-                    for v in three {
-                        vertices.extend_from_slice(&[v[0], v[1], v[2], v[6], v[7], 1.0]);
-                    }
-                }
-            }
-            let blend = if crate::tex_view::has_partial_alpha(&image.rgba) {
-                crate::tex_view::BlendMode::AlphaBlend
-            } else {
-                crate::tex_view::BlendMode::Opaque
-            };
-            batches.push(Batch { rgba: image.rgba, width: image.width, height: image.height, vertices, blend });
+            // A build draws them in the template road's material, every layer
+            // of it with the area's texture.
+            let mut mesh = plain.parts.first().and_then(|road| self.material_art(&road.material)).unwrap_or_else(|| plain_material(image.clone(), false));
+            let image = Arc::new(image);
+            mesh.textures.iter_mut().for_each(|t| *t = Some(image.clone()));
+            let strips = gx_track::generate::GeneratedTrack::paint_strips_on(sampler, paint, 2.5 * ROAD_LIFT);
+            mesh.triangles = of_strips(strips.into_iter().map(|strip| strip.iter().map(|v| vertex_of(v)).collect()));
+            meshes.push(mesh);
         }
-        batches.retain(|batch| !batch.vertices.is_empty());
-        batches
+        meshes.retain(|mesh| !mesh.triangles.is_empty());
+        meshes
+    }
+
+    /// Whether the slot's venue draws its roads unlit.
+    fn roads_are_unlit(&self) -> bool {
+        gx_track::CourseSlot::new(u16::from(self.slot)).is_ok_and(gx_project::road_unlit)
     }
 
     /// Texture mode's main view: the road drawn with its textures over the
     /// scene (`rect` and the camera are the 3D view's).
     pub(super) fn textured_road(&mut self, painter: &egui::Painter, rect: egui::Rect) {
-        let key = self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.preview.scenes.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ self.designer.images.len() as u64;
+        let key = self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.preview.scenes.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ self.designer.images.len() as u64 ^ u64::from(self.slot) << 32;
         if !self.designer.road_view.has(key) {
-            let batches = self.road_batches();
+            let unlit = self.roads_are_unlit();
+            let mut drawn = Prepared::default();
+            for mesh in self.road_meshes() {
+                drawn.add(&mesh, How { unlit, ..How::default() }, std::iter::once(|v| v));
+            }
             // (Reading textures grew the cache: the key that holds from now on.)
-            let key = self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.preview.scenes.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ self.designer.images.len() as u64;
-            self.designer.road_view.set(key, batches);
+            let key = self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.preview.scenes.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ self.designer.images.len() as u64 ^ u64::from(self.slot) << 32;
+            self.designer.road_view.set(key, drawn.sorted());
         }
         if !self.designer.road_view.failed() {
-            let atmo_gl = self.view3d.show_skybox.then(|| {
-                let resolved = self.doc.layout.atmosphere.resolve(self.slot);
-                crate::gl_view::AtmosphereGl::from_resolved(&resolved).with_game_lighting(self.view3d.game_lighting)
-            });
-            painter.add(self.designer.road_view.callback_with_atmosphere(rect, &self.camera, atmo_gl));
+            let atmo_gl = self.live_atmosphere();
+            painter.add(self.designer.road_view.callback(rect, &self.camera, atmo_gl, self.view3d.texture_clock, if self.mode == super::commands::Mode::Texture { HIDDEN_ROAD } else { 0.0 }));
         }
+    }
+
+    /// Whether the view draws the road with its textures: in Texture mode
+    /// and the Studio always; elsewhere when the track has some of its own,
+    /// unless the View menu says otherwise.
+    pub(super) fn road_is_textured(&self) -> bool {
+        let l = &self.doc.layout;
+        let own = l.road_texture.is_some() || l.barrier_texture.is_some() || l.paint.iter().chain(l.branches.iter().flat_map(|b| &b.paint)).any(|p| !p.hidden) || l.looks.iter().any(|k| !k.hidden) || l.design_uses.iter().any(|u| !u.hidden);
+        self.mode == super::commands::Mode::Texture || self.studio_open || self.view3d.show_textures.unwrap_or(own)
     }
 
     /// The lap distance the designer is about: the marked stretch's start,
@@ -724,82 +863,163 @@ impl TrackTab {
         let used = layout.design_uses.iter().find(|u| self.timeline.route.is_none() && !u.hidden && (u.from..=u.to).contains(&at));
         // (A road drawn another way is shown as it is: see `road_design`.)
         self.designer.selected = used.and_then(|u| layout.designs.iter().position(|d| d.name == u.design));
-        self.designer.looking = false;
         self.designer.spot = self.spot_key();
         if !self.tab_shown(super::SideTab::Inspect) {
             self.show_tab(super::SideTab::Inspect);
         }
     }
 
-    /// What the selected spot or stretch of the lap road is drawn with now.
-    fn drawn_here(&mut self, ui: &mut egui::Ui) {
-        let (at, title) = match (self.timeline.range, self.timeline.cursor) {
-            (Some((from, to)), _) => (from + 0.5, format!("Road {from:.0} – {to:.0}")),
-            (None, Some(at)) => (at, format!("Road at {at:.0}")),
-            (None, None) => (0.0, "The road at the start (click a road to see another spot)".to_string()),
-        };
-        let layout = self.doc.layout.clone();
-        if let Some(k) = self.timeline.route {
-            egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-                ui.strong(format!("Branch {}'s road", k + 1));
-                ui.label("drawn as the plain road:");
-                self.texture_fields(ui);
-            });
-            ui.add_space(4.0);
-            return;
-        }
-        egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-            ui.strong(title);
-            let used = layout.design_uses.iter().find(|u| !u.hidden && (u.from..=u.to).contains(&at));
-            let look = layout.looks.iter().find(|l| !l.hidden && (l.span().0..=l.span().1).contains(&at));
-            let paint = layout.paint.iter().filter(|p| !p.hidden && (p.from..=p.to).contains(&at)).count();
-            match (used, look) {
-                (Some(used), _) => {
-                    let index = layout.designs.iter().position(|d| d.name == used.design);
-                    let c = design_colour(index.unwrap_or(0));
-                    ui.horizontal(|ui| {
-                        ui.colored_label(egui::Color32::from_rgb(c[0], c[1], c[2]), "■");
-                        ui.label(format!("drawn with the design {:?} ({:.0} – {:.0})", used.design, used.from, used.to));
-                    });
-                }
-                (None, Some(look)) => {
-                    ui.label(format!("drawn as {}'s own road ({:.0} – {:.0} of its lap)", crate::asset_browser::stage_label(look.stage), look.source_from, look.source_to));
-                }
-                (None, None) => {
-                    ui.label("drawn as the plain road:");
-                    self.texture_fields(ui);
-                    // A marked stretch takes a design right here.
-                    if let (Some((from, to)), false) = (self.timeline.range, layout.designs.is_empty()) {
-                        ui.menu_button(format!("Draw {from:.0} – {to:.0} with a design"), |ui| {
-                            for design in &layout.designs {
-                                if ui.button(&design.name).clicked() {
-                                    let result = self.doc.add_design_use(DesignUse { design: design.name.clone(), from, to, adjust: None, hidden: false });
-                                    self.edited(result);
-                                    self.designer.spot = (None, u32::MAX);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-            if paint > 0 {
-                ui.weak(format!("{paint} painted area(s) lie over it here (click one on the road to pick it; the Sections module lists them all)"));
-            }
-        });
-        ui.add_space(4.0);
-        // The picked section is edited here when the Sections module is not open.
-        if self.designer.piece.is_some() && !self.tab_shown(super::SideTab::Sections) {
-            self.piece_editor(ui);
-            ui.add_space(4.0);
+    /// The look the stretch `from`–`to` has: a design's or an imported
+    /// road's piece that covers it, the plain road (`Ok(None)`), or several
+    /// of them (`Err`).
+    fn look_on(&self, from: f32, to: f32) -> Result<Option<Piece>, ()> {
+        let layout = &self.doc.layout;
+        let uses = layout.design_uses.iter().enumerate().filter(|(_, u)| !u.hidden).map(|(i, u)| (Piece::Use(i), (u.from, u.to)));
+        let looks = layout.looks.iter().enumerate().filter(|(_, l)| !l.hidden).map(|(i, l)| (Piece::Look(i), l.span()));
+        let over: Vec<_> = uses.chain(looks).filter(|(_, (a, b))| *a < to - 0.5 && from + 0.5 < *b).collect();
+        match over[..] {
+            [] => Ok(None),
+            [(piece, (a, b))] if a <= from + 1.0 && to - 1.0 <= b => Ok(Some(piece)),
+            _ => Err(()),
         }
     }
 
-    /// Texture mode's panel.
-    pub(super) fn designer_panel(&mut self, ui: &mut egui::Ui) {
-        let mut result: Option<Result<(), String>> = None;
-        let designs = self.doc.layout.designs.clone();
-        if self.designer.selected.is_some_and(|i| i >= designs.len()) {
+    /// The stretch the panel is about, and the one thing to choose for it:
+    /// what its road looks like.
+    /// The whole lap, or one part of it and where that lies: the same
+    /// stretch as the one marked on the road and the timeline.
+    fn stretch_chooser(&mut self, ui: &mut egui::Ui, mut from: f32, mut to: f32, whole: bool) -> (f32, f32) {
+        let lap = self.lap_length();
+        ui.horizontal_wrapped(|ui| {
+            if crate::kit::chip(ui, whole, "The whole lap") && !whole {
+                self.areas.clear();
+                self.designer.piece = None;
+                self.timeline.range = None;
+                (from, to) = (0.0, lap);
+            }
+            if crate::kit::chip(ui, !whole, "One part") && whole {
+                // From the spot last clicked, as long as there is lap left.
+                let length = PART.min(lap / 2.0);
+                from = self.spot().clamp(0.0, lap - length);
+                to = from + length;
+                self.timeline.range = Some((from, to));
+                self.see_road(from);
+            }
+        });
+        if !whole {
+            let before = (from, to);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("From");
+                ui.add(egui::DragValue::new(&mut from).range(0.0..=(to - 10.0).max(0.0)).speed(5.0).max_decimals(0));
+                ui.label("to");
+                ui.add(egui::DragValue::new(&mut to).range((from + 10.0).min(lap)..=lap).speed(5.0).max_decimals(0));
+                if ui.small_button("See it").on_hover_text("Put the camera over the road where this part begins").clicked() {
+                    self.see_road(from);
+                }
+            });
+            if (from, to) != before {
+                self.areas.clear();
+                self.designer.piece = None;
+                self.timeline.range = Some((from, to));
+            }
+            ui.weak("Drag the numbers, or click the road and Shift+click further on.");
+        }
+        (from, to)
+    }
+
+    fn look_chooser(&mut self, ui: &mut egui::Ui) {
+        if let Some(k) = self.timeline.route {
+            ui.strong(format!("Branch {}'s road", k + 1));
+            ui.weak("A branch is drawn as the plain road. Drag a texture onto it to paint it; course looks go on the lap road.");
+            return;
+        }
+        let (from, to, whole) = match self.look_target() {
+            Ok(target) => target,
+            Err(reason) => {
+                ui.weak(reason);
+                return;
+            }
+        };
+        let (from, to) = self.stretch_chooser(ui, from, to, whole);
+        let now = self.look_on(from, to);
+        let used = match now {
+            Ok(Some(Piece::Use(i))) => self.doc.layout.design_uses.get(i).map(|u| u.design.clone()),
+            _ => None,
+        };
+        let shown = match (now, &used) {
+            (Err(()), _) => "Several looks".to_string(),
+            (_, Some(name)) => name.clone(),
+            (Ok(Some(piece)), _) => self.piece_words(piece).map_or_else(String::new, |w| w.1),
+            (Ok(None), _) => "The plain road".to_string(),
+        };
+        let reading = self.look_rx.is_some();
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            ui.label("Looks like");
+            ui.add_enabled_ui(!reading, |ui| {
+                egui::ComboBox::from_id_salt("looks_like").selected_text(shown).width((ui.available_width() - 30.0).clamp(80.0, 220.0)).truncate().height(360.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(now == Ok(None), "The plain road").clicked() {
+                        choice = Some(LookChoice::Plain);
+                    }
+                    for (i, design) in self.doc.layout.designs.iter().enumerate() {
+                        if i == 0 {
+                            ui.weak("This track's looks");
+                        }
+                        if ui.selectable_label(used.as_ref() == Some(&design.name), &design.name).clicked() {
+                            choice = Some(LookChoice::Kept(i));
+                        }
+                    }
+                    ui.weak("Courses");
+                    for stage in super::roads_ui::COURSE_STAGES.into_iter().filter(|s| !NO_LOOK.contains(s)) {
+                        if ui.selectable_label(false, crate::asset_browser::stage_label(stage)).clicked() {
+                            choice = Some(LookChoice::Course(stage, None));
+                        }
+                    }
+                });
+            });
+            if reading {
+                ui.spinner();
+            }
+        });
+        // A course's road changes along its lap: take it from another spot.
+        if let Some((stage, at, _)) = used.as_ref().and_then(|name| self.designer.tried.get(name)) {
+            let (stage, at) = (*stage, *at);
+            ui.horizontal(|ui| {
+                ui.label("Taken at").on_hover_text("How far round that course's lap its road is copied from. Its road changes along the way: try another spot");
+                let mut spot = self.designer.spot_edit.unwrap_or(at);
+                let field = ui.add_enabled(!reading, egui::DragValue::new(&mut spot).range(0.0..=100_000.0).speed(10.0).max_decimals(0));
+                if spot != at {
+                    self.designer.spot_edit = Some(spot);
+                }
+                if !field.dragged() && !field.has_focus() && self.designer.spot_edit.take().is_some() && spot != at {
+                    choice = Some(LookChoice::Course(stage, Some(spot)));
+                }
+            });
+        }
+        if !whole
+            && !self.paint_targets().is_empty()
+            && ui.button("Recolour the plain road here").on_hover_text("Paints the marked part with the road's present texture, as a piece of its own: its colours can then be changed without touching the rest of the road. A texture dragged onto the road does the same with that texture").clicked()
+        {
+            let result = self.paint_marked_as_it_is();
+            self.edited(result);
+        }
+        let design = match choice {
+            None => return,
+            Some(LookChoice::Course(stage, at)) => return self.look_like_course(stage, at),
+            Some(LookChoice::Plain) => None,
+            Some(LookChoice::Kept(i)) => self.doc.layout.designs.get(i).cloned(),
+        };
+        match self.draw_stretch(design, from, to) {
+            Ok(name) => self.edited_as(Ok(()), format!("{from:.0} – {to:.0} looks like {}", name.as_deref().unwrap_or("the plain road"))),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Texture mode's panel, "Road look": what the marked stretch (or the
+    /// lap) looks like, the picked piece of road, the preview, everything
+    /// the road is drawn with, and the track's looks with their meshes.
+    pub(super) fn road_look_panel(&mut self, ui: &mut egui::Ui) {
+        if self.designer.selected.is_some_and(|i| i >= self.doc.layout.designs.len()) {
             self.designer.selected = None;
         }
         self.designer.preview_rect = None;
@@ -807,107 +1027,83 @@ impl TrackTab {
         if self.designer.spot != self.spot_key() {
             self.design_under_selection();
         }
-        self.drawn_here(ui);
-        // The preview: the design picked in the list, the other course's
-        // road being looked at, or else what this road is drawn with.
-        let pointer_down = ui.input(|i| i.pointer.any_down());
-        if !pointer_down {
-            self.designer.look = (self.designer.stage, self.designer.at);
+        egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(crate::theme::palette(ui.ctx()).corners()).show(ui, |ui| self.look_chooser(ui));
+        ui.add_space(4.0);
+        if self.designer.piece.is_some() {
+            self.piece_editor(ui);
+            ui.add_space(4.0);
         }
+        // (Read after the parts above: they may have changed the looks.)
+        let mut result: Option<Result<(), String>> = None;
+        let designs = self.doc.layout.designs.clone();
         let (title, shown) = match self.designer.selected.and_then(|i| designs.get(i)) {
             Some(design) => (format!("Preview · {}", design.name), Ok(design.clone())),
-            None if self.designer.looking => {
-                let (stage, at) = self.designer.look;
-                (format!("Preview · {} at {at:.0} (not added yet)", crate::asset_browser::stage_label(stage)), self.captured(stage, at))
-            }
             None => ("Preview · this road".to_string(), self.road_design()),
         };
-        let lit = self.designer.selected.and_then(|i| self.designer.mesh.filter(|m| m.0 == i).map(|m| m.1));
+        let picked = self.designer.selected.and_then(|i| Some((i, designs.get(i)?)));
+        let lit = picked.and_then(|(i, _)| self.designer.mesh.filter(|m| m.0 == i).map(|m| m.1));
         group(ui, &title, true, |ui| match &shown {
             Ok(design) => {
-                let picked = self.design_preview(ui, design, lit);
-                if let (Some(i), Some(k)) = (self.designer.selected, picked) {
+                let clicked = self.design_preview(ui, design, lit);
+                if let (Some((i, _)), Some(k)) = (picked, clicked) {
                     // (A click on the picked mesh lets go of it.)
                     self.designer.mesh = (lit != Some(k)).then_some((i, k));
                 }
-                if self.designer.selected.is_none() {
-                    ui.weak(design.parts.iter().map(mesh_label).collect::<Vec<_>>().join(" · "));
-                }
-                if self.designer.selected.is_none() && self.designer.looking && ui.button("Add it to the track's designs").clicked() {
-                    result = Some(self.capture_design());
+                match (picked, lit) {
+                    (Some((i, design)), Some(k)) if k < design.parts.len() => {
+                        ui.strong(mesh_label(&design.parts[k]));
+                        result = self.mesh_fields(ui, i, k, &design.parts[k]);
+                    }
+                    (Some(_), _) => {
+                        ui.weak("Click a mesh to change it.");
+                    }
+                    (None, _) => {
+                        ui.weak(design.parts.iter().map(mesh_label).collect::<Vec<_>>().join(" · "));
+                    }
                 }
             }
             Err(error) => {
-                ui.colored_label(egui::Color32::from_rgb(230, 120, 90), error);
+                ui.colored_label(crate::theme::palette(ui.ctx()).bad, error);
             }
         });
-        group(ui, &format!("Designs · {}", designs.len()), true, |ui| {
-            if designs.is_empty() {
-                ui.weak("No designs yet.");
-            }
-            for (i, design) in designs.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let used = self.doc.layout.design_uses.iter().filter(|u| u.design == design.name).count();
-                    let c = design_colour(i);
-                    ui.colored_label(egui::Color32::from_rgb(c[0], c[1], c[2]), "■").on_hover_text("Its colour in the 3D view: where it starts and ends on the road");
-                    if ui.selectable_label(self.designer.selected == Some(i), format!("{} · {} meshes", design.name, design.parts.len())).on_hover_text(format!("used in {used} place(s)")).clicked() {
-                        // (A second click lets go of it: the road's own look again.)
-                        self.designer.selected = if self.designer.selected == Some(i) { None } else { Some(i) };
-                        self.designer.looking = false;
-                    }
-                    if ui.small_button("✖").on_hover_text("Delete this design and take it off the road wherever it is used").clicked() {
-                        result = Some(self.doc.remove_design(i));
-                    }
-                });
-            }
-            ui.separator();
-            ui.label("New from a course's road").on_hover_text("Pick a course and a spot of its lap: its road shows in the preview at once");
-            let before = (self.designer.stage, self.designer.at);
+        self.pieces_list(ui);
+        if !designs.is_empty() {
+            group(ui, &format!("This track's looks · {}", designs.len()), false, |ui| {
+                if let Some(change) = self.looks_list(ui, &designs, lit) {
+                    result = Some(change);
+                }
+            });
+        }
+        group(ui, "Plain road and barrier textures", false, |ui| self.texture_fields(ui));
+        match result {
+            Some(Ok(())) => self.last_edit = std::time::Instant::now(),
+            Some(Err(error)) => self.fail(error),
+            None => {}
+        }
+    }
+
+    /// The track's looks: pick one to see it, name it and show or hide its
+    /// meshes; delete one.
+    fn looks_list(&mut self, ui: &mut egui::Ui, designs: &[Design], lit: Option<usize>) -> Option<Result<(), String>> {
+        let mut result = None;
+        for (i, design) in designs.iter().enumerate() {
+            let on = self.designer.selected == Some(i);
             ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt("design_stage").selected_text(crate::asset_browser::stage_label(self.designer.stage)).height(320.0).show_ui(ui, |ui| {
-                    for stage in super::roads_ui::COURSE_STAGES {
-                        // (Picking the course already shown brings its road up again.)
-                        if ui.selectable_value(&mut self.designer.stage, stage, crate::asset_browser::stage_label(stage)).clicked() {
-                            (self.designer.looking, self.designer.selected) = (true, None);
-                        }
-                    }
-                });
-                ui.label("at");
-                crate::fields::resettable(ui, &mut self.designer.at, |v| egui::DragValue::new(v).range(0.0..=100_000.0).speed(10.0)).on_hover_text("How far round that course's lap its road is looked at: the meshes that make up the road there become the design");
+                let used = self.doc.layout.design_uses.iter().filter(|u| u.design == design.name).count();
+                let c = design_colour(i);
+                ui.colored_label(egui::Color32::from_rgb(c[0], c[1], c[2]), "■").on_hover_text("Its colour in the 3D view: where it starts and ends on the road");
+                if ui.small_button("✖").on_hover_text("Delete this look and take it off the road wherever it is used").clicked() {
+                    result = Some(self.doc.remove_design(i));
+                }
+                if ui.add(egui::Button::selectable(on, &design.name).truncate()).on_hover_text(format!("{} meshes · used in {used} place(s). Click to see and change it", design.parts.len())).clicked() {
+                    self.designer.selected = (!on).then_some(i);
+                    self.designer.mesh = None;
+                }
             });
-            if before != (self.designer.stage, self.designer.at) {
-                (self.designer.looking, self.designer.selected) = (true, None);
+            if !on {
+                continue;
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Apply to Road").on_hover_text("Capture this retail course's road design and apply it to the marked stretch (or whole lap)").clicked() {
-                    let stage = self.designer.stage;
-                    let at = self.designer.at;
-                    let name = gx_track::courses::course_name(stage)
-                        .map_or_else(|| format!("Stage {stage:02} Road"), |(_, c)| format!("{c} Road"));
-                    result = Some(match gx_project::designs::capture(&self.retail_iso, stage, at, &name) {
-                        Ok((design, _)) => {
-                            let lap = self.lap_length().max(100.0);
-                            let (from, to) = self.timeline.range.unwrap_or((0.0, lap));
-                            let dname = design.name.clone();
-                            let added = if !self.doc.layout.designs.iter().any(|d| d.name == dname) {
-                                self.doc.add_design(design)
-                            } else {
-                                Ok(())
-                            };
-                            added.and_then(|()| {
-                                self.doc.add_design_use(DesignUse { design: dname, from, to, adjust: None, hidden: false })
-                            })
-                        }
-                        Err(e) => Err(e.to_string()),
-                    });
-                }
-                if ui.button("Add to Library").on_hover_text("Add this design to the track's list without applying yet").clicked() {
-                    result = Some(self.capture_design());
-                }
-            });
-        });
-        if let Some((i, design)) = self.designer.selected.and_then(|i| Some((i, designs.get(i)?))) {
-            group(ui, &format!("Meshes of {}", design.name), true, |ui| {
+            ui.indent(("look_meshes", i), |ui| {
                 let mut name = design.name.clone();
                 ui.horizontal(|ui| {
                     ui.label("Name");
@@ -918,66 +1114,28 @@ impl TrackTab {
                 for (k, part) in design.parts.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let mut shown = !part.hidden;
-                        if ui.checkbox(&mut shown, "").on_hover_text("Draw this mesh").changed() {
+                        if ui.check(&mut shown, "").on_hover_text("Draw this mesh").changed() {
                             result = Some(self.doc.set_design_part_hidden(i, k, !shown));
                         }
-                        let (low, high) = part.points.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.across), h.max(p.across)));
-                        let (down, up) = part.points.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p.above), h.max(p.above)));
-                        let layers = part.along.len() / 2;
-                        if ui.selectable_label(lit == Some(k), mesh_label(part)).on_hover_text(format!(
-                            "across {:.0}% to {:.0}% of the road's width, {down:.1} to {up:.1} above it · {layers} texture layer(s) · material of {} mesh {} ({})",
+                        let span = |of: fn(&SectionPoint) -> f32| part.points.iter().map(of).fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+                        let ((low, high), (down, up)) = (span(|p| p.across), span(|p| p.above));
+                        let about = format!(
+                            "across {:.0}% to {:.0}% of the road's width, {down:.1} to {up:.1} above it · {} texture layer(s) · material of {} mesh {} ({})",
                             low * 100.0,
                             high * 100.0,
+                            part.along.len() / 2,
                             part.material.model,
                             part.material.submesh,
                             crate::asset_browser::stage_label(part.material.stage)
-                        )).clicked() {
+                        );
+                        if ui.selectable_label(lit == Some(k), mesh_label(part)).on_hover_text(about).clicked() {
                             self.designer.mesh = (lit != Some(k)).then_some((i, k));
                         }
                     });
-                    if lit == Some(k)
-                        && let Some(change) = self.mesh_fields(ui, i, k, part)
-                    {
-                        result = Some(change);
-                    }
-                }
-                if lit.is_none() {
-                    ui.weak("Select a mesh to edit.");
                 }
             });
-            group(ui, "Covers", true, |ui| {
-                let uses: Vec<(usize, DesignUse)> = self.doc.layout.design_uses.iter().cloned().enumerate().filter(|(_, u)| u.design == design.name).collect();
-                if uses.is_empty() {
-                    ui.weak("Not on the road yet.");
-                }
-                for (n, used) in uses {
-                    ui.horizontal(|ui| {
-                        if ui.link(format!("lap road {:.0} – {:.0}", used.from, used.to)).on_hover_text("Go there").clicked() {
-                            self.timeline.cursor = Some(used.from);
-                            self.timeline.range = Some((used.from, used.to));
-                        }
-                        if ui.small_button("✖").on_hover_text("Take the design off this stretch (the plain road is drawn again)").clicked() {
-                            result = Some(self.doc.remove_design_use(n));
-                        }
-                    });
-                }
-                let marked = self.timeline.range.filter(|_| self.timeline.route.is_none());
-                let label = marked.map_or("Use on the marked stretch".to_string(), |(from, to)| format!("Use on the marked stretch ({from:.0} – {to:.0})"));
-                if ui.add_enabled(marked.is_some(), egui::Button::new(label)).on_disabled_hover_text("Mark a stretch first: click the road, then Shift+click further on").clicked() {
-                    result = Some(self.use_design(false));
-                }
-                if ui.button("Use on the whole lap").clicked() {
-                    result = Some(self.use_design(true));
-                }
-                ui.weak("Drawn in the game (Build & Test); the 3D view marks where it starts and ends in its colour.");
-            });
         }
-        group(ui, "Plain road and barrier textures", false, |ui| self.texture_fields(ui));
-        match result {
-            Some(Ok(())) => self.last_edit = std::time::Instant::now(),
-            Some(Err(error)) => self.status = error,
-            None => {}
-        }
+        result
     }
 
     /// Where each design starts and ends on the lap road: a line across
@@ -1016,6 +1174,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_course_offered_as_a_look_can_be_read() {
+        let Some(iso) = std::env::var_os("GX_RETAIL_ISO").map(std::path::PathBuf::from) else {
+            assert!(std::env::var_os("GX_REQUIRE_RETAIL").is_none(), "GX_RETAIL_ISO is not set");
+            return;
+        };
+        let courses = crate::track_tab::roads_ui::COURSE_STAGES;
+        let failed: Vec<u8> = std::thread::scope(|scope| {
+            let shares: Vec<_> = courses.chunks(10).map(|share| {
+                let iso = &iso;
+                scope.spawn(move || {
+                    share.iter().filter_map(|&stage| course_road(iso, stage, None, "look").err().map(|_| stage)).collect::<Vec<_>>()
+                })
+            }).collect();
+            shares.into_iter().flat_map(|share| share.join().unwrap()).collect()
+        });
+        assert_eq!(failed, NO_LOOK);
+    }
+
+    #[test]
     fn the_plain_road_is_a_design_of_its_surface_and_barriers_with_the_tracks_textures() {
         let mut layout: Layout = serde_json::from_str(r#"{"points": [{"x":0,"y":0,"z":0}], "width": 80}"#).unwrap();
         let plain = plain_design(&layout);
@@ -1035,8 +1212,17 @@ mod tests {
         assert_eq!(plain.parts[4].textures, [Some(TextureRef::Retail { stage: 25, texture: 3 })]);
         assert_eq!(plain.parts[4].along[0], -1.0 / gx_track::layout::DEFAULT_BARRIER_TILE);
         // Every mesh is drawn when it has pixels.
-        let batches = preview_batches(&plain, 80.0, 0.0, None, |_| Some(gx_formats::texture::RgbaImage { width: 1, height: 1, rgba: vec![255; 4] }));
-        assert_eq!(batches.len(), 5);
+        let white = |barrier: bool| plain_material(RgbaImage { width: 1, height: 1, rgba: vec![255; 4] }, barrier);
+        let meshes = preview_meshes(&plain, 80.0, 0.0, None, |i| Some(white(plain.parts[i].barrier)));
+        assert_eq!(meshes.len(), 5);
+        // Barriers are not lit: as bright on every side as their texture.
+        assert!(meshes[1..].iter().all(|m| m.0.material.flags & SUBMESH_UNLIT != 0 && m.1 == 1.0));
+        let demo: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap();
+        let sampler = demo.track().unwrap().surface_sampler();
+        let rows: Vec<_> = [100.0, 116.0].iter().map(|&d| (d, sampler.cross_section(d).unwrap())).collect();
+        let mut vertices = Vec::new();
+        swept(&plain.parts[1], &rows, 0.0, &mut vertices);
+        assert_eq!(vertices.len(), 2);
     }
 
     #[test]
@@ -1047,31 +1233,31 @@ mod tests {
             name: "d".into(),
             parts: vec![part("surface", vec![point(-0.5, 0.0), point(0.0, 0.0), point(0.5, 0.0)], false), part("hidden", vec![point(-0.5, 2.0), point(0.5, 2.0)], true), part("underside", vec![point(-0.5, -1.0), point(0.5, -1.0)], false), part("untextured", vec![point(0.4, 0.0), point(0.5, 0.0)], false)],
         };
-        let image = |shade: u8| gx_formats::texture::RgbaImage { width: 2, height: 2, rgba: vec![shade; 16] };
+        let image = |shade: u8| plain_material(RgbaImage { width: 2, height: 2, rgba: vec![shade; 16] }, false);
         let mut asked = Vec::new();
-        let batches = preview_batches(&design, 100.0, 0.0, None, |i| {
+        let meshes = preview_meshes(&design, 100.0, 0.0, None, |i| {
             asked.push(i);
             (i != 3).then(|| image(i as u8))
         });
         assert_eq!(asked, [0, 2, 3], "hidden meshes are not asked for");
-        assert_eq!(batches.len(), 2, "a mesh without a texture is left out");
+        assert_eq!(meshes.len(), 2, "a mesh without a texture is left out");
         // Two quads across, twelve rows, two triangles each.
         let rows = (PIECE / ROW) as usize;
-        assert_eq!(batches[0].vertices.len(), 2 * rows * 6 * crate::tex_view::STRIDE);
-        assert_eq!((batches[0].rgba[0], batches[1].rgba[0]), (0, 2));
-        let extent = |b: &Batch, k: usize| b.vertices.chunks(crate::tex_view::STRIDE).fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[k]), h.max(v[k])));
-        assert_eq!((extent(&batches[0], 0), extent(&batches[0], 2)), ((-50.0, 50.0), (-PIECE / 2.0, PIECE / 2.0)));
+        assert_eq!(meshes[0].0.triangles.len(), 2 * rows * 2);
+        assert_eq!([0, 1].map(|k: usize| meshes[k].0.textures[0].as_ref().unwrap().rgba[0]), [0, 2]);
+        let extent = |m: &(GameMesh, f32), of: fn(&DrawnVertex) -> f32| m.0.triangles.iter().flatten().map(of).fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        assert_eq!((extent(&meshes[0], |v| v.position[0]), extent(&meshes[0], |v| v.position[2])), ((-50.0, 50.0), (-PIECE / 2.0, PIECE / 2.0)));
         // The texture runs on along the road: v from 0 to 0.05 × the piece.
-        assert!((extent(&batches[0], 4).1 - 0.05 * PIECE).abs() < 1e-3);
+        assert!((extent(&meshes[0], |v| v.uv[0][1]).1 - 0.05 * PIECE).abs() < 1e-3);
         // A picked mesh keeps its light; the others are dimmed.
-        let lit = preview_batches(&design, 100.0, 0.0, Some(2), |_| Some(image(0)));
-        assert!(lit[0].vertices[5] < 0.5 && lit[1].vertices[5] > 0.9, "{} {}", lit[0].vertices[5], lit[1].vertices[5]);
+        let lit = preview_meshes(&design, 100.0, 0.0, Some(2), |_| Some(image(0)));
+        assert_eq!((lit[0].1, lit[1].1), (0.4, 1.0));
         // Each shown mesh has its middle on the piece of road (left of the driver is −x).
         let places = mesh_places(&design, 100.0, 0.0);
         assert_eq!(places.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 2, 3]);
         assert_eq!(places[2].2, [-45.0, 0.0, 0.0]);
         // Pulled apart, the higher mesh rises above the lower one.
-        let apart = preview_batches(&design, 100.0, 1.0, None, |i| (i != 3).then(|| image(0)));
-        assert!(extent(&apart[0], 1).0 - extent(&apart[1], 1).1 > 5.0, "{:?} {:?}", extent(&apart[0], 1), extent(&apart[1], 1));
+        let apart = preview_meshes(&design, 100.0, 1.0, None, |i| (i != 3).then(|| image(0)));
+        assert!(extent(&apart[0], |v| v.position[1]).0 - extent(&apart[1], |v| v.position[1]).1 > 5.0);
     }
 }

@@ -3,7 +3,7 @@
 //! the selected one in 3D, coloured by its textures, and hands the chosen
 //! model to the tab that opened it (`gx_project::scenery`).
 
-use crate::camera::{Camera, V3};
+use crate::camera::Camera;
 use crate::scene::Tri;
 use eframe::egui;
 use gx_project::scenery::{CatalogModel, PreviewTriangle, StageFiles};
@@ -56,20 +56,11 @@ pub fn placed_tris_full(
     scale_xyz: [f32; 3],
     tint: Option<[u8; 3]>,
 ) -> Vec<Tri> {
-    let (sx, cx) = angles_deg[0].to_radians().sin_cos();
-    let (sy, cy) = angles_deg[1].to_radians().sin_cos();
-    let (sz, cz) = angles_deg[2].to_radians().sin_cos();
-    let at = |v: [f32; 3]| -> V3 {
-        let (x, y, z) = (v[0] * scale_xyz[0], v[1] * scale_xyz[1], v[2] * scale_xyz[2]);
-        let (px, py, pz) = (x, cx * y - sx * z, sx * y + cx * z);
-        let (yx, yy, yz) = (cy * px + sy * pz, py, -sy * px + cy * pz);
-        let (rx, ry, rz) = (cz * yx - sz * yy, sz * yx + cz * yy, yz);
-        [position[0] + rx, position[1] + ry, position[2] + rz]
-    };
+    let at = crate::objects::Pose { position, angles: angles_deg, scale: scale_xyz }.transform();
     mesh.iter()
         .map(|(tri, rgb)| {
             let c = tint.map_or(*rgb, |t| std::array::from_fn(|k| ((u16::from(rgb[k]) + u16::from(t[k])) / 2) as u8));
-            Tri { v: tri.map(at), color: [c[0], c[1], c[2], 255], decal: false }
+            Tri { v: tri.map(&at), color: [c[0], c[1], c[2], 255], decal: false }
         })
         .collect()
 }
@@ -174,7 +165,7 @@ impl AssetBrowser {
         self.poll(ctx);
         let mut pick = None;
         let mut open = self.open;
-        egui::Window::new("Scenery from other stages").open(&mut open).default_size([760.0, 480.0]).show(ctx, |ui| {
+        crate::kit::dialog(ctx, "Scenery from other stages", &mut open).default_size([760.0, 480.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Stage");
                 let mut stage = self.stage;
@@ -235,12 +226,12 @@ impl AssetBrowser {
                             let d = response.drag_delta();
                             self.camera.orbit(d.x, d.y);
                         }
-                        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                        if response.hovered() && scroll != 0.0 {
+                        let scroll = crate::kit::wheel(ui, &response);
+                        if scroll != 0.0 {
                             self.camera.zoom((-scroll * 0.002).exp());
                         }
                     } else {
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "select a model", egui::FontId::proportional(14.0), egui::Color32::GRAY);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "select a model", crate::theme::words(ui.painter().ctx()), egui::Color32::GRAY);
                     }
                     ui.horizontal(|ui| {
                         let ready = self.selected.is_some() && self.mesh.is_some();

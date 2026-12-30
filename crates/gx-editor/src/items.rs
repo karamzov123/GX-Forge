@@ -242,7 +242,7 @@ impl Clip {
 pub fn clip(layout: &Layout, id: EffectRef) -> Option<Clip> {
     let k = id.index();
     Some(match id.kind() {
-        ItemKind::Section => Clip::Section(*layout.sections.get(k)?),
+        ItemKind::Section => Clip::Section(layout.sections.get(k)?.clone()),
         ItemKind::Dash | ItemKind::RouteDash => Clip::Dash(effects(layout, id.branch())?.dash.get(k)?.clone()),
         ItemKind::Recover | ItemKind::RouteRecover => Clip::Recover(effects(layout, id.branch())?.recover.get(k)?.clone()),
         ItemKind::Surface | ItemKind::RouteSurface => Clip::Surface(effects(layout, id.branch())?.surfaces.get(k)?.clone()),
@@ -250,7 +250,7 @@ pub fn clip(layout: &Layout, id: EffectRef) -> Option<Clip> {
         ItemKind::RouteRail => Clip::Rail(*layout.branches.get(id.branch()?)?.rails.get(k)?),
         ItemKind::Profile => Clip::Profile(*layout.profiles.get(k)?),
         ItemKind::RouteProfile => Clip::Profile(*layout.branches.get(id.branch()?)?.profiles.get(k)?),
-        ItemKind::RouteSection => Clip::Section(*layout.branches.get(id.branch()?)?.sections.get(k)?),
+        ItemKind::RouteSection => Clip::Section(layout.branches.get(id.branch()?)?.sections.get(k)?.clone()),
         ItemKind::Branch => Clip::Branch(Box::new(layout.branches.get(k)?.clone())),
     })
 }
@@ -473,7 +473,7 @@ mod tests {
 
     fn layout() -> Layout {
         let mut l: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap();
-        l.sections = vec![ShapeSection { from: 1500.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false }];
+        l.sections = vec![ShapeSection { from: 1500.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() }];
         l.rails = vec![RailSection { from: 4000.0, to: 4300.0, rails: Rails::None, hidden: false }];
         l
     }

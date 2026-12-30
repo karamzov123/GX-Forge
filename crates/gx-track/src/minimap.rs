@@ -47,11 +47,19 @@ pub fn centreline(track: &GeneratedTrack) -> Vec<[f32; 3]> {
 }
 
 /// Whether `camera`'s map shows the whole `centreline` at a readable
-/// size: inside the view, and at least a quarter of it across. (Slots 24,
-/// 25, 40, 41 and 42 have cameras so far away that any track is a dot.)
+/// size: inside the view, and at least a quarter of it across. (The cameras
+/// of slots 24, 40, 41 and 42 are far away: a small track is a dot there.)
 pub fn frames(centreline: &[[f32; 3]], camera: &MinimapCamera) -> bool {
     let e = extent(centreline, camera);
     e.iter().all(|v| v.abs() <= 1.0) && (e[2] - e[0]).max(e[3] - e[1]) >= 0.5
+}
+
+/// `camera` where its map shows the whole `centreline` readably
+/// ([`frames`]); else one that looks the same way and does.
+pub fn camera_for(centreline: &[[f32; 3]], camera: &MinimapCamera) -> MinimapCamera {
+    /// Of the map; the rest is for the width of the band.
+    const FILLS: f32 = 0.82;
+    if frames(centreline, camera) { *camera } else { camera.fitted(centreline, FILLS) }
 }
 
 fn pixel_extent(points: &[[f32; 2]]) -> [f32; 4] {

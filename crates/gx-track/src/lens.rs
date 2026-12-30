@@ -186,7 +186,7 @@ mod tests {
     use crate::layout::{LayoutPoint, Road};
 
     fn point(x: f32, z: f32) -> LayoutPoint {
-        LayoutPoint { x, y: 0.0, z, bank: 0.0 }
+        LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None }
     }
 
     /// An open lap road along +x from the start line, and a free road

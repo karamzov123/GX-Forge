@@ -65,7 +65,8 @@ impl Channel {
         if t >= last.time {
             return last.value;
         }
-        let next = keys[1..].iter().position(|key| key.time > t).map_or(keys.len() - 1, |i| i + 1);
+        // (Keys are in time order, in every retail course too.)
+        let next = (1 + keys[1..].partition_point(|key| key.time <= t)).min(keys.len() - 1);
         let (a, b) = (keys[next - 1], keys[next]);
         let dt = b.time - a.time;
         let u = (t - a.time) / dt;
@@ -350,6 +351,24 @@ impl SegmentChain {
         self.compose(t)
     }
 
+    /// The way the road faces at `t`: the rotations alone. A path may be
+    /// scaled as wide as its road (80 by 1 by 1), and through that a lane
+    /// turned by one degree under it would seem to face sideways. The
+    /// checkpoints of the retail courses agree (1456 of 1459 below such
+    /// paths; 1232 with the scales).
+    pub fn facing(&self, t: f32) -> [f64; 3] {
+        let turned = self.segments.iter().rev().fold([0.0, 0.0, -1.0], |v, segment| apply(rotation_zyx(segment.rotation(t).map(f64::from)), v));
+        // (A path scaled below nothing faces back.)
+        let back = self.segments.iter().filter(|segment| segment.scale(t)[2] < 0.0).count() % 2 == 1;
+        if back { turned.map(|v| -v) } else { turned }
+    }
+
+    /// Whether a path above the last segment is not scaled evenly.
+    pub fn is_uneven(&self, t: f32) -> bool {
+        let above = &self.segments[..self.segments.len().saturating_sub(1)];
+        above.iter().map(|segment| segment.scale(t).map(f32::abs)).any(|[x, y, z]| (x - z).abs().max((y - z).abs()) > 1e-4 * z)
+    }
+
     fn compose(&self, t: f32) -> Affine {
         let mut total: Affine = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
         let last = self.segments.len().saturating_sub(1);
@@ -362,6 +381,29 @@ impl SegmentChain {
             total = (mul(total.0, m), std::array::from_fn(|i| total.1[i] + moved[i]));
         }
         total
+    }
+
+    /// Where the road is at `t`, its right and up, and its width: what the
+    /// methods of [`TrackFrame`] say one by one, for the work of one.
+    pub fn cross_section(&self, t: f32) -> ([f32; 3], [f32; 3], [f32; 3], f32) {
+        if self.single().is_some() {
+            return (TrackFrame::translation(self, t), self.right(t), self.up(t), self.width(t));
+        }
+        let (turn, at) = self.compose(t);
+        let across = apply(turn, [1.0, 0.0, 0.0]);
+        (at.map(|v| v as f32), unit(across), unit(apply(turn, [0.0, 1.0, 0.0])), self.width_of(across, t))
+    }
+
+    /// The width at `t`, where the unit across the road comes out as `across`.
+    fn width_of(&self, [x, y, z]: [f64; 3], t: f32) -> f32 {
+        let width = (x * x + y * y + z * z).sqrt() as f32;
+        match self.segments.last() {
+            Some(leaf) if self.is_tunnel() => {
+                let (sx, tx) = (leaf.scale(t)[0], leaf.translation(t)[0]);
+                if sx.abs() > f32::EPSILON { width * (1.0 + 2.0 * tx / sx) } else { width }
+            }
+            _ => width,
+        }
     }
 
     fn single(&self) -> Option<&SegmentCurves> {
@@ -382,6 +424,7 @@ impl TrackFrame for SegmentChain {
     fn forward(&self, t: f32) -> [f32; 3] {
         match self.single() {
             Some(only) => TrackFrame::forward(only, t),
+            None if self.is_uneven(t) => unit(self.facing(t)),
             None => unit(apply(self.compose(t).0, [0.0, 0.0, -1.0])),
         }
     }
@@ -400,17 +443,7 @@ impl TrackFrame for SegmentChain {
     fn width(&self, t: f32) -> f32 {
         match self.single() {
             Some(only) => only.width(t),
-            None => {
-                let [x, y, z] = apply(self.compose(t).0, [1.0, 0.0, 0.0]);
-                let width = (x * x + y * y + z * z).sqrt() as f32;
-                match self.segments.last() {
-                    Some(leaf) if self.is_tunnel() => {
-                        let (sx, tx) = (leaf.scale(t)[0], leaf.translation(t)[0]);
-                        if sx.abs() > f32::EPSILON { width * (1.0 + 2.0 * tx / sx) } else { width }
-                    }
-                    _ => width,
-                }
-            }
+            None => self.width_of(apply(self.compose(t).0, [1.0, 0.0, 0.0]), t),
         }
     }
 }
@@ -421,6 +454,20 @@ mod tests {
 
     fn key(interpolation: u32, time: f32, value: f32, tangent: f32) -> Keyframe {
         Keyframe { interpolation, time, value, tangent_in: tangent, tangent_out: tangent }
+    }
+
+    #[test]
+    fn every_time_finds_the_two_keys_round_it() {
+        // (Steps show which key was taken; two keys at one time are a jump.)
+        let times = [0.0, 1.0, 1.0, 2.5, 4.0, 4.0, 4.0, 7.0];
+        let channel = Channel { keys: times.iter().enumerate().map(|(i, &t)| key(0, t, i as f32, 0.0)).collect() };
+        for step in 0..=80 {
+            let t = step as f32 * 0.1 - 0.5;
+            let next = times[1..].iter().position(|key| *key > t).map(|i| i as f32);
+            let expected = if t <= 0.0 { 0.0 } else if t >= 7.0 { 7.0 } else { next.unwrap() };
+            assert_eq!(channel.evaluate(t, 0.0), expected, "at {t}");
+        }
+        assert!(channel.evaluate(f32::NAN, 0.0).is_finite(), "no panic");
     }
 
     #[test]

@@ -1,11 +1,10 @@
-//! The lap timeline: every tube section and pad along lap distance, by path
-//! and lane. Pure model, mapping, hit-testing and drag maths; `track_tab`
-//! draws it. One path ("Main lap") today: branches and new layers become
-//! more `PathRow`s and `Lane`s without touching the drawing or the hits.
+//! The lap strip: every tube section and pad along lap distance, by path
+//! and lane ([`build_with`]), and arranged in the strip's rows ([`strip`]).
+//! Pure model, mapping, hit-testing and drag maths; `track_tab` draws it.
 
 use crate::layout_doc::EffectRef;
 use crate::pick::MIN_RECOVER;
-use gx_track::generate::{Branch, DashPlate, MAX_BRANCHES, MIN_BRANCH, MIN_SECTION, ProfileSection, RailSection, Rails, RecoverStrip, Shape, ShapeSection, Side, SurfacePatch};
+use gx_track::generate::{Branch, DashPlate, BRANCH_EASE, MIN_BRANCH, MIN_SECTION, ProfileSection, RailSection, Rails, RecoverStrip, Shape, ShapeSection, Side, SurfacePatch};
 use gx_track::layout::Layout;
 
 /// Everything along one lap, by path.
@@ -86,6 +85,13 @@ pub struct Item {
     pub hidden: bool,
 }
 
+impl Item {
+    /// What it takes of the road, ramps included.
+    pub fn reach(&self) -> (f32, f32) {
+        self.ramps.unwrap_or((self.from, self.to))
+    }
+}
+
 /// What an item's grips do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handles {
@@ -132,24 +138,6 @@ pub fn build(layout: &Layout, lap: f32) -> Timeline {
     build_with(layout, lap, &[])
 }
 
-/// Where a click at lap distance `at` in a route B lane lands: the visible
-/// branch whose fork is the last one before `at`, and the distance along
-/// its route B. Refused past a known route B end, or without a branch.
-pub fn route_spot(layout: &Layout, routes: &[(usize, f32)], at: f32) -> Result<(usize, f32), String> {
-    let (k, b) = layout
-        .branches
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| !b.hidden && b.from <= at)
-        .max_by(|a, b| a.1.from.total_cmp(&b.1.from))
-        .ok_or("route B starts at a branch's fork: click after one (the Branches lane shows them)")?;
-    let d = at - b.from;
-    match routes.iter().find(|r| r.0 == k) {
-        Some(&(_, length)) if d > length => Err(format!("branch {k}'s route B is {length:.0} long: that is {:.0} past its merge", d - length)),
-        _ => Ok((k, d)),
-    }
-}
-
 /// [`build`] with the lengths of the branches' route B (`(branch, length)`,
 /// from the preview) to flag pads past its end. Branches add a "B" path:
 /// their route B pads, each drawn at its branch's fork plus its distance
@@ -158,16 +146,11 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
     // Only visible items count against each other.
     let tubes: Vec<(usize, (f32, f32))> = layout.sections.iter().enumerate().filter(|(_, s)| !s.hidden).map(|(k, s)| (k, tube_span(s))).collect();
     let shape = layout.sections.iter().enumerate().map(|(k, s)| {
-        let (kind, r) = match s.shape {
-            Shape::Cylinder { radius } => ("cylinder", radius),
-            Shape::Pipe { radius } => ("pipe", radius),
-            Shape::Tunnel { radius, .. } => ("tunnel", radius),
-            Shape::Road => ("road", 0.0),
-        };
+        let (kind, r) = (s.shape.name().to_lowercase(), s.shape.radius().unwrap_or(0.0));
         let span = tube_span(s);
         let error = if s.hidden {
             None
-        } else if s.to - s.from < MIN_SECTION {
+        } else if s.to - s.from < MIN_SECTION - 0.01 {
             Some(format!("shorter than {MIN_SECTION}"))
         } else if span.0 <= 0.0 {
             Some("its entry ramp crosses the start line".into())
@@ -201,7 +184,7 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
             to,
             ramps: None,
             label: String::new(),
-            tooltip: format!("boost #{k} · at {:.0}, across {:+.2} — drag to move", d.at, d.lateral),
+            tooltip: format!("boost #{k} · at {:.0}, across {} — drag to move", d.at, crate::kit::across(d.lateral)),
             error: None,
             handles: Handles::MoveOnly,
             hidden: d.hidden,
@@ -222,7 +205,7 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
             "recover #{k} · {:.0} – {:.0} · {} — drag to move, edges to resize",
             r.from,
             r.to,
-            r.lateral.map_or(format!("{:?}", r.side), |across| format!("across {across:+.2}"))
+            r.lateral.map_or(format!("{:?}", r.side), |across| format!("across {}", crate::kit::across(across)))
         ),
         error: None,
         handles: Handles::Resize,
@@ -237,8 +220,8 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
             ramps: None,
             label: name.into(),
             tooltip: format!(
-                "{name} #{k} · {:.0} – {:.0} · across {:+.2}, {:.0} wide — drag to move, edges to resize",
-                p.from, p.to, p.lateral, p.width
+                "{name} #{k} · {:.0} – {:.0} · across {}, {:.0} wide — drag to move, edges to resize",
+                p.from, p.to, crate::kit::across(p.lateral), p.width
             ),
             error: (!p.hidden && crate::layout_doc::surface_name(p.layer).is_none()).then(|| format!("layer {} is not a surface the editor places", p.layer)),
             handles: Handles::Resize,
@@ -249,7 +232,7 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
         let label = rails_label(r.rails);
         let error = if r.hidden {
             None
-        } else if r.to - r.from < MIN_SECTION {
+        } else if r.to - r.from < MIN_SECTION - 0.01 {
             Some(format!("shorter than {MIN_SECTION}"))
         } else if r.from <= 0.0 {
             Some("must start after the start line".into())
@@ -278,7 +261,7 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
         let name = p.kind.name();
         let error = if p.hidden {
             None
-        } else if p.to - p.from < MIN_SECTION {
+        } else if p.to - p.from < MIN_SECTION - 0.01 {
             Some(format!("shorter than {MIN_SECTION}"))
         } else if p.from <= 0.0 {
             Some("must start after the start line".into())
@@ -305,32 +288,29 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
             hidden: p.hidden,
         }
     });
+    let ground = layout.ground_branches();
     let branches = layout.branches.iter().enumerate().map(|(k, b)| {
-        let visible = |o: &Branch| !o.hidden;
         let error = if b.hidden {
             None
-        } else if b.to - b.from < MIN_BRANCH {
+        } else if b.to - b.from < MIN_BRANCH - 0.01 {
             Some(format!("shorter than {MIN_BRANCH}"))
         } else if b.from <= 0.0 {
             Some("must start after the start line".into())
         } else if b.to >= lap {
             Some("must end before the lap does (the last node stays plain road)".into())
-        } else if b.points.is_empty() || b.points.len() > 64 {
-            Some("route B needs 1 to 64 points".into())
+        } else if b.points.is_empty() {
+            Some("route B needs a point".into())
         } else if b.width.is_some_and(|w| !(10.0..=1000.0).contains(&w)) {
             Some("width must be 10 to 1000".into())
-        } else if (tubes.iter().any(|&(_, t)| overlaps((b.from, b.to), t))
+        } else if [(b.from, b.from + BRANCH_EASE), (b.to - BRANCH_EASE, b.to)].into_iter().any(|end| {
             // (Wholly inside one cylinder section is a fork on the
             // cylinder; closed tubes cannot fork.)
-            && !layout.sections.iter().any(|s| !s.hidden && matches!(s.shape, Shape::Cylinder { .. }) && s.from <= b.from && b.to <= s.to))
-            || layout.rails.iter().any(|r| !r.hidden && overlaps((b.from, b.to), (r.from, r.to)))
-            || layout.profiles.iter().any(|p| !p.hidden && overlaps((b.from, b.to), (p.from, p.to)))
-        {
-            Some("on a pipe, tunnel, tube end or ramp, rail stretch or profile: a branch goes on plain road, or wholly inside one cylinder section".into())
-        } else if layout.branches.iter().enumerate().any(|(j, o)| j != k && visible(o) && b.from <= o.to && o.from <= b.to) {
-            Some("touches or overlaps another branch (one branch per stretch)".into())
-        } else if layout.branches.iter().enumerate().filter(|(j, o)| visible(o) && (o.from, *j) <= (b.from, k)).count() > MAX_BRANCHES {
-            Some(format!("a lap holds at most {MAX_BRANCHES} branches"))
+            let cylinder = layout.sections.iter().any(|s| !s.hidden && matches!(s.shape, Shape::Cylinder { .. }) && s.from <= b.from && b.to <= s.to);
+            tubes.iter().any(|&(_, t)| overlaps(end, t)) && !cylinder || layout.profiles.iter().any(|p| !p.hidden && overlaps(end, (p.from, p.to)))
+        }) {
+            Some("a pipe, tunnel, tube end or ramp, or a profile lies where it leaves the road or comes back: the road must be flat there (or one cylinder section all along)".into())
+        } else if ground.contains(&k) && !b.sections.iter().all(|s| s.hidden) {
+            Some("a tube on solid ground, which cannot be one: take the tube off, or the switch (the fourth road at one place is ground in any case)".into())
         } else {
             None
         };
@@ -339,8 +319,8 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
             from: b.from,
             to: b.to,
             ramps: None,
-            label: format!("route B · {} pts", b.points.len()),
-            tooltip: format!("branch #{k} · {:.0} – {:.0} · {} points — drag to move, edges to resize", b.from, b.to, b.points.len()),
+            label: format!("B{}{}", k + 1, if ground.contains(&k) { " · ground" } else { "" }),
+            tooltip: format!("branch B{} · {:.0} – {:.0} · {} points{} — drag to move, edges to resize", k + 1, b.from, b.to, b.points.len(), match (b.ground, ground.contains(&k)) { (true, _) => " · solid ground, no rails", (_, true) => " · solid ground, no rails (the fourth road here)", _ => "" }),
             error,
             handles: Handles::Resize,
             hidden: b.hidden,
@@ -387,7 +367,7 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
                     from: b.from + item.from,
                     to: b.from + item.to,
                     ramps: item.ramps.map(|(r0, r1)| (b.from + r0, b.from + r1)),
-                    tooltip: format!("branch {k} route B · {} (distances from the fork)", item.tooltip),
+                    tooltip: format!("branch B{} · {} (distances from the fork)", k + 1, item.tooltip),
                     error,
                     hidden: item.hidden || b.hidden,
                     ..item.clone()
@@ -417,19 +397,143 @@ pub fn build_with(layout: &Layout, lap: f32, routes: &[(usize, f32)]) -> Timelin
         paths: vec![PathRow {
             name: "Main lap".into(),
             span: (0.0, lap),
-            lanes: vec![
+            lanes: [
                 Lane { name: "Shape", kind: LaneKind::Shape, items: sorted(shape.collect()) },
                 Lane { name: "Boost", kind: LaneKind::Boost, items: sorted(boost.collect()) },
                 Lane { name: "Recover", kind: LaneKind::Recover, items: sorted(recover.collect()) },
                 Lane { name: "Surfaces", kind: LaneKind::Surface, items: sorted(surfaces.collect()) },
                 Lane { name: "Rails", kind: LaneKind::Rails, items: sorted(rails.collect()) },
                 Lane { name: "Profiles", kind: LaneKind::Profiles, items: sorted(profiles.collect()) },
-                Lane { name: "Branches", kind: LaneKind::Branches, items: sorted(branches.collect()) },
-            ],
+            ]
+            .into_iter()
+            .chain(side_by_side(sorted(branches.collect())).into_iter().enumerate().map(|(row, items)| Lane {
+                name: if row == 0 { "Branches" } else { "  beside" },
+                kind: LaneKind::Branches,
+                items,
+            }))
+            .collect(),
         }],
     };
     timeline.paths.extend(route_paths);
     timeline
+}
+
+/// The level of each of `spans` (in order) when none may lie over another
+/// on its level: the lowest one with room.
+fn levels(spans: impl Iterator<Item = (f32, f32)>) -> Vec<usize> {
+    let mut ends: Vec<f32> = Vec::new();
+    spans
+        .map(|(from, to)| {
+            let level = ends.iter().position(|&end| end <= from).unwrap_or(ends.len());
+            if level == ends.len() {
+                ends.push(to);
+            } else {
+                ends[level] = to;
+            }
+            level
+        })
+        .collect()
+}
+
+/// `items` (in order) in as many rows as it takes for none to lie over
+/// another: always one row at least.
+fn side_by_side(items: Vec<Item>) -> Vec<Vec<Item>> {
+    let mut rows: Vec<Vec<Item>> = vec![Vec::new()];
+    let at = levels(items.iter().map(|i| (i.from, i.to)));
+    for (item, level) in items.into_iter().zip(at) {
+        if level == rows.len() {
+            rows.push(Vec::new());
+        }
+        rows[level].push(item);
+    }
+    rows
+}
+
+/// How a branch's own road lies on the strip: route B is longer than the
+/// stretch of lap it replaces, and is drawn to fit between fork and merge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoadScale {
+    pub fork: f32,
+    /// Lap units on the strip for each unit along route B.
+    pub ratio: f32,
+}
+
+impl RoadScale {
+    /// Branch `k`'s scale, its route B `length` long (unknown: the lap's scale).
+    pub fn of(layout: &Layout, k: usize, length: Option<f32>) -> Option<RoadScale> {
+        let b = layout.branches.get(k)?;
+        let ratio = length.filter(|l| *l > 1.0).map_or(1.0, |l| (b.to - b.from) / l);
+        Some(RoadScale { fork: b.from, ratio: if ratio > 0.0 && ratio.is_finite() { ratio } else { 1.0 } })
+    }
+
+    /// Where on the lap's ruler `d` (the fork plus the distance along route
+    /// B) is drawn.
+    pub fn on_lap(self, d: f32) -> f32 {
+        self.fork + (d - self.fork) * self.ratio
+    }
+
+    /// The lap's `axis` for this road: the same pixels, in the fork plus
+    /// the distance along route B.
+    pub fn axis(self, axis: &Axis) -> Axis {
+        let own = |d: f32| self.fork + (d - self.fork) / self.ratio;
+        Axis { lap: f32::MAX, view: (own(axis.view.0), own(axis.view.1)), ..*axis }
+    }
+}
+
+/// One thing in a row of the strip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placed {
+    pub item: Item,
+    pub kind: LaneKind,
+    /// Things lying over each other are stacked: 0 is the top.
+    pub level: usize,
+}
+
+/// One row of the strip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StripRow {
+    /// Levels its things take (at least one).
+    pub levels: usize,
+    /// Drawn in this order. A branch comes before what is on its road and
+    /// is as tall as the row.
+    pub items: Vec<Placed>,
+}
+
+/// The strip's rows for `full` ([`build_with`]): the lap's pads, the lap's
+/// road (tubes, rails, profiles), then the branches, side by side ones in a
+/// row each, with what is on their roads.
+pub fn strip(full: &Timeline) -> Vec<StripRow> {
+    let stacked = |mut items: Vec<Placed>| {
+        items.sort_by(|a, b| a.item.reach().0.total_cmp(&b.item.reach().0));
+        let at = levels(items.iter().map(|p| p.item.reach()));
+        for (placed, &level) in items.iter_mut().zip(&at) {
+            placed.level = level;
+        }
+        (at.into_iter().max().map_or(1, |top| top + 1), items)
+    };
+    let of = |path: usize, wanted: &dyn Fn(LaneKind, &Item) -> bool| -> Vec<Placed> {
+        let lanes = full.paths.get(path).map_or(&[][..], |p| &p.lanes);
+        lanes.iter().flat_map(|l| l.items.iter().filter(|i| wanted(l.kind, i)).map(|i| Placed { item: i.clone(), kind: l.kind, level: 0 })).collect()
+    };
+    let pads = |kind: LaneKind| matches!(kind, LaneKind::Boost | LaneKind::Recover | LaneKind::Surface);
+    let mut rows: Vec<StripRow> = [of(0, &|kind, _| pads(kind)), of(0, &|kind, _| !pads(kind) && kind != LaneKind::Branches)]
+        .into_iter()
+        .map(&stacked)
+        .map(|(levels, items)| StripRow { levels, items })
+        .collect();
+    for lane in full.paths.first().map_or(&[][..], |p| &p.lanes).iter().filter(|l| l.kind == LaneKind::Branches && !l.items.is_empty()) {
+        let mut row = StripRow { levels: 1, items: Vec::new() };
+        for branch in &lane.items {
+            row.items.push(Placed { item: branch.clone(), kind: lane.kind, level: 0 });
+            if let EffectRef::Branch(k) = branch.id {
+                let (levels, items) = stacked(of(1, &|_, i| i.id.branch() == Some(k)));
+                row.levels = row.levels.max(levels);
+                row.items.extend(items);
+            }
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 /// The lap's own view of `full` ([`build_with`]): route A, without the
@@ -438,18 +542,7 @@ pub fn lap_view(full: &Timeline) -> Timeline {
     Timeline { lap: full.lap, paths: full.paths.iter().take(1).cloned().collect() }
 }
 
-/// Branch `k`'s route B as a view of its own, on the lap's ruler: its
-/// items drawn from the fork (the path's `span` is the fork to the fork
-/// plus route B's `length`, which is where items may go).
-pub fn route_view(full: &Timeline, layout: &Layout, k: usize, length: f32) -> Timeline {
-    let fork = layout.branches.get(k).map_or(0.0, |b| b.from);
-    let lanes = full.paths.get(1).map_or(Vec::new(), |path| {
-        path.lanes.iter().map(|lane| Lane { items: lane.items.iter().filter(|i| i.id.branch() == Some(k)).cloned().collect(), ..lane.clone() }).collect()
-    });
-    Timeline { lap: full.lap, paths: vec![PathRow { name: format!("Route B of branch {k}"), span: (fork, fork + length), lanes }] }
-}
-
-/// Where an item of lane `kind` may be added in a route B view, as
+/// Where an item of `kind` may be added on a branch's road, as
 /// distances along route B: all of it for pads; for rail and profile
 /// stretches the part where the two roads are `apart`.
 pub fn route_zone(kind: LaneKind, length: f32, apart: Option<(f32, f32)>) -> (f32, f32) {
@@ -764,8 +857,8 @@ pub fn dragged(layout: &Layout, id: EffectRef, grip: Grip, grab: f32, now: f32, 
             Some(Edit::Branch(k, Branch { from, to, ..b.clone() }))
         }
         EffectRef::Section(k) => {
-            let s = *layout.sections.get(k)?;
-            let mut next = s;
+            let s = layout.sections.get(k)?;
+            let mut next = s.clone();
             match grip {
                 Grip::Body => (next.from, next.to) = shift(s.from, s.to),
                 Grip::Start => next.from = (s.from + delta).clamp(0.0, (s.to - MIN_SECTION).max(0.0)),
@@ -785,7 +878,7 @@ mod tests {
 
     fn layout() -> Layout {
         let mut l: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap();
-        l.sections = vec![ShapeSection { from: 1500.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false }];
+        l.sections = vec![ShapeSection { from: 1500.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() }];
         l
     }
 
@@ -829,25 +922,60 @@ mod tests {
         assert_eq!((now / 25.0).fract(), 0.0, "the plate centre lands on the lap ruler's grid");
         assert!((now - fork - 338.0).abs() <= 12.5);
 
-        // The two views: the lap alone, and one branch's route B from its fork.
-        let a = lap_view(&t);
-        assert_eq!((a.paths.len(), a.lap), (1, 5700.0));
-        let b = route_view(&t, &l, 1, 1500.0);
-        assert_eq!((b.paths.len(), b.lap, b.paths[0].span), (1, 5700.0, (fork, fork + 1500.0)));
-        assert_eq!(b.paths[0].lanes.iter().map(|l| l.kind).collect::<Vec<_>>(), [LaneKind::RouteBoost, LaneKind::RouteRecover, LaneKind::RouteSurface, LaneKind::RouteRails, LaneKind::RouteProfiles, LaneKind::RouteShape]);
-        let boost = &b.paths[0].lanes[0].items[0];
-        assert_eq!((boost.id, boost.from, boost.to), (EffectRef::RouteDash(1, 0), fork + 290.0, fork + 310.0));
+        assert_eq!((lap_view(&t).paths.len(), lap_view(&t).lap), (1, 5700.0));
         // Pads go anywhere on route B; rail and profile stretches where the roads are apart.
         assert_eq!(route_zone(LaneKind::RouteBoost, 1500.0, Some((200.0, 1300.0))), (0.0, 1500.0));
         assert_eq!(route_zone(LaneKind::RouteRails, 1500.0, Some((200.0, 1300.0))), (200.0, 1300.0));
         assert_eq!(route_zone(LaneKind::RouteProfiles, 1500.0, None), (0.0, 0.0));
-        assert!(route_view(&t, &l, 0, 900.0).paths[0].lanes.iter().all(|l| l.items.is_empty()), "branch 0 has no pads");
+    }
 
-        // A click in a route B lane: the branch forking last before it.
-        assert_eq!(route_spot(&l, &[(1, 1500.0)], fork + 200.0), Ok((1, 200.0)));
-        assert_eq!(route_spot(&l, &[], l.branches[0].from + 50.0), Ok((0, 50.0)));
-        assert!(route_spot(&l, &[(1, 1500.0)], fork + 1600.0).is_err(), "past the merge");
-        assert!(route_spot(&l, &[], 100.0).is_err(), "before any fork");
+    #[test]
+    fn the_strip_has_pads_the_road_and_a_row_for_branches_side_by_side() {
+        let mut l: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-branches.json")).unwrap();
+        l.branches.truncate(1);
+        l.effects = Default::default();
+        assert_eq!(strip(&build(&Layout { branches: Vec::new(), ..l.clone() }, 5700.0)).len(), 2, "two rows, and no more, without branches");
+        // Three pads abreast are stacked, each on its own level; the next one is at the top again.
+        for at in [1000.0, 1000.0, 1010.0, 1100.0] {
+            l.effects.dash.push(DashPlate { at, lateral: 0.0, length: 20.0, width: 20.0, hidden: false });
+        }
+        l.sections = vec![ShapeSection { from: 3000.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 100.0, hidden: false, sizes: Vec::new() }];
+        // On the pipe's ramp, though not on the pipe.
+        l.rails.push(RailSection { from: 2850.0, to: 2950.0, rails: Rails::None, hidden: false });
+        let b = l.branches[0].clone();
+        l.branches[0].effects.dash.push(DashPlate { at: 500.0, lateral: 0.0, length: 20.0, width: 20.0, hidden: false });
+        // A second branch over the same stretch, and one after them.
+        l.branches.push(Branch { ..b.clone() });
+        l.branches.push(Branch { from: b.to + 100.0, to: b.to + 700.0, ..b.clone() });
+        let rows = strip(&build_with(&l, 5700.0, &[(0, 1000.0)]));
+        let of = |row: usize| rows[row].items.iter().map(|p| (p.item.id, p.level)).collect::<Vec<_>>();
+        assert_eq!(rows.len(), 4);
+        assert_eq!((of(0), rows[0].levels), (vec![(EffectRef::Dash(0), 0), (EffectRef::Dash(1), 1), (EffectRef::Dash(2), 2), (EffectRef::Dash(3), 0)], 3));
+        assert_eq!((of(1), rows[1].levels), (vec![(EffectRef::Section(0), 0), (EffectRef::Rail(0), 1)], 2));
+        assert_eq!(of(2), [(EffectRef::Branch(0), 0), (EffectRef::RouteDash(0, 0), 0), (EffectRef::Branch(2), 0)], "a branch, then what is on it");
+        assert_eq!((of(3), rows[3].levels), (vec![(EffectRef::Branch(1), 0)], 1));
+    }
+
+    #[test]
+    fn a_branchs_road_is_drawn_from_fork_to_merge() {
+        let l: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-branches.json")).unwrap();
+        let (from, to) = (l.branches[0].from, l.branches[0].to);
+        let length = (to - from) * 1.6;
+        let scale = RoadScale::of(&l, 0, Some(length)).unwrap();
+        assert!((scale.on_lap(from + length) - to).abs() < 0.01 && scale.on_lap(from) == from);
+        // The same pixels as the lap's ruler, also zoomed in; and back.
+        for view in [(0.0, 5700.0), (from + 50.0, from + 300.0)] {
+            let lap = Axis { lap: 5700.0, view, x0: 20.0, width: 900.0 };
+            let own = scale.axis(&lap);
+            for along in [0.0, length / 3.0, length] {
+                assert!((own.x(from + along) - lap.x(scale.on_lap(from + along))).abs() < 0.05);
+                assert!((own.distance(own.x(from + along)) - from - along).abs() < 0.5);
+            }
+        }
+        // Not measured yet, or nonsense: the lap's own scale. No such branch: none.
+        assert_eq!(RoadScale::of(&l, 0, None).unwrap().ratio, 1.0);
+        assert_eq!(RoadScale::of(&l, 0, Some(0.0)).unwrap().ratio, 1.0);
+        assert!(RoadScale::of(&l, 99, Some(900.0)).is_none());
     }
 
     #[test]
@@ -904,7 +1032,7 @@ mod tests {
         for (bad, why) in [
             (RailSection { from: 1300.0, to: 1600.0, rails: Rails::None, hidden: false }, "tube"),
             (RailSection { from: 800.0, to: 1100.0, rails: Rails::Right, hidden: false }, "overlaps"),
-            (RailSection { from: 4400.0, to: 4450.0, rails: Rails::Right, hidden: false }, "shorter"),
+            (RailSection { from: 4400.0, to: 4440.0, rails: Rails::Right, hidden: false }, "shorter"),
             (RailSection { from: 0.0, to: 300.0, rails: Rails::Right, hidden: false }, "line"),
             (RailSection { from: 5500.0, to: 5700.0, rails: Rails::Right, hidden: false }, "end of the lap"),
         ] {
@@ -919,7 +1047,7 @@ mod tests {
         let end = dragged(&l, id, Grip::End, 900.0, 1000.0, 5700.0);
         assert!(matches!(end, Some(Edit::Rail(0, RailSection { from: 600.0, to: 1000.0, rails: Rails::None, .. }))), "{end:?}");
         let short = dragged(&l, id, Grip::Start, 600.0, 2000.0, 5700.0);
-        assert!(matches!(short, Some(Edit::Rail(0, RailSection { from: 800.0, to: 900.0, .. }))), "at least {MIN_SECTION} long: {short:?}");
+        assert!(matches!(short, Some(Edit::Rail(0, RailSection { from: 850.0, to: 900.0, .. }))), "at least {MIN_SECTION} long: {short:?}");
         let moved = dragged(&l, id, Grip::Body, 700.0, 500.0, 5700.0);
         assert!(matches!(moved, Some(Edit::Rail(0, RailSection { from: 400.0, to: 700.0, .. }))), "{moved:?}");
     }
@@ -938,10 +1066,10 @@ mod tests {
         for (bad, why) in [
             (p(1300.0, 1600.0, ProfileKind::Bowl), "tube"),
             (p(700.0, 1000.0, ProfileKind::Bowl), "overlaps"),
-            (p(4400.0, 4450.0, ProfileKind::Bowl), "shorter"),
+            (p(4400.0, 4440.0, ProfileKind::Bowl), "shorter"),
             (p(0.0, 300.0, ProfileKind::Bowl), "start line"),
             (p(5500.0, 5700.0, ProfileKind::Bowl), "before the lap"),
-            (ProfileSection { height: 99.0, ..p(4000.0, 4400.0, ProfileKind::Hump) }, "taller"),
+            (ProfileSection { height: 251.0, ..p(4000.0, 4400.0, ProfileKind::Hump) }, "taller"),
         ] {
             let mut m = l.clone();
             m.profiles.push(bad);
@@ -958,57 +1086,55 @@ mod tests {
     #[test]
     fn branches_get_their_own_lane_flagged_and_dragged() {
         use gx_track::generate::{Branch, RoutePoint};
-        let branch = |from: f32, to: f32| Branch { from, to, points: vec![RoutePoint { x: 0.0, y: 0.0, z: 0.0, bank: 0.0 }], width: None, hidden: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() };
+        let branch = |from: f32, to: f32| Branch { from, to, points: vec![RoutePoint { x: 0.0, y: 0.0, z: 0.0, bank: 0.0, width: None }], width: None, hidden: false, ground: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() };
         let mut l = layout();
         l.branches = vec![branch(600.0, 1200.0)];
         let t = build(&l, 5700.0);
         let lane = &t.paths[0].lanes[6];
         assert_eq!((lane.name, lane.kind), ("Branches", LaneKind::Branches));
-        assert_eq!(lane.items[0].label, "route B · 1 pts");
+        assert_eq!(lane.items[0].label, "B1");
         assert!(lane.items[0].error.is_none() && lane.items[0].handles == Handles::Resize);
         let flagged = |mut m: Layout, bad: Branch| {
             m.branches.push(bad.clone());
             let k = m.branches.len() - 1;
             let t = build(&m, 5700.0);
-            t.paths[0].lanes[6].items.iter().find(|i| i.id == EffectRef::Branch(k)).unwrap().error.clone()
+            t.paths[0].lanes[6..].iter().flat_map(|l| &l.items).find(|i| i.id == EffectRef::Branch(k)).unwrap().error.clone()
         };
         for (bad, why) in [
-            (branch(4000.0, 4300.0), "shorter"),
+            (branch(4000.0, 4200.0), "shorter"),
             (branch(0.0, 500.0), "start line"),
             (branch(5300.0, 5700.0), "before the lap"),
             (branch(1300.0, 1900.0), "tube"), // the pipe's ramps reach 1200..3500
-            (Branch { points: vec![], ..branch(4000.0, 4600.0) }, "1 to 64"),
+            (Branch { points: vec![], ..branch(4000.0, 4600.0) }, "a point"),
             (Branch { width: Some(2.0), ..branch(4000.0, 4600.0) }, "width"),
         ] {
             let error = flagged(l.clone(), bad.clone());
             assert!(error.as_deref().is_some_and(|e| e.contains(why)), "{bad:?}: {error:?}");
         }
         assert_eq!(flagged(l.clone(), branch(4000.0, 4600.0)), None, "clear road is fine");
-        let mut open_road = l.clone();
-        open_road.sections.clear();
-        for (bad, why) in [(branch(1100.0, 1700.0), "overlaps"), (branch(1200.0, 1800.0), "touches")] {
-            let error = flagged(open_road.clone(), bad);
-            assert!(error.as_deref().is_some_and(|e| e.contains(why)), "{why}: {error:?}");
-        }
-        let mut on_rails = l.clone();
-        on_rails.rails.push(RailSection { from: 4100.0, to: 4200.0, rails: Rails::None, hidden: false });
-        on_rails.profiles.push(ProfileSection { from: 4700.0, to: 4800.0, kind: gx_track::generate::ProfileKind::Bowl, height: 10.0, blend: 20.0, hidden: false });
-        assert!(flagged(on_rails.clone(), branch(4000.0, 4600.0)).is_some_and(|e| e.contains("rail")));
-        assert!(flagged(on_rails, branch(4650.0, 5100.0)).is_some_and(|e| e.contains("profile")));
-        // A hidden overlap flags neither branch; the fifth is refused.
-        let mut hidden = l.clone();
-        hidden.branches.push(Branch { hidden: true, ..branch(700.0, 1100.0) });
-        assert!(build(&hidden, 5700.0).paths[0].lanes[6].items.iter().all(|i| i.error.is_none()));
+        let mut shared = l.clone();
+        shared.rails.push(RailSection { from: 4100.0, to: 4200.0, rails: Rails::None, hidden: false });
+        shared.profiles.push(ProfileSection { from: 4700.0, to: 4800.0, kind: gx_track::generate::ProfileKind::Bowl, height: 10.0, blend: 20.0, hidden: false });
+        assert_eq!(flagged(shared.clone(), branch(4000.0, 4600.0)), None, "the lap road keeps its rail stretches beside a branch");
+        assert_eq!(flagged(shared.clone(), branch(4400.0, 5100.0)), None, "and a profile where the two are apart");
+        assert!(flagged(shared, branch(4650.0, 5100.0)).is_some_and(|e| e.contains("profile")), "not where they part");
+        // Any number of them, side by side too; a fourth road at one place
+        // is ground, and says so.
         let mut many = l.clone();
-        many.branches = (0..5).map(|k| branch(300.0 + 900.0 * k as f32, 700.0 + 900.0 * k as f32)).collect();
+        many.branches = (0..7).map(|k| branch(300.0 + 700.0 * k as f32, 700.0 + 700.0 * k as f32)).chain((0..3).map(|_| branch(4000.0, 4600.0))).collect();
         many.sections.clear();
-        let items = &build(&many, 5700.0).paths[0].lanes[6].items;
-        assert!(items[..4].iter().all(|i| i.error.is_none()) && items[4].error.as_deref().is_some_and(|e| e.contains("at most")), "{:?}", items.iter().map(|i| &i.error).collect::<Vec<_>>());
+        let t = build(&many, 5700.0);
+        let lanes = &t.paths[0].lanes[6..];
+        assert!(lanes.len() > 2, "a row for each road at one place");
+        assert!(lanes.iter().all(|l| l.kind == LaneKind::Branches && l.items.windows(2).all(|w| w[0].to <= w[1].from)), "no branch lies over another");
+        let items: Vec<&Item> = lanes.iter().flat_map(|l| &l.items).collect();
+        assert!(items.iter().all(|i| i.error.is_none()), "{:?}", items.iter().map(|i| &i.error).collect::<Vec<_>>());
+        assert_eq!(items.iter().filter(|i| i.tooltip.contains("solid ground")).count(), 2);
         // Drags keep the length at least the generator's minimum.
         let end = dragged(&l, EffectRef::Branch(0), Grip::End, 1200.0, 1300.0, 5700.0);
         assert!(matches!(&end, Some(Edit::Branch(0, b)) if (b.from, b.to) == (600.0, 1300.0) && b.points.len() == 1), "{end:?}");
         let short = dragged(&l, EffectRef::Branch(0), Grip::End, 1200.0, 700.0, 5700.0);
-        assert!(matches!(&short, Some(Edit::Branch(0, b)) if b.to == 1000.0), "{short:?}");
+        assert!(matches!(&short, Some(Edit::Branch(0, b)) if b.to == 900.0), "{short:?}");
         let moved = dragged(&l, EffectRef::Branch(0), Grip::Body, 700.0, 800.0, 5700.0);
         assert!(matches!(&moved, Some(Edit::Branch(0, b)) if (b.from, b.to) == (700.0, 1300.0)), "{moved:?}");
     }
@@ -1027,7 +1153,7 @@ mod tests {
     fn items_breaking_a_rule_carry_the_reason() {
         let mut l = layout();
         l.effects.dash.push(DashPlate { at: 1300.0, lateral: 0.0, length: 20.0, width: 20.0, hidden: false }); // in the entry ramp
-        l.sections.push(ShapeSection { from: 3400.0, to: 3450.0, shape: Shape::Cylinder { radius: 60.0 }, transition: 0.0, hidden: false });
+        l.sections.push(ShapeSection { from: 3400.0, to: 3450.0, shape: Shape::Cylinder { radius: 60.0 }, transition: 0.0, hidden: false, sizes: Vec::new() });
         let t = build(&l, 5700.0);
         let lanes = &t.paths[0].lanes;
         let dash = lanes[1].items.iter().find(|i| i.from < 1310.0 && i.to > 1290.0).unwrap();
@@ -1148,7 +1274,7 @@ mod tests {
     #[test]
     fn hidden_items_are_marked_never_flagged_and_ignored_by_others() {
         let mut l = layout();
-        l.sections.push(ShapeSection { from: 2000.0, to: 2100.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: true });
+        l.sections.push(ShapeSection { from: 2000.0, to: 2100.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: true, sizes: Vec::new() });
         let t = build(&l, 5700.0);
         let shape = &t.paths[0].lanes[0].items;
         assert!(shape.iter().all(|i| i.error.is_none()), "the hidden overlap flags neither section");

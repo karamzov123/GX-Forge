@@ -10,7 +10,7 @@
 //!
 //! Spec: working notes "2026-10-06-open-tracks-design".
 
-use crate::layout::{Layout, LayoutPoint, MAX_ROADS, Road, point_distances};
+use crate::layout::{Layout, LayoutPoint, Road, point_distances};
 use thiserror::Error;
 
 /// One road of a layout.
@@ -47,8 +47,6 @@ pub enum RoadError {
     SameEnd,
     #[error("this road carries {0} item(s) and would be joined back to front, which would put them on the wrong side: join its other end, or remove them first")]
     ItemsTurn(usize),
-    #[error("at most 32 roads")]
-    TooManyRoads,
     #[error("the road's points do not make a road")]
     Points,
     #[error("{0}")]
@@ -93,6 +91,8 @@ fn connector(a: LayoutPoint, out: [f32; 2], b: LayoutPoint, into: [f32; 2]) -> V
                 y: a.y + (b.y - a.y) * smooth,
                 z: h00 * a.z + h10 * out[1] * reach + h01 * b.z + h11 * into[1] * reach,
                 bank: a.bank + (b.bank - a.bank) * smooth,
+                width: None,
+ pitch: None, turn: None,
             }
         })
         .collect()
@@ -161,7 +161,7 @@ impl Layout {
         if own.points.len() < 2 {
             return Err(RoadError::Points);
         }
-        let path = crate::layout::road_path(&self.points, true, self.spline, self.width, 8.0).ok_or(RoadError::Points)?;
+        let path = self.path_of(RoadId::Lap, 8.0).ok_or(RoadError::Points)?;
         let length = path.length;
         if length < 2.0 * MARGIN + LEAST + 10.0 {
             return Err(cannot("The lap is too short to take a road in"));
@@ -187,7 +187,7 @@ impl Layout {
         let spot = |at: f32| -> Option<(LayoutPoint, [f32; 2])> {
             let s = path.samples.iter().min_by(|a, b| (along(a) - at).abs().total_cmp(&(along(b) - at).abs()))?;
             let flat = s.tangent[0].hypot(s.tangent[2]).max(1e-6);
-            Some((LayoutPoint { x: s.position[0], y: s.position[1], z: s.position[2], bank: s.bank }, [s.tangent[0] / flat, s.tangent[2] / flat]))
+            Some((s.point(self.points.iter().any(|p| p.width.is_some())), [s.tangent[0] / flat, s.tangent[2] / flat]))
         };
         let ((entry, entry_heading), (exit, exit_heading)) = (spot(from).ok_or(RoadError::Points)?, spot(to).ok_or(RoadError::Points)?);
         let apart = |a: &LayoutPoint, b: &LayoutPoint| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
@@ -315,6 +315,7 @@ impl Layout {
         for b in &mut self.branches {
             all.extend([&mut b.from, &mut b.to]);
         }
+        all.extend(self.goal.iter_mut().flat_map(crate::goal::Goal::distances_mut));
         all
     }
 
@@ -378,9 +379,6 @@ impl Layout {
         if span < 1 || n - (span + 1) < 2 {
             return Err(RoadError::TooShort);
         }
-        if self.roads.len() >= MAX_ROADS {
-            return Err(RoadError::TooManyRoads);
-        }
         let new = RoadId::Free(self.roads.len());
         match road {
             RoadId::Lap => {
@@ -404,8 +402,8 @@ impl Layout {
             }
             RoadId::Free(i) => {
                 let tail = self.roads[i].points.split_off(span + 1);
-                let (width, hidden) = (self.roads[i].width, self.roads[i].hidden);
-                self.roads.push(Road { points: tail, closed: false, width, hidden, ..Road::default() });
+                let (width, hidden, ground, motion) = (self.roads[i].width, self.roads[i].hidden, self.roads[i].ground, self.roads[i].motion);
+                self.roads.push(Road { points: tail, closed: false, width, hidden, ground, motion, ..Road::default() });
             }
         }
         Ok(Some(new))
@@ -451,9 +449,6 @@ impl Layout {
         // An end is already cut; each side needs two points.
         if at == 0 || at + 1 >= n {
             return Err(RoadError::NoSpan);
-        }
-        if self.roads.len() >= MAX_ROADS {
-            return Err(RoadError::TooManyRoads);
         }
         let new = RoadId::Free(self.roads.len());
         let spline = self.spline;
@@ -502,8 +497,8 @@ impl Layout {
                 let tail = self.roads[i].points.split_off(at);
                 self.roads[i].points.push(tail[0]);
                 gone.remap(|d| (f64::from(d) - edge) as f32);
-                let (width, hidden) = (self.roads[i].width, self.roads[i].hidden);
-                self.roads.push(Road { points: tail, closed: false, width, hidden, items: gone });
+                let (width, hidden, ground, motion) = (self.roads[i].width, self.roads[i].hidden, self.roads[i].ground, self.roads[i].motion);
+                self.roads.push(Road { points: tail, closed: false, width, hidden, ground, motion, items: gone, goal: false });
             }
         }
         Ok(Some(new))
@@ -666,9 +661,6 @@ impl Layout {
 
     /// Add a free road through `points` (two or more).
     pub fn add_road(&mut self, points: Vec<LayoutPoint>) -> Result<RoadId, RoadError> {
-        if self.roads.len() >= MAX_ROADS {
-            return Err(RoadError::TooManyRoads);
-        }
         if points.len() < 2 {
             return Err(RoadError::Points);
         }
@@ -690,7 +682,7 @@ mod tests {
     use crate::generate::{DashPlate, GenerateError, RailSection, Rails};
 
     fn point(x: f32, y: f32, z: f32, bank: f32) -> LayoutPoint {
-        LayoutPoint { x, y, z, bank }
+        LayoutPoint { x, y, z, bank, width: None, pitch: None, turn: None }
     }
 
     /// A six-point loop of about 2,300 units with a dash plate on each side
@@ -965,11 +957,11 @@ mod tests {
     #[test]
     fn a_look_is_cut_with_its_road_turns_with_it_and_is_raced_where_its_road_is() {
         use crate::layout::RoadLook;
-        let p = |x: f32, z: f32| LayoutPoint { x, y: 0.0, z, bank: 0.0 };
+        let p = |x: f32, z: f32| LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None };
         let mut layout: Layout = serde_json::from_str(r#"{"width": 96, "points": [{"x":0,"y":0,"z":0},{"x":0,"y":0,"z":-600},{"x":600,"y":0,"z":-600},{"x":600,"y":0,"z":0}]}"#).unwrap();
         // A straight free road, 900 long, drawn as a retail road over 100..700.
         layout.add_road(vec![p(2000.0, 0.0), p(2300.0, 0.0), p(2600.0, 0.0), p(2900.0, 0.0)]).unwrap();
-        let look = RoadLook { stage: 1, source_from: 1000.0, source_to: 1600.0, at: 100.0, reversed: false, hidden: false };
+        let look = RoadLook { stage: 1, source_from: 1000.0, source_to: 1600.0, at: 100.0, reversed: false, hidden: false, laid: None, marks: Vec::new() };
         layout.roads[0].items.looks = vec![look.clone()];
         // Cut at its second point (300 along): the look is cut there too.
         let mut cut = layout.clone();
@@ -1007,7 +999,7 @@ mod tests {
     #[test]
     fn a_road_goes_into_the_lap_where_it_lies_with_curves_at_its_ends() {
         use crate::layout::RoadLook;
-        let p = |x: f32, z: f32| LayoutPoint { x, y: 0.0, z, bank: 0.0 };
+        let p = |x: f32, z: f32| LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None };
         // A square lap, driven (0,0) → (0,-1200) → (1200,-1200) → (1200,0).
         let mut layout: Layout = serde_json::from_str(r#"{"width": 96, "points": [{"x":0,"y":0,"z":0},{"x":0,"y":0,"z":-1200},{"x":1200,"y":0,"z":-1200},{"x":1200,"y":0,"z":0}]}"#).unwrap();
         layout.effects.dash = vec![crate::generate::DashPlate { at: 300.0, lateral: 0.0, length: 20.0, width: 24.0, hidden: false }];
@@ -1018,7 +1010,7 @@ mod tests {
         // A bulging road beside the lap's far side, drawn against the lap's
         // direction, with a look on it.
         layout.add_road(vec![p(900.0, -1500.0), p(600.0, -1600.0), p(300.0, -1500.0)]).unwrap();
-        layout.roads[0].items.looks = vec![RoadLook { stage: 1, source_from: 0.0, source_to: 300.0, at: 0.0, reversed: false, hidden: false }];
+        layout.roads[0].items.looks = vec![RoadLook { stage: 1, source_from: 0.0, source_to: 300.0, at: 0.0, reversed: false, hidden: false, laid: None, marks: Vec::new() }];
         let plan = layout.insertion(0).unwrap();
         assert!(plan.reversed && plan.from < plan.to && plan.from > 20.0 && (plan.to as f64) < lap - 20.0, "{plan:?}");
         let mut inserted = layout.clone();

@@ -15,7 +15,7 @@ pub(super) enum Place {
 }
 
 impl SideTab {
-    pub(super) const ALL: [SideTab; 5] = [SideTab::Inspect, SideTab::Filter, SideTab::Assets, SideTab::Textures, SideTab::Sections];
+    pub(super) const ALL: [SideTab; 4] = [SideTab::Inspect, SideTab::Filter, SideTab::Assets, SideTab::Textures];
 
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -23,17 +23,15 @@ impl SideTab {
             SideTab::Filter => "Outliner",
             SideTab::Assets => "Assets",
             SideTab::Textures => "Textures",
-            SideTab::Sections => "Sections",
         }
     }
 
     pub(super) fn about(self) -> &'static str {
         match self {
-            SideTab::Inspect => "What is selected: its tools and fields; the track's settings when nothing is",
+            SideTab::Inspect => "What is selected: its tools and fields; the track's settings when nothing is. In Texture mode: what the road looks like",
             SideTab::Filter => "Unified Track Outliner: search, filter, jump to, or bulk-edit pads, surfaces, tubes, rails, branches, gaps, and stretch items",
             SideTab::Assets => "The library of models, and what is placed in this course",
             SideTab::Textures => "The library of textures: your own PNG files and every retail stage's. They are put on things in Texture mode (F4)",
-            SideTab::Sections => "What the road is drawn with, section by section: painted areas, stretches drawn with a design, retail road looks. Pick one to move, recolour, replace, duplicate or delete it",
         }
     }
 }
@@ -82,12 +80,11 @@ impl Default for Dock {
     /// Two-sided defaults for asset-heavy modes so the library never covers the
     /// inspector or design preview:
     /// - Decorate (F3): Inspect on left, Assets (Objects) on right.
-    /// - Texture (F4): Inspect (Design studio) on left, Textures + Sections on right.
+    /// - Texture (F4): Inspect (the road look) on left, Textures on right.
     fn default() -> Self {
         let mut dock = Dock::all_left();
         dock.of_mut(Mode::Decorate).put(SideTab::Assets, Place::Right);
         dock.of_mut(Mode::Texture).put(SideTab::Textures, Place::Right);
-        dock.of_mut(Mode::Texture).put(SideTab::Sections, Place::Right);
         dock
     }
 }
@@ -150,15 +147,15 @@ mod tests {
         dock.of_mut(Mode::Surface).put(SideTab::Filter, Place::Right);
         dock.of_mut(Mode::Decorate).put(SideTab::Assets, Place::Hidden);
         dock.of_mut(Mode::Decorate).put(SideTab::Filter, Place::Hidden);
-        assert_eq!(dock.of(Mode::Surface).on(Place::Left), [SideTab::Inspect, SideTab::Assets, SideTab::Textures, SideTab::Sections]);
-        assert_eq!(dock.of(Mode::Texture).on(Place::Right), [SideTab::Textures, SideTab::Sections], "Texture mode starts with Textures and Sections beside the designer");
+        assert_eq!(dock.of(Mode::Surface).on(Place::Left), [SideTab::Inspect, SideTab::Assets, SideTab::Textures]);
+        assert_eq!(dock.of(Mode::Texture).on(Place::Right), [SideTab::Textures], "Texture mode starts with Textures beside the road look");
         assert_eq!(dock.of(Mode::Surface).on(Place::Right), [SideTab::Filter]);
         assert_eq!(dock.of(Mode::Track).on(Place::Right), []);
         assert_eq!(Dock::from_json(&dock.to_json()), dock);
         // Moving back to the left; bad data is ignored.
         dock.of_mut(Mode::Surface).put(SideTab::Filter, Place::Left);
         assert_eq!(dock.of(Mode::Surface).place(SideTab::Filter), Place::Left);
-        let odd = Dock::from_json(&serde_json::json!({ "TRACK": { "right": ["Assets", "Nonsense", 3] }, "DECORATE": 5 }));
-        assert_eq!((odd.of(Mode::Track).on(Place::Right), odd.of(Mode::Decorate).on(Place::Left).len()), (vec![SideTab::Assets], 4));
+        let odd = Dock::from_json(&serde_json::json!({ "TRACK": { "right": ["Assets", "Sections", "Nonsense", 3] }, "DECORATE": 5 }));
+        assert_eq!((odd.of(Mode::Track).on(Place::Right), odd.of(Mode::Decorate).on(Place::Left).len()), (vec![SideTab::Assets], 3));
     }
 }

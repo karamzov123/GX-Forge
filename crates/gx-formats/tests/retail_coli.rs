@@ -1151,6 +1151,71 @@ fn every_retail_track_graph_round_trips_through_the_tree_model() {
     assert!(branched > 10 && multi > 10);
 }
 
+/// Fog over time is written in the retail curves' units: seconds, and
+/// colours from 0 to 1 (the game multiplies by 255 into a byte).
+#[test]
+fn fog_curves_are_in_the_units_of_the_retail_ones() {
+    use gx_formats::coli_layout::{FogCurveKey, set_fog_curves};
+    let Some(files) = common::retail_files() else { return };
+    let bytes = lz::decompress(&std::fs::read(files.join("stage/COLI_COURSE09.lz")).unwrap()).unwrap();
+    let word = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let read = |b: &[u8]| -> Vec<Vec<(f32, f32)>> {
+        let table = word(b, 0x80) as usize;
+        let keys = |c: usize| (word(b, table + 8 * c) as usize, word(b, table + 8 * c + 4) as usize);
+        (0..6).map(|c| (0..keys(c).0).map(|k| (f32::from_bits(word(b, keys(c).1 + 20 * k + 4)), f32::from_bits(word(b, keys(c).1 + 20 * k + 8)))).collect()).collect()
+    };
+    let retail = read(&bytes);
+    assert!((2..5).all(|c| (0.0..=1.0).contains(&retail[c][0].1)) && retail[5][0].1 == 0.0);
+    let key = |frame, red| FogCurveKey { frame, start: 100.0, end: 900.0, color: [red, 0, 51] };
+    let out = read(&set_fog_curves(&bytes, 4, &[key(120.0, 255), key(0.0, 0), key(120.0, 9)]).unwrap());
+    assert_eq!(out[2], [(0.0, 0.0), (2.0, 1.0)]);
+    assert_eq!((out[1][1], out[4][0].1, out[5][0].1), ((2.0, 900.0), 0.2, 0.0));
+}
+
+/// An appended animated object is laid out as the retail ones are: no matrix
+/// record (the game would draw with it and not move the object), keys in
+/// order and in seconds, and a see-through channel only when it is used.
+#[test]
+fn an_appended_animation_is_laid_out_as_retail_ones() {
+    use gx_formats::coli_layout::{NewObject, ObjectAnimBlock, ObjectAnimKey, append_objects, dynamic_object_matrix, dynamic_objects};
+    let Some(files) = common::retail_files() else { return };
+    let bytes = lz::decompress(&std::fs::read(files.join("stage/COLI_COURSE01.lz")).unwrap()).unwrap();
+    let word = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    let float = |b: &[u8], at: usize| f32::from_bits(word(b, at));
+    let retail = dynamic_objects(&bytes).unwrap();
+    let animated: Vec<_> = retail.iter().filter(|o| word(&bytes, o.offset + 0x30) != 0).collect();
+    assert!(!animated.is_empty());
+    for o in &animated {
+        assert_eq!(dynamic_object_matrix(&bytes, o.index).unwrap(), None);
+    }
+    let key = |frame, y, opacity| ObjectAnimKey { frame, pos: [0.0, y, 0.0], rot_deg: [0.0; 3], scale: [1.0; 3], opacity };
+    let object = |keyframes| NewObject {
+        flags: 0xe3,
+        field_04: u32::MAX,
+        model: "GXF_TEST".into(),
+        translation: [0.0; 3],
+        angles: [0; 3],
+        scale: [1.0; 3],
+        block_34: None,
+        anim: Some(ObjectAnimBlock { start: 0.0, end: 120.0, no_repeat: false, trigger_mask: 0, keyframes }),
+        raw_anim: None,
+    };
+    let out = append_objects(&bytes, &[object(vec![key(120.0, 5.0, 1.0), key(0.0, 0.0, 1.0)]), object(vec![key(0.0, 0.0, 0.25)])]).unwrap();
+    let after = dynamic_objects(&out).unwrap();
+    let anim = |k: usize| word(&out, after[retail.len() + k].offset + 0x30) as usize;
+    assert_eq!(dynamic_object_matrix(&out, retail.len()).unwrap(), None);
+    let a = anim(0);
+    assert_eq!((float(&out, a), float(&out, a + 4)), (0.0, 120.0));
+    let y = a + 0x1c + 7 * 0x18;
+    assert_eq!(word(&out, y + 0x10), 2);
+    let keys = word(&out, y + 0x14) as usize;
+    let read: Vec<_> = (0..2).map(|k| (float(&out, keys + 20 * k + 4), float(&out, keys + 20 * k + 8))).collect();
+    assert_eq!(read, [(0.0, 0.0), (2.0, 5.0)]);
+    let see_through = |a: usize| word(&out, a + 0x1c + 10 * 0x18 + 0x14) as usize;
+    assert_eq!(see_through(a), 0);
+    assert_eq!(float(&out, see_through(anim(1)) + 8), 0.75);
+}
+
 /// Every retail COLI takes new dynamic objects: the loader's relocation walk
 /// accepts the result, every old object keeps its fields, models and
 /// matrix, and the new ones read back with their model and a matrix equal to
@@ -1168,8 +1233,8 @@ fn every_retail_coli_takes_appended_objects() {
         let bytes = lz::decompress(&std::fs::read(&path).unwrap()).unwrap();
         let before = dynamic_objects(&bytes).unwrap().len();
         let objects = [
-            NewObject { flags: 3, field_04: u32::MAX, model: "GXF_TEST_A".into(), translation: [10.0, 20.0, 30.0], angles: [0, 16384, 0], scale: [2.0, 2.0, 2.0], block_34: None, anim: None },
-            NewObject { flags: 1, field_04: u32::MAX, model: "GXF_TEST_B".into(), translation: [-5.0, 0.0, 7.5], angles: [0, 0, 0], scale: [1.0, 1.0, 1.0], block_34: Some([Some([0, 0, 0, 0, 0x40, 0x40, 0, 0]), None, Some([1; 8]), None]), anim: None },
+            NewObject { flags: 3, field_04: u32::MAX, model: "GXF_TEST_A".into(), translation: [10.0, 20.0, 30.0], angles: [0, 16384, 0], scale: [2.0, 2.0, 2.0], block_34: None, anim: None, raw_anim: None },
+            NewObject { flags: 1, field_04: u32::MAX, model: "GXF_TEST_B".into(), translation: [-5.0, 0.0, 7.5], angles: [0, 0, 0], scale: [1.0, 1.0, 1.0], block_34: Some([Some([0, 0, 0, 0, 0x40, 0x40, 0, 0]), None, Some([1; 8]), None]), anim: None, raw_anim: None },
         ];
         let out = append_objects(&bytes, &objects).unwrap_or_else(|e| panic!("{name}: {e}"));
         let after = dynamic_objects(&out).unwrap();
@@ -1188,4 +1253,34 @@ fn every_retail_coli_takes_appended_objects() {
         checked += 1;
     }
     assert_eq!(checked, 37);
+}
+
+/// Every object of every retail course can be taken into another course file
+/// with all its fields: its place, block and motion read back as they were.
+#[test]
+fn every_retail_object_is_carried_with_its_fields_and_motion() {
+    use gx_formats::coli_layout::{append_objects, dynamic_objects, object_as_new};
+    let Some(files) = common::retail_files() else { return };
+    let (mut objects, mut moving) = (0, 0);
+    for path in common::walk(&files.join("stage"), ".lz") {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("COLI_COURSE") {
+            continue;
+        }
+        let bytes = lz::decompress(&std::fs::read(&path).unwrap()).unwrap();
+        let count = dynamic_objects(&bytes).unwrap().len();
+        // (Some are kept at size zero until they appear: those cannot be added.)
+        let taken: Vec<_> = (0..count)
+            .step_by(7)
+            .map(|i| object_as_new(&bytes, i).unwrap_or_else(|e| panic!("{name} object {i}: {e}")))
+            .filter(|o| !o.model.is_empty() && o.scale.iter().all(|&s| s > 0.0))
+            .collect();
+        let out = append_objects(&bytes, &taken).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (i, object) in taken.iter().enumerate() {
+            assert_eq!(&object_as_new(&out, count + i).unwrap(), object, "{name}");
+            moving += usize::from(object.raw_anim.is_some());
+        }
+        objects += taken.len();
+    }
+    assert!(objects > 1500 && moving > 100, "{objects} objects, {moving} moving");
 }

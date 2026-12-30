@@ -215,6 +215,7 @@ pub fn write_synthetic_iso(
         file.flush()?;
         file.sync_all()?;
         publish_file_noreplace(&temporary, destination)?;
+        settle(destination)?;
         Ok(())
     })();
     if result.is_err() {
@@ -230,7 +231,7 @@ pub fn write_synthetic_iso(
 /// byte with another FST entry. Before publishing, the output layout must equal
 /// the source layout and every byte outside the replaced ranges must be
 /// identical to the source. This is not a general repacker.
-fn destination_parent(destination: &Path) -> &Path {
+pub(crate) fn destination_parent(destination: &Path) -> &Path {
     destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -345,6 +346,7 @@ fn write_same_size_replacements_from_snapshot(
         let patched: Vec<_> = targets.values().map(|(range, _)| range.clone()).collect();
         verify_untouched_bytes(snapshot, &temporary, &patched)?;
         publish_file_noreplace(&temporary, destination)?;
+        settle(destination)?;
         Ok(())
     })();
     if result.is_err() {
@@ -399,7 +401,7 @@ pub fn write_with_relocations(
     write_with_relocations_from_snapshot(snapshot.path(), same_size, relocated, destination)
 }
 
-fn zero_runs(disc: &crate::disc::Disc, range: Range<u64>) -> Result<Vec<Range<u64>>> {
+pub(crate) fn zero_runs(disc: &crate::disc::Disc, range: Range<u64>) -> Result<Vec<Range<u64>>> {
     let mut runs = Vec::new();
     let mut run_start: Option<u64> = None;
     let mut offset = range.start;
@@ -570,6 +572,7 @@ fn write_with_relocations_from_snapshot(
         let patched: Vec<_> = patches.iter().map(|(range, _)| range.clone()).collect();
         verify_untouched_bytes(snapshot, &temporary, &patched)?;
         publish_file_noreplace(&temporary, destination)?;
+        settle(destination)?;
         Ok(())
     })();
     if result.is_err() {
@@ -586,8 +589,22 @@ fn copy_exact_bytes<R: Read, W: Write>(reader: &mut R, writer: &mut W, length: u
     Ok(())
 }
 
+/// Make sure that the name of the finished `path` outlives a power cut, not
+/// only its contents. An error here means that it is written and whole, and
+/// says so.
+pub fn settle(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::File::open(folder).and_then(|folder| folder.sync_all()).map_err(|e| std::io::Error::new(e.kind(), format!("it was written, but a power cut now might still lose it: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
-fn publish_file_noreplace(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_file_noreplace(source: &Path, destination: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let source = CString::new(source.as_os_str().as_bytes())
         .map_err(|_| Error::Disc("temporary path contains NUL".into()))?;
@@ -610,7 +627,7 @@ fn publish_file_noreplace(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn publish_file_noreplace(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish_file_noreplace(source: &Path, destination: &Path) -> Result<()> {
     if fs::symlink_metadata(destination).is_ok() {
         return Err(Error::Disc("destination already exists".into()));
     }

@@ -11,7 +11,7 @@
 
 [Download](https://github.com/karamzov123/GX-Forge/releases) · [Documentation](docs/wiki/README.md) · [Commands and keys](docs/wiki/commands.md) · [Report an issue](https://github.com/karamzov123/GX-Forge/issues)
 
-<img src="docs/pictures/editor.jpg" width="100%" alt="GX Forge: course settings, the 3D viewport and the lap timeline">
+<img src="docs/pictures/editor.jpg" width="100%" alt="GX Forge: a selected pipe with its end handles in the 3D view, its settings, and the lap strip">
 
 </div>
 
@@ -26,15 +26,20 @@ Each mode has its own tools, shortcuts and panel layout. The editor switches to 
 | **Track** | `F1` | Road geometry: control points, banking, branches, gaps, tubes and rails |
 | **Surface** | `F2` | Boost pads, recovery strips, jump plates, ice, dirt and damage zones |
 | **Decorate** | `F3` | Scenery placement, from the game's own models or custom assets |
-| **Texture** | `F4` | Road designs, painted areas, materials and color adjustment |
-| **Studio** | `F6` | Animation, atmosphere, lighting, trigger zones and course rules |
+| **Texture** | `F4` | Road looks taken from 33 courses, painted areas, materials and color adjustment |
+| **Studio** | `F6` | Animation, sky and fog, trigger zones and course rules, beside the 3D view |
+
+## A first lap in minutes
+
+Start from an in-game course and change what you like, or from a line on open ground and follow the guide: draw the road, close the lap, add pads, choose a look and a sky, and race it. Each step is one button, and the guide knows what is done by looking at the track.
 
 ## Road construction
 
 <img src="docs/pictures/road.jpg" align="right" width="46%" alt="A selected control point with its movement and banking handles">
 
 - Spline-based roads with full control of elevation and banking, including inverted sections
-- Pipes, cylinders and tunnels
+- Pipes, cylinders, tunnels and half pipes, which can change size along the way
+- Shortcuts, run-offs and wide aprons as solid ground, and any number of roads beside the lap
 - Branching routes, each with its own pads, rails and geometry
 - Gaps, open edges and shaped cross-sections: bowls, humps, valleys and banked sides
 - Parametric turns, hairpins, chicanes, S-bends, hills and helixes, previewed before they are applied
@@ -46,23 +51,25 @@ Each mode has its own tools, shortcuts and panel layout. The editor switches to 
 
 <img src="docs/pictures/decorate.jpg" align="right" width="46%" alt="The model library and preview in Decorate mode">
 
+- The 3D view draws road, pads and models with the game's own materials, down to the moving textures
 - A searchable library of models and textures from every course on your disc
 - Custom `.glb` models and `.png` textures
 - Stamp, align, randomize and array tools for placing objects along the road
-- Reusable road designs with individually editable surfaces, trim, walls and lane markings
+- Make any stretch look like another course's road, with individually editable surfaces, trim, walls and lane markings
 - Non-destructive hue, saturation, brightness, contrast and tint adjustment
 
 <br clear="right">
 
 ## Atmosphere and animation
 
-<img src="docs/pictures/studio.jpg" align="right" width="46%" alt="World and Atmosphere in the Studio">
+<img src="docs/pictures/studio.jpg" align="right" width="46%" alt="Sky and fog in the Studio">
 
-- Eleven venue skies, or a custom panorama and skyline
-- Fog, rain, snow, dust and embers, with presets as a starting point
-- Separate lighting for the course and the machines
-- Keyframed objects and moving platforms
-- Spotlights, lens flares, trigger zones and hazards
+- Eleven venue skies and a custom skyline, shown live on your track
+- Fog that changes over time
+- Keyframed objects, with ready-made motions as a starting point
+- Dark zones, fog zones, triggers, smoke and gates, placed by clicking the road
+- Moving platforms, and roads that move: lifts, ferries, drawbridges
+- Rain, particles, spotlights and lens flares can be tried in the editor; they are not part of a built track yet
 
 <br clear="right">
 
@@ -72,7 +79,7 @@ GX Forge is designed for fast, precise work on courses thousands of units long.
 
 - **Camera:** orbit, pan and zoom, or fly freely with `W` `A` `S` `D` at adjustable speed. Frame a selection, switch to a top view, or recall up to nine saved viewpoints.
 - **Direct manipulation:** move, raise, bank, rotate and duplicate in the viewport. Work planes extend the same controls to vertical surfaces.
-- **Timeline:** the entire lap laid out flat, with a lane for each type of item. Select, trim, copy and rearrange as in a video editor.
+- **Lap strip:** the entire lap laid out flat under the 3D view. Click to go anywhere on it; move, resize, copy and rearrange what lies on the road.
 - **Command palette:** press `;` to find and run any command by name.
 - **Precision:** snapping, numeric fields, distance markers and live coordinates.
 - **Safe editing:** full undo history, autosave and recovery.
@@ -86,6 +93,7 @@ GX Forge is designed for fast, precise work on courses thousands of units long.
 - **Drive-through and simulation** preview the lap and a five-machine race inside the editor.
 - **Build & Test** places you on the starting grid in [FZGX-Native](https://github.com/karamzov123/FZGX-Native) or Dolphin, with up to 29 rivals.
 - **AI racing lines** are generated for each course and can be edited.
+- **Grand Prix mods** put several of your tracks into the game at once.
 - **Export** produces a mod folder, a disc image, or a `.fzcourse` package that contains no game data and can be shared freely.
 
 <br clear="right">
@@ -94,6 +102,7 @@ GX Forge is designed for fast, precise work on courses thousands of units long.
 
 - Windows or Linux, 64-bit
 - An F-Zero GX disc image, USA version (`GFZE01`), in `.iso` format. No game data is included with GX Forge.
+- On Linux, `xdg-desktop-portal` or `zenity` for the file windows (most desktops have one)
 - For testing: a game built with [FZGX-Native](https://github.com/karamzov123/FZGX-Native), or [Dolphin](https://dolphin-emu.org)
 
 To begin, download the [latest release](https://github.com/karamzov123/GX-Forge/releases), start `gx-editor`, and select your disc image and game under **File → Paths…**. The [documentation](docs/wiki/getting-started.md) covers creating a first track.

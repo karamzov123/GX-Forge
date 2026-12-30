@@ -65,6 +65,9 @@ pub struct CustomAssets {
     /// Stretches drawn as a retail road; each must be in the project
     /// library ([`ProjectFolder::add_library_look`]).
     pub looks: Vec<gx_track::layout::RoadLook>,
+    /// The same on the free roads laid as solid ground, each with which of
+    /// those it lies on ([`gx_track::generate::GeneratedTrack::ground_sampler`]).
+    pub ground_looks: Vec<(usize, gx_track::layout::RoadLook)>,
     /// The layout's designs and where they are used on the lap road
     /// ([`crate::designs`]); drawn through the surface carrier model.
     pub designs: Vec<gx_track::layout::Design>,
@@ -125,7 +128,7 @@ fn read_limited(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>, ProjectE
 
 impl CustomAssets {
     pub fn is_empty(&self) -> bool {
-        !self.replaces_art() && self.retail_scenery.is_empty() && self.looks.is_empty() && self.design_uses.is_empty()
+        !self.replaces_art() && self.retail_scenery.is_empty() && self.looks.is_empty() && self.ground_looks.is_empty() && self.design_uses.is_empty()
     }
 
     /// The retail textures the build needs in the project library.
@@ -162,6 +165,10 @@ impl CustomAssets {
             barrier_tile: layout.barrier_texture_tile,
             retail_scenery: layout.retail_scenery.clone(),
             looks: layout.looks.iter().filter(|l| !l.hidden).cloned().collect(),
+            ground_looks: {
+                let ground = layout.roads.iter().filter(|road| road.ground && !road.hidden).enumerate();
+                ground.flat_map(|(k, road)| road.items.looks.iter().filter(|l| !l.hidden).map(move |l| (k, l.clone()))).collect()
+            },
             designs: layout.designs.clone(),
             design_uses: layout.design_uses.iter().filter(|u| !u.hidden).cloned().collect(),
             ..Self::default()
@@ -270,7 +277,7 @@ pub struct CustomReport {
 }
 
 impl ProjectFolder {
-    fn asset_bytes(&self, name: &str) -> Result<Vec<u8>, ProjectError> {
+    pub(crate) fn asset_bytes(&self, name: &str) -> Result<Vec<u8>, ProjectError> {
         let asset = self
             .assets
             .iter()

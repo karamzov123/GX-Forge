@@ -24,9 +24,33 @@ pub fn load(path: &Path) -> serde_json::Value {
 
 /// Set `key` to `value`, keeping every other key (through a sibling
 /// temporary file).
+///
+/// A file that is there but is not settings (a slip while editing it by
+/// hand) is first put aside as `settings.json.unreadable`, never lost.
 pub fn save_key(path: &Path, key: &str, value: serde_json::Value) -> std::io::Result<()> {
-    let mut settings = load(path);
-    settings[key] = value;
+    save_entry(path, key, Some(value))
+}
+
+/// [`save_key`]; `None` takes the key out. (Also for `names.json`.)
+pub fn save_entry(path: &Path, key: &str, value: Option<serde_json::Value>) -> std::io::Result<()> {
+    let mut settings = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(settings) if settings.is_object() => settings,
+            _ if bytes.trim_ascii().is_empty() => serde_json::json!({}),
+            _ => {
+                std::fs::write(path.with_extension("json.unreadable"), &bytes)?;
+                serde_json::json!({})
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(error),
+    };
+    match value {
+        Some(value) => settings[key] = value,
+        None => {
+            settings.as_object_mut().map(|all| all.remove(key));
+        }
+    }
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -123,6 +147,17 @@ mod tests {
         assert_eq!(back["layouts"]["SURFACE"]["right"][0], "Filter");
         std::fs::write(&file, "not json").unwrap();
         assert_eq!(load(&file), serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_file_with_a_slip_in_it_is_put_aside_before_it_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let slip = "{ \"keys\": { \"track\": {} }, }";
+        std::fs::write(&file, slip).unwrap();
+        save_key(&file, "editor", serde_json::json!({ "grid": true })).unwrap();
+        assert_eq!(load(&file)["editor"]["grid"], true);
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings.json.unreadable")).unwrap(), slip);
     }
 
     #[test]

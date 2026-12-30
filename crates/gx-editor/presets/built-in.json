@@ -1,0 +1,27 @@
+{
+  "moods": [
+    {"name": "Clear day", "atmosphere": {"venue": "mute_city"}, "weather": {"rain_enabled": false, "mote_preset": "none"}},
+    {"name": "Rainstorm", "atmosphere": {"venue": "lightning"}, "weather": {"rain_enabled": true, "rain_density": 420, "rain_speed": 1.6, "mote_preset": "sparks"}},
+    {"name": "Desert dust", "atmosphere": {"venue": "sand_ocean"}, "weather": {"rain_enabled": false, "mote_preset": "dust", "mote_color": [245, 200, 140]}},
+    {"name": "Embers", "atmosphere": {"venue": "fire_field"}, "weather": {"rain_enabled": false, "mote_preset": "embers", "mote_color": [255, 120, 45]}},
+    {"name": "Starlight", "atmosphere": {"venue": "space"}, "weather": {"rain_enabled": false, "mote_preset": "starlight", "mote_color": [190, 220, 255]}}
+  ],
+  "motions": [
+    {"name": "Hover", "duration_frames": 120, "keyframes": [{"frame": 0}, {"frame": 60, "offset": [0, 24, 0]}, {"frame": 120}]},
+    {"name": "Spin", "duration_frames": 180, "keyframes": [{"frame": 0}, {"frame": 180, "rot_deg": [0, 360, 0]}]},
+    {"name": "Swing", "duration_frames": 150, "keyframes": [{"frame": 0, "rot_deg": [0, 0, -35]}, {"frame": 75, "rot_deg": [0, 0, 35]}, {"frame": 150, "rot_deg": [0, 0, -35]}]},
+    {"name": "Pulse", "duration_frames": 90, "keyframes": [{"frame": 0}, {"frame": 45, "scale": [1.35, 1.35, 1.35]}, {"frame": 90}]}
+  ],
+  "categories": [
+    {"name": "Road", "keywords": ["ROAD"], "exclude": ["RAINROAD"]},
+    {"name": "Guardrail", "keywords": ["GUARDRAIL", "GARDRAIL", "RAIL"]},
+    {"name": "Cube", "keywords": ["BLOCK", "BOX", "CUBE"]},
+    {"name": "Building", "keywords": ["BUILDING", "BIL", "TOWER", "HOUSE", "TERMINAL"]},
+    {"name": "Structure", "keywords": ["TRUSS", "STEEL", "GATE", "PYRA", "BRIDGE", "PILLAR", "ARCH", "TUNNEL", "TUN", "RAINROAD"]},
+    {"name": "Rock & Nature", "keywords": ["ROCK", "SROCK", "BIGROCK", "IWA", "TREE", "PALM", "GRASS"]},
+    {"name": "Signs", "keywords": ["FLAG", "SIGN", "YAJIRUSHI", "BOARD"]},
+    {"name": "Vehicles", "keywords": ["AIRCAR", "CAR", "SHIP"]},
+    {"name": "Track parts", "keywords": ["DASH", "RECOVER", "POWERUP", "JUMP", "OBSTACLE", "PYLON", "COIN", "ETANK", "POD", "MINE", "BOMB", "GIMMICK", "ENEBALL", "ENERING", "ENELING", "ENEFLASH"]},
+    {"name": "Creatures & Anim", "keywords": ["BIGFISH", "WORM", "KING_COBRA", "SAND_FISH", "SAND_BIRD", "_SKL", "MV_"]}
+  ]
+}

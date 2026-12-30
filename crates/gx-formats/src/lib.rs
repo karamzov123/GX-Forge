@@ -7,6 +7,7 @@ pub mod coli_relocation;
 pub mod collision;
 pub mod disc;
 pub mod disc_layout;
+pub mod disc_rebuild;
 pub mod disc_writer;
 pub mod error;
 pub mod gcmf;

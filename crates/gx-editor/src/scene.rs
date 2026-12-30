@@ -6,6 +6,10 @@ use eframe::egui;
 use crate::layout_doc::EffectRef;
 use gx_track::generate::{Effects, GeneratedTrack, SurfaceRect, SurfaceSampler};
 
+/// Road that is an in-game course's own: seen until its models are.
+pub const OWN_ROAD: [u8; 4] = [121, 124, 136, 255];
+/// Road an imported look is laid over: seen until that is drawn.
+pub const LOOK_ROAD: [u8; 4] = [120, 124, 137, 255];
 pub const ROAD: [u8; 4] = [120, 124, 136, 255];
 pub const BARRIER: [u8; 4] = [235, 40, 130, 255];
 pub const DASH: [u8; 4] = [255, 200, 0, 255];
@@ -33,7 +37,7 @@ pub struct Scene {
     pub bounds: Option<(V3, V3)>,
 }
 
-fn strip_tris(strip: &[V3], color: [u8; 4], out: &mut Vec<Tri>) {
+pub(crate) fn strip_tris(strip: &[V3], color: [u8; 4], out: &mut Vec<Tri>) {
     for k in 0..strip.len().saturating_sub(2) {
         out.push(Tri { v: [strip[k], strip[k + 1], strip[k + 2]], color, decal: false });
     }
@@ -43,19 +47,63 @@ fn strip_tris(strip: &[V3], color: [u8; 4], out: &mut Vec<Tri>) {
 /// cross-section per 16 units). Effects are drawn separately by
 /// [`effect_tris`], from the live layout.
 pub fn build_scene(track: &GeneratedTrack) -> Scene {
+    build_scene_beside(track, &[], &[])
+}
+
+/// [`build_scene`], with the road between the curve times `own` coloured
+/// [`OWN_ROAD`]: an in-game course's own is there. The road (not its tubes)
+/// between the lap distances `looks` is coloured [`LOOK_ROAD`].
+pub fn build_scene_beside(track: &GeneratedTrack, own: &[(f32, f32)], looks: &[(f32, f32)]) -> Scene {
     let lap = track.lap_length();
     let sections = ((lap / 16.0).round() as usize).max(16);
     let mut tris = Vec::new();
-    for strip in track.road_strips(sections).into_iter().chain(track.tube_strips(sections)) {
-        let points: Vec<V3> = strip.iter().map(|v| [v[0], v[1], v[2]]).collect();
-        strip_tris(&points, ROAD, &mut tris);
+    let own: Vec<(f32, f32)> = own.iter().map(|&(a, b)| (track.distance_in(sections, a), track.distance_in(sections, b))).collect();
+    let but = |spans: &[(f32, f32)]| -> Vec<(f32, f32)> {
+        let mut spans = spans.to_vec();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut from = 0.0;
+        let mut others = Vec::new();
+        for (a, b) in spans {
+            others.push((from, a));
+            from = b.max(from);
+        }
+        others.push((from, f32::MAX));
+        others
+    };
+    let dressed: Vec<(f32, f32)> = own.iter().chain(looks).copied().collect();
+    let mut kinds = vec![(track.followed_strips_without(sections, &dressed), ROAD), (track.tube_strips_without(sections, &own), ROAD)];
+    if !own.is_empty() {
+        let others = but(&own);
+        kinds.extend([(track.followed_strips_without(sections, &others), OWN_ROAD), (track.tube_strips_without(sections, &others), OWN_ROAD)]);
     }
-    for strip in track.barrier_strips(sections) {
+    if !looks.is_empty() {
+        // (Branches' roads are in every list: once is enough.)
+        let plain = track.followed_strips_without(sections, &[(0.0, f32::MAX)]);
+        kinds.push((track.followed_strips_without(sections, &but(looks)).into_iter().filter(|strip| !plain.contains(strip)).collect(), LOOK_ROAD));
+    }
+    for (strips, color) in kinds {
+        for strip in strips {
+            let points: Vec<V3> = strip.iter().map(|v| [v[0], v[1], v[2]]).collect();
+            strip_tris(&points, color, &mut tris);
+        }
+    }
+    for strip in track.barrier_strips_without(sections, &own) {
         let points: Vec<V3> = strip.iter().map(|v| [v[0], v[1], v[2]]).collect();
         strip_tris(&points, BARRIER, &mut tris);
     }
+    for strip in track.ground_strips(sections) {
+        let points: Vec<V3> = strip.iter().map(|v| [v[0], v[1], v[2]]).collect();
+        strip_tris(&points, GROUND, &mut tris);
+    }
+    let mut lines = Vec::new();
+    for samples in track.ground_samples() {
+        for side in [-1.0, 1.0] {
+            let edge: Vec<V3> = samples.iter().map(|s| std::array::from_fn(|k| if side < 0.0 { s.rim.first() } else { s.rim.last() }.map_or(s.centre[k], |p| p[k]))).collect();
+            dashed(&edge, &mut lines);
+        }
+    }
     let bounds = bounds_of(&tris);
-    Scene { tris, lines: Vec::new(), bounds }
+    Scene { tris, lines, bounds }
 }
 
 /// The box around `tris`.
@@ -72,6 +120,35 @@ pub fn bounds_of(tris: &[Tri]) -> Option<(V3, V3)> {
     bounds
 }
 
+/// Solid ground: road that the game does not follow.
+pub const GROUND: [u8; 4] = [92, 132, 112, 255];
+const GROUND_EDGE: [u8; 4] = [170, 240, 190, 255];
+
+/// A dashed line through `points`, a little above them.
+fn dashed(points: &[V3], out: &mut Vec<Line>) {
+    const DASH: f32 = 24.0;
+    let mut gone = 0.0;
+    for pair in points.windows(2) {
+        if (gone / DASH) as usize % 2 == 0 {
+            let [a, b] = [pair[0], pair[1]].map(|p| [p[0], p[1] + 0.6, p[2]]);
+            out.push(Line { a, b, color: GROUND_EDGE });
+        }
+        gone += (0..3).map(|k| (pair[1][k] - pair[0][k]).powi(2)).sum::<f32>().sqrt();
+    }
+}
+
+/// A free road laid as solid ground, while there is no built track that has
+/// it: its surface, and its edges dashed.
+pub fn plain_ground(path: &gx_track::layout::RoadPath) -> (Vec<Tri>, Vec<Line>) {
+    let edge = |side: f32| -> Vec<V3> { path.samples.iter().map(|s| std::array::from_fn(|k| s.position[k] + s.right[k] * s.width / 2.0 * side)).collect() };
+    let (left, right) = (edge(-1.0), edge(1.0));
+    let (mut tris, mut lines) = (Vec::new(), Vec::new());
+    strip_tris(&left.iter().zip(&right).flat_map(|(a, b)| [*a, *b]).collect::<Vec<_>>(), GROUND, &mut tris);
+    dashed(&left, &mut lines);
+    dashed(&right, &mut lines);
+    (tris, lines)
+}
+
 /// Colours of a hidden free road.
 pub const FAINT_ROAD: [u8; 4] = [70, 72, 80, 255];
 pub const FAINT_BARRIER: [u8; 4] = [110, 60, 90, 255];
@@ -82,13 +159,12 @@ const PLAIN_BARRIER: f32 = 8.0;
 /// along each edge (no items, tubes or profiles).
 pub fn plain_road(path: &gx_track::layout::RoadPath, faint: bool) -> Vec<Tri> {
     let (road, barrier) = if faint { (FAINT_ROAD, FAINT_BARRIER) } else { (ROAD, BARRIER) };
-    let half = path.width / 2.0;
     let at = |s: &gx_track::layout::PathSample, across: f32, above: f32| -> V3 { std::array::from_fn(|k| s.position[k] + s.right[k] * across + s.up[k] * above) };
     let mut tris = Vec::new();
-    let surface: Vec<V3> = path.samples.iter().flat_map(|s| [at(s, -half, 0.0), at(s, half, 0.0)]).collect();
+    let surface: Vec<V3> = path.samples.iter().flat_map(|s| [at(s, -s.width / 2.0, 0.0), at(s, s.width / 2.0, 0.0)]).collect();
     strip_tris(&surface, road, &mut tris);
-    for side in [-half, half] {
-        let wall: Vec<V3> = path.samples.iter().flat_map(|s| [at(s, side, 0.0), at(s, side, PLAIN_BARRIER)]).collect();
+    for side in [-0.5, 0.5] {
+        let wall: Vec<V3> = path.samples.iter().flat_map(|s| [at(s, side * s.width, 0.0), at(s, side * s.width, PLAIN_BARRIER)]).collect();
         strip_tris(&wall, barrier, &mut tris);
     }
     tris
@@ -107,7 +183,7 @@ pub fn surface_hit_at(scene: &Scene, origin: V3, dir: V3) -> Option<(Surface, f3
         .tris
         .iter()
         .filter_map(|t| {
-            let kind = if t.color == ROAD {
+            let kind = if [ROAD, LOOK_ROAD, GROUND].contains(&t.color) {
                 Surface::Road
             } else if t.color == BARRIER {
                 Surface::Barrier
@@ -324,6 +400,21 @@ mod tests {
         let (min, max) = scene.bounds.unwrap();
         assert!(min[1] > 550.0 && max[1] < 800.0);
         assert!(min[0] < 0.0 && max[0] > 1000.0);
+    }
+
+    #[test]
+    fn the_road_under_a_look_can_be_told_from_the_rest() {
+        let (track, _) = track();
+        let whole = build_scene(&track);
+        let scene = build_scene_beside(&track, &[], &[(300.0, 700.0)]);
+        let count = |scene: &Scene, color| scene.tris.iter().filter(|t| t.color == color).count();
+        assert!(count(&scene, LOOK_ROAD) > 0 && count(&scene, ROAD) > 0);
+        assert!(count(&scene, LOOK_ROAD) + count(&scene, ROAD) >= count(&whole, ROAD), "no hole between them");
+        assert_eq!(count(&scene, BARRIER), count(&whole, BARRIER));
+        // It is road all the same: a click there hits it.
+        let t = scene.tris.iter().find(|t| t.color == LOOK_ROAD).unwrap().v;
+        let middle: V3 = std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+        assert_eq!(surface_hit_at(&scene, [middle[0], middle[1] + 5.0, middle[2]], [0.0, -1.0, 0.0]).unwrap().0, Surface::Road);
     }
 
     #[test]

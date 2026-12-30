@@ -1,6 +1,7 @@
 //! Open tracks in the Track tab: free roads, road ends, cut / close / join
 //! and drawing a road (working notes "2026-10-06-open-tracks-design").
 
+use crate::kit::Choices as _;
 use super::{PlainRoad, TrackTab, fields, group};
 use crate::camera::V3;
 use crate::pick::ray_triangle;
@@ -11,7 +12,7 @@ use gx_track::roads::{End, RoadId};
 /// Screen distance within which a dragged end snaps to another end.
 pub(super) const JOIN_SNAP: f32 = 18.0;
 
-pub(super) const ROAD_DRAW_KEYS: &str = "Click: add a point (Alt+drag: height)   ·   Enter or double-click: finish   ·   Backspace: undo last point   ·   Esc: cancel";
+pub(super) const ROAD_DRAW_KEYS: &str = "Click: add a point (Alt+drag: height)   ·   Click the other end: close the loop   ·   Enter: finish   ·   Backspace: undo   ·   Esc: cancel";
 
 /// A road being drawn in the 3D view (N or "Draw road"): its points so
 /// far, and the end it continues from when the first click was on one.
@@ -22,28 +23,7 @@ pub(super) struct DrawRoad {
 }
 
 /// A course's main route and its top-view outline (x, z).
-type Course = (gx_track::refit::LapMap, Vec<[f32; 2]>);
-
-/// The "Import road" window: a stretch of a retail course's lap.
-pub(super) struct ImportRoad {
-    pub stage: u8,
-    pub from: f32,
-    pub to: f32,
-    /// Bring the course's own road models (trim, walls, lines) with the curve.
-    pub look: bool,
-    /// On a closed lap with no road end selected: put the stretch into the
-    /// lap, starting at the cursor, instead of beside the track.
-    pub into_lap: bool,
-    /// The course read for `stage`: its lap map and a top-view outline
-    /// (x, z every 1/240 of the lap), or why it could not be read.
-    course: Option<(u8, Result<Course, String>)>,
-}
-
-impl Default for ImportRoad {
-    fn default() -> Self {
-        Self { stage: 1, from: 0.0, to: 1500.0, look: true, into_lap: true, course: None }
-    }
-}
+pub(super) type Course = (gx_track::refit::LapMap, Vec<[f32; 2]>);
 
 /// Stages with a course (the retail slots).
 pub(super) const COURSE_STAGES: [u8; 37] = [1, 3, 5, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 21, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 49, 50];
@@ -109,7 +89,7 @@ pub(super) fn moved(points: &[LayoutPoint], pivot: V3, turn: f32, delta: V3) -> 
         .iter()
         .map(|p| {
             let (x, z) = (p.x - pivot[0], p.z - pivot[2]);
-            LayoutPoint { x: pivot[0] + x * cos - z * sin + delta[0], y: p.y + delta[1], z: pivot[2] + x * sin + z * cos + delta[2], bank: p.bank }
+            LayoutPoint { x: pivot[0] + x * cos - z * sin + delta[0], y: p.y + delta[1], z: pivot[2] + x * sin + z * cos + delta[2], bank: p.bank, width: p.width, pitch: None, turn: None }
         })
         .collect()
 }
@@ -171,8 +151,7 @@ pub(super) struct PlainSpot {
 pub(super) fn plain_hit(roads: &[PlainRoad], origin: V3, direction: V3) -> Option<PlainSpot> {
     let mut best: Option<PlainSpot> = None;
     for plain in roads {
-        let half = plain.path.width / 2.0;
-        let edge = |s: &gx_track::layout::PathSample, side: f32| -> V3 { std::array::from_fn(|k| s.position[k] + s.right[k] * half * side) };
+        let edge = |s: &gx_track::layout::PathSample, side: f32| -> V3 { std::array::from_fn(|k| s.position[k] + s.right[k] * s.width / 2.0 * side) };
         for pair in plain.path.samples.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             let quad = [edge(a, -1.0), edge(a, 1.0), edge(b, -1.0), edge(b, 1.0)];
@@ -283,10 +262,7 @@ impl TrackTab {
 
     /// Start drawing a free road (N over the view, or "Draw road").
     pub(super) fn start_road_drawing(&mut self) {
-        if self.doc.layout.roads.len() >= gx_track::layout::MAX_ROADS {
-            self.status = format!("a track holds at most {} roads", gx_track::layout::MAX_ROADS);
-            return;
-        }
+        self.put_tools_away();
         self.doc.select_point(None);
         self.doc.select_effect(None);
         self.objects.clear();
@@ -308,17 +284,57 @@ impl TrackTab {
             self.road_draw = Some(draw);
             return;
         }
-        // On the work plane through the last point (else the end continued; on a wall, the wall).
+        // The other end of the road continued: the loop is closed there.
+        if let Some((road, end)) = draw.from
+            && let Some(other) = self.end_near(mouse, size, 14.0, draw.from)
+            && other.0 == road
+        {
+            self.road_draw = Some(draw);
+            self.close_drawn_loop(road, end);
+            return;
+        }
+        // On the work plane through the last point (else the end continued, else the height the grid is seen at).
         let through = draw.points.last().map(|p| [p.x, p.y, p.z]).or_else(|| draw.from.and_then(|from| self.ends().into_iter().find(|(end, _)| *end == from)).map(|(_, at)| at));
-        let through = through.unwrap_or_else(|| if self.view3d.plane == crate::work_plane::Plane::Floor { [0.0; 3] } else { self.plane_through() });
+        let through = through.unwrap_or_else(|| self.plane_through());
         match self.plane_spot(size, mouse, through) {
             Some(hit) => {
-                draw.points.push(LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0 });
+                draw.points.push(LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0, width: None, pitch: None, turn: None });
                 self.status = format!("{} point(s) — Enter or double-click finishes", draw.points.len());
             }
             None => self.status = "aim at the ground to place a point".into(),
         }
         self.road_draw = Some(draw);
+    }
+
+    /// Lay the points drawn from `end` of `road` and join its two ends: one
+    /// undo step. When the loop cannot be closed the drawing goes on.
+    fn close_drawn_loop(&mut self, road: RoadId, end: End) {
+        let Some(draw) = self.road_draw.take() else { return };
+        self.doc.begin_gesture();
+        let drawn = if draw.points.is_empty() { Ok(()) } else { self.doc.extend_road(road, end, draw.points.clone()) };
+        let extended = drawn.is_ok() && !draw.points.is_empty();
+        let closed = drawn.and_then(|()| self.doc.close_road(road));
+        self.doc.end_gesture();
+        match closed {
+            Ok(()) => {
+                // Back from the view from above, to the whole loop.
+                // (From its points: the new road's own shape is not computed yet.)
+                if self.view3d.before_top.take().is_some()
+                    && let Some((points, _)) = self.doc.layout.road(road)
+                {
+                    let (lo, hi) = points.iter().map(|p| [p.x, p.y, p.z]).fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))));
+                    self.camera = crate::camera::Camera::framing(lo, hi);
+                }
+                self.edited_as(Ok(()), format!("the {} is closed", road_name(road)));
+            }
+            Err(error) => {
+                if extended {
+                    self.doc.undo();
+                }
+                self.road_draw = Some(draw);
+                self.fail(format!("the loop cannot be closed here: {error}"));
+            }
+        }
     }
 
     /// End road drawing, keeping what was drawn when it makes a road.
@@ -334,13 +350,45 @@ impl TrackTab {
                 self.status = done;
                 self.last_edit = std::time::Instant::now();
             }
-            Err(error) => self.status = error,
+            Err(error) => self.fail(error),
         }
+    }
+
+    /// Stop drawing; what was drawn comes back with Ctrl+Z.
+    fn put_road_away(&mut self) {
+        let Some(draw) = self.road_draw.take() else { return };
+        let n = draw.points.len();
+        self.status = "road drawing cancelled".into();
+        if n > 0 {
+            self.status.push_str(&format!(" · Ctrl+Z brings its {n} point{} back", if n == 1 { "" } else { "s" }));
+            self.road_put_away = Some((draw, self.doc.revision()));
+        }
+    }
+
+    /// Undo for a road being drawn: its last point goes, or the road that
+    /// was just put away comes back. False when there is neither.
+    pub(super) fn undo_road_drawing(&mut self) -> bool {
+        if let Some(draw) = &mut self.road_draw {
+            if draw.points.pop().is_none() && draw.from.take().is_none() {
+                return false;
+            }
+            self.status = format!("{} point(s)", draw.points.len());
+            return true;
+        }
+        let Some((draw, revision)) = self.road_put_away.take() else { return false };
+        if revision != self.doc.revision() || self.draw.is_some() {
+            return false;
+        }
+        self.start_road_drawing();
+        self.status = format!("{} point(s) are back: go on drawing, or press Enter to finish", draw.points.len());
+        self.road_draw = Some(draw);
+        true
     }
 
     /// Keys while a road is drawn: Enter finishes, Esc cancels, Backspace
     /// drops the last point.
-    pub(super) fn road_draw_keys(&mut self, ctx: &egui::Context) {
+    /// (Off the view, Enter is a button's when one has the keyboard.)
+    pub(super) fn road_draw_keys(&mut self, ctx: &egui::Context, over_view: bool) {
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -352,16 +400,12 @@ impl TrackTab {
                 i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete),
             )
         });
-        if self.road_draw.is_some() && enter {
+        if self.road_draw.is_some() && enter && (over_view || ctx.memory(|m| m.focused()).is_none()) {
             self.finish_road();
         } else if self.road_draw.is_some() && esc {
-            self.road_draw = None;
-            self.status = "road drawing cancelled".into();
-        } else if back && let Some(draw) = &mut self.road_draw {
-            if draw.points.pop().is_none() {
-                draw.from = None;
-            }
-            self.status = format!("{} point(s)", draw.points.len());
+            self.put_road_away();
+        } else if back && self.road_draw.is_some() {
+            self.undo_road_drawing();
         }
     }
 
@@ -415,56 +459,6 @@ impl TrackTab {
         Ok(format!("road {} added beside the track, selected whole: drag it, an arrow or the ring to put it in place, then press I to make it part of the lap where it lies", index + 1))
     }
 
-    /// Where an imported stretch would start on the closed lap: the
-    /// timeline's cursor, else the lap spot nearest the camera's target —
-    /// its lap distance, position and heading on the ground. `None` on an
-    /// open lap or before the lap is previewed.
-    pub(super) fn lap_entry(&self) -> Option<(f32, V3, [f32; 2])> {
-        if self.doc.layout.open {
-            return None;
-        }
-        let track = self.samples()?;
-        let samples = &track.1;
-        let target = self.camera.target;
-        let flat = |s: &gx_track::generate::RoadSample| (s.centre[0] - target[0]).hypot(s.centre[2] - target[2]);
-        let i = match self.timeline.cursor.filter(|_| self.timeline.route.is_none()) {
-            Some(cursor) => (0..samples.len()).min_by(|&a, &b| (samples[a].distance - cursor).abs().total_cmp(&(samples[b].distance - cursor).abs()))?,
-            None => (0..samples.len()).min_by(|&a, &b| flat(&samples[a]).total_cmp(&flat(&samples[b])))?,
-        };
-        let (a, b) = (&samples[i.saturating_sub(1)], &samples[(i + 1).min(samples.len() - 1)]);
-        let d = [b.centre[0] - a.centre[0], b.centre[2] - a.centre[2]];
-        let length = d[0].hypot(d[1]);
-        (length > 1e-3).then(|| (samples[i].distance, samples[i].centre, [d[0] / length, d[1] / length]))
-    }
-
-    /// Put `stretch` into the closed lap: its first point on the lap at
-    /// `at`, heading along the lap there, then inserted where it lies
-    /// (`Layout::insert_into_lap`). One undo step; when it cannot go in,
-    /// the road is left beside the lap with the reason.
-    pub(super) fn add_stretch_into_lap(&mut self, stretch: gx_track::refit::Stretch, at: V3, heading: [f32; 2], look: Option<gx_track::layout::RoadLook>) -> Result<String, String> {
-        let mut points = stretch.points;
-        gx_track::refit::place(&mut points, 0, at, heading);
-        self.doc.begin_gesture();
-        let done = self.doc.add_road(points).and_then(|index| {
-            if let Some(look) = look {
-                self.doc.set_road_look(index, look)?;
-            }
-            Ok(index)
-        });
-        let result = match done {
-            Ok(index) => match self.doc.insert_road_into_lap(index) {
-                Ok(plan) => Ok(format!("{:.0} units of road are now part of the lap: they replaced the lap from {:.0} to {:.0}", stretch.length, plan.from, plan.to)),
-                Err(error) => {
-                    self.select_whole_road(index);
-                    Ok(format!("the road could not go into the lap ({error}); it is beside it, selected whole: move it and press I"))
-                }
-            },
-            Err(error) => Err(error),
-        };
-        self.doc.end_gesture();
-        result
-    }
-
     /// How free road `r` would go into the lap road, or why it cannot.
     pub(super) fn splice_of(&self, r: usize) -> Result<gx_track::roads::Insertion, String> {
         self.doc.layout.insertion(r).map_err(|e| e.to_string())
@@ -501,96 +495,6 @@ impl TrackTab {
         }
     }
 
-    /// The "Import road" window (Roads group): pick a course and a
-    /// stretch of its lap, see it from above, add it.
-    pub(super) fn import_window(&mut self, ctx: &egui::Context) {
-        let Some(mut import) = self.import.take() else { return };
-        if import.course.as_ref().map(|c| c.0) != Some(import.stage) {
-            import.course = Some((import.stage, read_course(&self.retail_iso, import.stage)));
-        }
-        let mut open = true;
-        let mut add = false;
-        egui::Window::new("Import road from a course").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            egui::ComboBox::from_id_salt("import_stage").selected_text(crate::asset_browser::stage_label(import.stage)).height(360.0).show_ui(ui, |ui| {
-                for stage in COURSE_STAGES {
-                    ui.selectable_value(&mut import.stage, stage, crate::asset_browser::stage_label(stage));
-                }
-            });
-            let Some((_, course)) = &import.course else { return };
-            let (map, outline) = match course {
-                Ok(course) => course,
-                Err(error) => {
-                    ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("This course cannot be read: {error}"));
-                    return;
-                }
-            };
-            let lap = map.length() as f32;
-            import.from = import.from.clamp(0.0, lap - 1.0);
-            import.to = import.to.clamp(import.from + 20.0, import.from + lap);
-            ui.horizontal(|ui| {
-                ui.label("From");
-                crate::fields::resettable(ui, &mut import.from, |v| egui::DragValue::new(v).range(0.0..=lap - 1.0).speed(10.0)).on_hover_text("Lap distance where the stretch starts");
-                ui.label("to");
-                crate::fields::resettable(ui, &mut import.to, |v| egui::DragValue::new(v).range(import.from + 20.0..=import.from + lap).speed(10.0)).on_hover_text("Where it ends; past the lap's length it runs on over the start line");
-                ui.weak(format!("of {lap:.0} · {:.0} long", import.to - import.from));
-                if ui.small_button("whole lap").clicked() {
-                    (import.from, import.to) = (0.0, lap - 1.0);
-                }
-            });
-            // Top view: the lap in grey, the stretch lit, its start a dot.
-            let (response, painter) = ui.allocate_painter(egui::vec2(340.0, 260.0), egui::Sense::hover());
-            let rect = response.rect.shrink(8.0);
-            painter.rect_filled(response.rect, 4.0, egui::Color32::from_rgb(18, 20, 26));
-            let (lo, hi) = outline.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])]));
-            let scale = (rect.width() / (hi[0] - lo[0]).max(1.0)).min(rect.height() / (hi[1] - lo[1]).max(1.0));
-            let px = |p: [f32; 2]| rect.center() + egui::vec2((p[0] - (lo[0] + hi[0]) / 2.0) * scale, (p[1] - (lo[1] + hi[1]) / 2.0) * scale);
-            painter.add(egui::Shape::line(outline.iter().map(|&p| px(p)).collect(), egui::Stroke::new(1.5_f32, egui::Color32::from_gray(90))));
-            let lit: Vec<egui::Pos2> = (0..=120)
-                .filter_map(|k| map.frame(f64::from(import.from + (import.to - import.from) * k as f32 / 120.0)))
-                .map(|f| px([f.origin[0] as f32, f.origin[2] as f32]))
-                .collect();
-            if let Some(&first) = lit.first() {
-                painter.add(egui::Shape::line(lit, egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(120, 220, 255))));
-                painter.circle_filled(first, 4.0, egui::Color32::from_rgb(90, 230, 120));
-            }
-            let end = self.doc.picked().and_then(|(road, i)| Some((road, self.end_of(road, i)?)));
-            let spot = self.lap_entry();
-            if end.is_none() && spot.is_some() {
-                ui.checkbox(&mut import.into_lap, "Put it into the lap (replaces part of it)").on_hover_text("The stretch starts on the lap road at the cursor (click the road first; without a cursor, where the lap is nearest the middle of the view), follows its own path from there and curves back onto the lap where its end comes nearest. Untick to get it as a loose road beside the track instead");
-            }
-            let target = match (end, spot) {
-                (Some((road, End::Last)), _) => format!("It will carry on from the selected end of the {}.", road_name(road)),
-                (Some((road, End::First)), _) => format!("It will lead into the selected first end of the {}.", road_name(road)),
-                (None, Some((at, _, _))) if import.into_lap => format!("It will leave the lap at {at:.0} and curve back onto it where its end comes nearest; the lap between is replaced. Undo takes it out again."),
-                (None, _) => "It becomes a loose road beside the track, selected whole: drag and turn it into place, then press I (Insert into the lap) to make it part of the lap where it lies.".to_string(),
-            };
-            ui.add(egui::Label::new(target).wrap());
-            ui.checkbox(&mut import.look, "With the road's own look").on_hover_text("The course's road models are drawn along it in the game: its surface, edge trim, side walls and painted lines. It stays with the road when you move, cut, join or turn it. The 3D view here keeps flat colours");
-            ui.weak("The road keeps the course's exact path, hills and banks (within about 2 units). Width is the stretch's usual width; tubes, rails, pads and barriers are not brought over.");
-            add = ui.button("Add to the track").clicked();
-        });
-        if add && let Some((_, Ok((map, _)))) = &import.course {
-            let result = map.stretch(f64::from(import.from), f64::from(import.to), gx_track::refit::IMPORT_SPACING).map_err(|e| e.to_string()).and_then(|stretch| {
-                let look = import.look.then_some(gx_track::layout::RoadLook { stage: import.stage, source_from: import.from, source_to: import.to, at: 0.0, reversed: false, hidden: false });
-                let end = self.doc.picked().and_then(|(road, i)| self.end_of(road, i));
-                match self.lap_entry() {
-                    Some((_, at, heading)) if import.into_lap && end.is_none() => self.add_stretch_into_lap(stretch, at, heading, look),
-                    _ => self.add_stretch(stretch, None, look),
-                }
-            });
-            match result {
-                Ok(done) => {
-                    self.status = done;
-                    self.last_edit = std::time::Instant::now();
-                }
-                Err(error) => self.status = error,
-            }
-        }
-        if open {
-            self.import = Some(import);
-        }
-    }
-
     /// A Road model dropped from the library: the stretch of its course
     /// that it lies along comes in as road, onto the road end nearest the
     /// pointer (else the selected end, else as a new road where it was
@@ -612,12 +516,8 @@ impl TrackTab {
         } else if self.doc.picked().and_then(|(road, i)| self.end_of(road, i)).is_none() {
             self.doc.select_point(None);
         }
-        let look = gx_track::layout::RoadLook { stage, source_from: from, source_to: to, at: 0.0, reversed: false, hidden: false };
+        let look = gx_track::layout::RoadLook { stage, source_from: from, source_to: to, at: 0.0, reversed: false, hidden: false, laid: None, marks: Vec::new() };
         self.add_stretch(stretch, Some(at), Some(look))
-    }
-
-    pub fn open_import(&mut self) {
-        self.import.get_or_insert_with(Default::default);
     }
 
     /// The height of the nearest road centre to `at` (lap road, route or plain road).
@@ -690,11 +590,16 @@ impl TrackTab {
             *result = Some(Ok(()));
         }
         if ui.button("Select every copy of this model").clicked() {
-            let same: Vec<ObjectId> = object_ids(&self.doc.layout).into_iter().filter(|&other| object_asset(&self.doc.layout, other).is_some_and(|o| o.0 == asset)).collect();
+            let same: Vec<ObjectId> = object_ids(&self.doc.layout).into_iter().chain(crate::objects::course_ids(&self.doc.layout)).filter(|&other| object_asset(&self.doc.layout, other).is_some_and(|o| o.0 == asset)).collect();
             self.objects = same;
             *result = Some(Ok(()));
         }
-        if matches!(id, ObjectId::Retail(_)) && ui.button(if hidden { "Show in builds" } else { "Hide from builds" }).on_hover_text("A hidden model stays in the track but is left out of the race").clicked() {
+        if ids.iter().any(|id| matches!(id, ObjectId::Course(k) if self.doc.layout.course_object_changed(*k)))
+            && ui.button("Put back").on_hover_text("As the course has it").clicked()
+        {
+            *result = Some(self.doc.put_back_objects(&ids));
+        }
+        if matches!(id, ObjectId::Retail(_) | ObjectId::Course(_)) && ui.button(if hidden { "Show in builds" } else { "Hide from builds" }).on_hover_text("A hidden model stays in the track but is left out of the race").clicked() {
             *result = Some(self.doc.set_objects_hidden(&ids, !hidden));
         }
         ui.separator();
@@ -775,9 +680,9 @@ impl TrackTab {
         }
         let at = route.samples[(from + to) / 2].centre;
         let bank = next.map_or(here.bank / 2.0, |next| (here.bank + next.bank) / 2.0);
-        let index = self.doc.add_route_point(k, i + 1, gx_track::generate::RoutePoint { x: at[0], y: at[1], z: at[2], bank })?;
+        let index = self.doc.add_route_point(k, i + 1, gx_track::generate::RoutePoint { x: at[0], y: at[1], z: at[2], bank, width: None })?;
         self.doc.select_route_point(k, index);
-        self.status = format!("node {} added on branch {k}'s route B, on the road as it was", index + 1);
+        self.status = format!("node {} added on branch B{}, on the road as it was", index + 1, k + 1);
         Ok(())
     }
 
@@ -822,12 +727,14 @@ impl TrackTab {
                     y: here[1] + (there[1] - here[1]) * smooth,
                     z: h00 * here[2] + h10 * out[1] * reach + h01 * there[2] + h11 * into[1] * reach,
                     bank: 0.0,
+                    width: None,
+ pitch: None, turn: None,
                 }
             })
             .collect();
         // The connector grows from this end and its last node is then joined onto the other end.
         let mut grown = between.clone();
-        grown.push(LayoutPoint { x: there[0], y: there[1], z: there[2], bank: 0.0 });
+        grown.push(LayoutPoint { x: there[0], y: there[1], z: there[2], bank: 0.0, width: None, pitch: None, turn: None });
         self.doc.begin_gesture();
         let done = self.doc.extend_road(road, end, grown).and_then(|()| self.doc.join((road, end), target));
         self.doc.end_gesture();
@@ -863,6 +770,16 @@ impl TrackTab {
             let hint = "Make this road part of the lap where it lies: the lap leaves its road at the spot nearest one end of this road and comes back at the spot nearest the other, with a smooth curve at each end; the lap between the two spots is replaced (select the road whole to see it, in red)";
             if ui.add_enabled(plan.is_ok(), egui::Button::new("Insert into the lap road")).on_hover_text(hint).on_disabled_hover_text(plan.clone().err().unwrap_or_default()).clicked() {
                 *result = Some(self.splice_road(r));
+            }
+            let ground = self.doc.layout.roads.get(r).is_some_and(|road| road.ground);
+            if ui.button(if ground { "Not solid ground" } else { "Lay as solid ground" }).on_hover_text(super::field_help("ground")).clicked() {
+                *result = Some(self.doc.set_road_ground(r, !ground));
+            }
+            if !closed && !ground && !self.doc.layout.open {
+                let is = self.doc.layout.roads.get(r).is_some_and(|road| road.goal);
+                if ui.button(if is { "No goal at its end" } else { "Goal at its end" }).on_hover_text("The race is over at the end of this road, not at the start line: the lap goes round until someone gets onto it").clicked() {
+                    *result = Some(if is { self.no_goal() } else { self.goal_on_road(r) });
+                }
             }
             if ui.button("Select whole road").on_hover_text("Every point at once: drag the road, an arrow or the ring to move and turn it").clicked() {
                 self.select_whole_road(r);
@@ -950,7 +867,9 @@ impl TrackTab {
     /// Each road end with the end nearest to it: how far and how much
     /// higher or lower, which is the gap a race would have there.
     pub(super) fn end_gaps(&self) -> Vec<EndGap> {
-        let ends = self.ends();
+        // (Solid ground is not bridged in: its ends lead nowhere.)
+        let ground = |road: RoadId| matches!(road, RoadId::Free(r) if self.doc.layout.roads[r].ground);
+        let ends: Vec<_> = self.ends().into_iter().filter(|((road, _), _)| !ground(*road)).collect();
         ends.iter()
             .filter_map(|&(at, p)| {
                 let (to, q) = ends.iter().copied().filter(|(other, _)| *other != at).min_by(|a, b| distance(a.1, p).total_cmp(&distance(b.1, p)))?;
@@ -963,7 +882,7 @@ impl TrackTab {
     pub(super) fn ends_panel(&mut self, ui: &mut egui::Ui) {
         let gaps = self.end_gaps();
         if gaps.is_empty() {
-            ui.weak("Every road is a closed loop. Split the lap road (select a point: C) or draw a road (N) to have ends.");
+            ui.weak("Every road is a closed loop. Split the lap road (at a selected point) or draw a road to have ends.");
             return;
         }
         let picked = self.doc.picked().and_then(|(road, i)| Some((road, self.end_of(road, i)?)));
@@ -971,28 +890,28 @@ impl TrackTab {
         let mut connect: Option<(RoadId, End)> = None;
         let name = |(road, end): (RoadId, End)| format!("{} {}", capital(&road_name(road)), if end == End::First { "first" } else { "last" });
         for gap in &gaps {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.selectable_label(picked == Some(gap.at), name(gap.at)).on_hover_text("Select this end and look at it").clicked() {
                     go = Some(gap.at);
                 }
-                let level = match gap.rise {
-                    rise if rise > 1.0 => format!(" · {rise:.0} higher"),
-                    rise if rise < -1.0 => format!(" · {:.0} lower", -rise),
-                    _ => String::new(),
-                };
-                let (text, colour) = match gap.away {
-                    away if away <= 1.0 => ("touches".to_string(), ui.visuals().weak_text_color()),
-                    away if away <= RACED_GAP && gap.rise <= 0.0 => (format!("{away:.0} away{level}"), egui::Color32::from_rgb(120, 220, 140)),
-                    away => (format!("{away:.0} away{level}"), egui::Color32::from_rgb(240, 190, 60)),
-                };
-                ui.colored_label(colour, format!("→ {} · {text}", name(gap.to).to_lowercase())).on_hover_text(format!(
+                if gap.away > 1.0 && ui.small_button("connect").on_hover_text("A generated road from this end to the nearest end ahead").clicked() {
+                    connect = Some(gap.at);
+                }
+            });
+            let level = match gap.rise {
+                rise if rise > 1.0 => format!(" · {rise:.0} higher"),
+                rise if rise < -1.0 => format!(" · {:.0} lower", -rise),
+                _ => String::new(),
+            };
+            let (text, colour) = match gap.away {
+                away if away <= 1.0 => ("touches".to_string(), ui.visuals().weak_text_color()),
+                away if away <= RACED_GAP && gap.rise <= 0.0 => (format!("{away:.0} away{level}"), crate::theme::palette(ui.ctx()).good),
+                away => (format!("{away:.0} away{level}"), crate::theme::palette(ui.ctx()).warn),
+            };
+            ui.indent(("end_gap", gap.at.0 == RoadId::Lap, name(gap.at)), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(format!("→ {} · {text}", name(gap.to).to_lowercase())).color(colour)).wrap()).on_hover_text(format!(
                     "The nearest other end. Raced so far: a {RACED_GAP:.0}-unit gap to a road 55 lower, with a jump plate (green = within that). Touching ends are one road in a race."
                 ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if gap.away > 1.0 && ui.small_button("connect").on_hover_text("A generated road from this end to the nearest end ahead").clicked() {
-                        connect = Some(gap.at);
-                    }
-                });
             });
         }
         if let Some(at) = go {
@@ -1003,7 +922,14 @@ impl TrackTab {
             let result = self.connect_end();
             self.edited(result);
         }
-        ui.weak(". and , go from end to end · K connects · C cuts at the selected point · O closes the lap");
+        // (The keys as they are: the user can change them.)
+        let keys: Vec<String> = [("road.next_end", "next end"), ("road.prev_end", "previous"), ("road.connect", "connect"), ("road.cut", "split here"), ("road.close", "close the lap")]
+            .into_iter()
+            .map(|(id, does)| (self.key_of(self.mode, id), does))
+            .filter(|(key, _)| !key.is_empty())
+            .map(|(key, does)| format!("{key} {does}"))
+            .collect();
+        ui.add(egui::Label::new(egui::RichText::new(keys.join(" · ")).weak()).wrap());
     }
 
     /// The side panel's Roads group: every road, its length and ends.
@@ -1011,27 +937,22 @@ impl TrackTab {
         let layout = self.doc.layout.clone();
         let length = |road: RoadId| {
             let (points, closed) = layout.road(road)?;
-            gx_track::layout::point_distances(points, closed, layout.spline).map(|(_, length)| length)
+            crate::layout_doc::measure(points, closed, layout.spline).map(|(_, length)| length)
         };
         let mut action: Option<Result<(), String>> = None;
         for road in layout.road_ids() {
             let Some((points, closed)) = layout.road(road) else { continue };
             let hidden = matches!(road, RoadId::Free(r) if layout.roads[r].hidden);
+            let ground = matches!(road, RoadId::Free(r) if layout.roads[r].ground);
             ui.horizontal(|ui| {
-                let picked = self.doc.picked().is_some_and(|(r, _)| r == road);
+                let picked = self.doc.picked().is_some_and(|(r, _)| r == road) || matches!(road, RoadId::Free(r) if self.whole_road == Some(r));
                 let name = match road {
                     RoadId::Lap => "Lap road".to_string(),
                     RoadId::Free(i) => format!("Road {}", i + 1),
                 };
                 let shape = if closed { "loop" } else { "2 ends" };
-                let text = format!("{name} · {:.0} · {shape}{}", length(road).unwrap_or(0.0), if hidden { " · hidden" } else { "" });
-                if ui.selectable_label(picked, text).on_hover_text("Select its first point and look at it").clicked() {
-                    self.doc.pick(road, 0);
-                    if let Some(p) = points.first() {
-                        self.camera.target = [p.x, p.y, p.z];
-                        self.free_camera = false;
-                    }
-                }
+                let text = format!("{name} · {:.0} · {shape}{}{}", length(road).unwrap_or(0.0), if ground { " · ground" } else { "" }, if hidden { " · hidden" } else { "" });
+                // (The buttons first: a long name gives way to them.)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let RoadId::Free(r) = road {
                         if ui.small_button("🗑").on_hover_text("Delete this road").clicked() {
@@ -1044,34 +965,46 @@ impl TrackTab {
                     if !closed && points.len() >= 3 && ui.small_button("close").on_hover_text("Join its two ends with a new stretch").clicked() {
                         action = Some(self.doc.close_road(road));
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let row = ui.add(egui::Button::selectable(picked, &text).truncate());
+                        let about = if road == RoadId::Lap { "Select its first point and look at it" } else { "Select the whole road: move it, make it solid ground, let it move" };
+                        if row.on_hover_text(format!("{text}\n{about}")).clicked() {
+                            match road {
+                                RoadId::Free(r) => self.select_whole_road(r),
+                                RoadId::Lap => {
+                                    self.whole_road = None;
+                                    self.doc.pick(road, 0);
+                                    if let Some(p) = points.first() {
+                                        self.camera.target = [p.x, p.y, p.z];
+                                        self.free_camera = false;
+                                    }
+                                }
+                            }
+                        }
+                    });
                 });
             });
         }
         if let Some(result) = action {
             self.edited(result);
         }
-        ui.horizontal(|ui| {
-            if ui.button("Draw road").on_hover_text("Click points on the ground for a new road (N over the 3D view)").clicked() {
-                self.start_road_drawing();
-            }
-            ui.weak("Right-click a road: Split here");
-        });
-        if ui.button("Import road from a course…").on_hover_text("Take a stretch of a retail course's lap, with its exact path, as a road: it continues the selected road end, or starts a new road").clicked() {
-            self.open_import();
+        if layout.is_course_road() {
+            // (Its points bend it; further roads need one of normal points.)
+            return;
         }
-        let mut jumps = layout.jump_at_ends;
+        let mut jumps = self.doc.layout.jump_at_ends;
         if ui
-            .checkbox(&mut jumps, "Jump plates at road ends")
+            .check(&mut jumps, "Jump plates at road ends")
             .on_hover_text("When the track is raced with gaps, put a jump plate across the road just before each gap, so machines can cross it. A 250-unit gap to a road 55 lower was crossed this way; without a plate machines fall.")
             .changed()
         {
             let result = self.doc.set_jump_at_ends(jumps);
             self.edited(result);
         }
-        if layout.open {
+        if self.doc.layout.open {
             ui.colored_label(
-                egui::Color32::from_rgb(230, 180, 60),
-                "The lap road is open. Build & Test races it with a gap wherever a road ends. Its pads, tubes, rails and profiles are kept and raced; they are drawn again here when the lap is closed.",
+                crate::theme::palette(ui.ctx()).warn,
+                "The lap is open: a race has a gap wherever a road ends.",
             );
         }
     }
@@ -1099,21 +1032,27 @@ impl TrackTab {
                 self.edited(result);
             }
             ui.end_row();
-            ui.label("Road width").on_hover_text("This road's width; 0 = the track's width");
-            let mut width = self.doc.layout.roads[r].width.unwrap_or(0.0);
-            if crate::fields::resettable(ui, &mut width, |v| egui::DragValue::new(v).range(0.0..=1000.0)).changed() {
-                let result = self.doc.set_road_width(r, (width > 0.0).then_some(width));
-                self.edited(result);
-            }
+            ui.label("Width").on_hover_text("How wide the road is here. The road goes evenly from one point's width to the next");
+            ui.horizontal(|ui| {
+                let whole = self.doc.layout.roads[r].width.unwrap_or(self.doc.layout.width);
+                let mut width = p.width.unwrap_or(whole);
+                if crate::fields::resettable(ui, &mut width, |v| egui::DragValue::new(v).suffix(" u").range(10.0..=1000.0)).changed() {
+                    let result = self.doc.set_road_point_width(r, i, Some(width));
+                    self.edited(result);
+                }
+                if p.width.is_some() && ui.small_button("as the road").on_hover_text(format!("Back to the whole road's {whole:.0} u")).clicked() {
+                    let result = self.doc.set_road_point_width(r, i, None);
+                    self.edited(result);
+                }
+            });
             ui.end_row();
         });
         if changed {
             let result = self.doc.set_road_point(road, i, [x, y, z]);
             self.edited(result);
         }
-        if ui.button("Delete point").clicked() {
-            let result = self.doc.delete_road_point(r, i);
-            self.edited(result);
+        if ui.button("Whole road").on_hover_text("Select every point of it: its width, solid ground, and how it moves").clicked() {
+            self.select_whole_road(r);
         }
     }
 
@@ -1134,7 +1073,7 @@ impl TrackTab {
             close = ui.add_enabled(layout.points.len() >= 3, egui::Button::new("Close road")).on_hover_text("Join the two ends with a new stretch").clicked();
             ui.label(format!("{:.0} before the start line · {:.0} after", before.abs(), after));
             if off > 0 {
-                ui.colored_label(egui::Color32::from_rgb(255, 90, 90), format!("{off} off the road")).on_hover_text("Items beyond the road's ends (red): they are kept, and count again once road is back under them");
+                ui.colored_label(crate::theme::palette(ui.ctx()).bad, format!("{off} off the road")).on_hover_text("Items beyond the road's ends (red): they are kept, and count again once road is back under them");
             }
             ui.weak(format!("{} item(s) kept", spans.len())).on_hover_text("Pads, tubes, rails, profiles and branches are edited again when the lap is closed");
         });
@@ -1146,8 +1085,9 @@ impl TrackTab {
         let hi = spans.iter().flat_map(|&(a, b)| [a, b]).fold(after, f32::max);
         let x = |d: f32| rect.left() + rect.width() * (d - lo) / (hi - lo).max(1.0);
         let road = egui::Rect::from_x_y_ranges(x(before)..=x(after), rect.top() + 14.0..=rect.bottom());
-        painter.rect_filled(road, 3.0, egui::Color32::from_gray(52));
-        let font = egui::FontId::monospace(10.0);
+        let pal = crate::theme::palette(painter.ctx());
+        painter.rect_filled(road, pal.corners(), pal.border);
+        let font = crate::theme::small(painter.ctx());
         let orange = egui::Color32::from_rgb(255, 150, 60);
         for (d, label) in [(before, format!("−{:.0}", before.abs())), (after, format!("+{after:.0}"))] {
             painter.line_segment([egui::pos2(x(d), rect.top()), egui::pos2(x(d), rect.bottom())], egui::Stroke::new(2.0_f32, orange));
@@ -1159,7 +1099,7 @@ impl TrackTab {
         painter.text(egui::pos2(x(0.0) + 4.0, rect.top() + 12.0), egui::Align2::LEFT_TOP, "start line", font, green);
         let on = |d: f32| (before - 1e-3..=after + 1e-3).contains(&d);
         for (from, to) in spans {
-            let color = if on(from) && on(to) && from <= to { egui::Color32::from_gray(200) } else { egui::Color32::from_rgb(255, 80, 80) };
+            let color = if on(from) && on(to) && from <= to { pal.text } else { pal.bad };
             let (a, b) = (x(from.min(to)), x(from.max(to)));
             let bar = egui::Rect::from_x_y_ranges(a - 1.5..=b.max(a) + 1.5, road.center().y - 5.0..=road.center().y + 5.0);
             painter.rect_filled(bar, 2.0, color);
@@ -1201,7 +1141,7 @@ impl TrackTab {
         }
         // Ends: a ring; the two that would join are lit, and so is the end
         // a road model being dragged in would snap onto.
-        let dragging_road = matches!(&self.asset_drag, Some(drag) if matches!(&drag.item, crate::assets_tab::Dragged::Model(crate::objects::Asset::Retail { model, .. }) if crate::categories::CATEGORIES[0].matches(model)));
+        let dragging_road = matches!(&self.asset_drag, Some(drag) if matches!(&drag.item, crate::library::Dragged::Model(crate::objects::Asset::Retail { model, .. }) if crate::categories::is_road(model)));
         let snap_end = if dragging_road { pointer.and_then(|at| self.end_near(at, size, 70.0, None)) } else { None };
         for (end, p) in self.ends() {
             let Some((px, _)) = self.camera.project(p, size) else { continue };
@@ -1210,7 +1150,8 @@ impl TrackTab {
             painter.circle_stroke(at(px), radius, stroke);
         }
         let Some(draw) = &self.road_draw else { return };
-        let accent = egui::Color32::from_rgb(120, 220, 255);
+        let pal = crate::theme::palette(painter.ctx());
+        let accent = pal.lit;
         let mut line: Vec<egui::Pos2> = Vec::new();
         if let Some(from) = draw.from
             && let Some((_, p)) = self.ends().into_iter().find(|(end, _)| *end == from)
@@ -1228,22 +1169,12 @@ impl TrackTab {
             line.push(at(mouse));
         }
         painter.add(egui::Shape::line(line, egui::Stroke::new(1.5_f32, accent)));
-        let weak = egui::Color32::from_gray(170);
-        let lines = [
-            ("Drawing a road".to_string(), egui::FontId::proportional(14.0), accent),
-            (ROAD_DRAW_KEYS.to_string(), egui::FontId::proportional(11.0), weak),
+        let weak = pal.muted;
+        let lines = vec![
+            ("Drawing a road".to_string(), crate::theme::words(painter.ctx()), accent),
+            (ROAD_DRAW_KEYS.to_string(), crate::theme::small(painter.ctx()), weak),
         ];
-        let galleys: Vec<_> = lines.into_iter().map(|(text, font, color)| painter.layout_no_wrap(text, font, color)).collect();
-        let width = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
-        let height: f32 = galleys.iter().map(|g| g.size().y + 2.0).sum();
-        let top_left = rect.center_top() + egui::vec2(-width / 2.0, 40.0);
-        painter.rect_filled(egui::Rect::from_min_size(top_left, egui::vec2(width, height)).expand(8.0), 4.0, egui::Color32::from_rgba_unmultiplied(20, 22, 28, 230));
-        let mut y = top_left.y;
-        for galley in galleys {
-            let h = galley.size().y + 2.0;
-            painter.galley(egui::pos2(top_left.x, y), galley, weak);
-            y += h;
-        }
+        crate::kit::view_note(painter, rect, lines);
     }
 }
 
@@ -1252,7 +1183,7 @@ mod tests {
     use super::*;
 
     fn p(x: f32, y: f32, z: f32) -> LayoutPoint {
-        LayoutPoint { x, y, z, bank: 5.0 }
+        LayoutPoint { x, y, z, bank: 5.0, width: None, pitch: None, turn: None }
     }
 
     #[test]

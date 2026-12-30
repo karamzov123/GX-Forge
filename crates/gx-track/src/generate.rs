@@ -14,8 +14,9 @@ use gx_formats::coli_layout::{GeneratedGraph, GeneratedSegment};
 use std::f64::consts::PI;
 use thiserror::Error;
 
-mod branch;
-pub use branch::{BRANCH_EASE, Branch, BranchStyle, MAX_BRANCHES, MIN_BRANCH, ROUTE_FLAGS, ROUTE_LEAF_FLAGS, RoutePoint};
+pub(crate) mod branch;
+pub(crate) mod ground;
+pub use branch::{BRANCH_EASE, Branch, BranchStyle, MIN_BRANCH, ROADS_BESIDE, ROUTE_FLAGS, ROUTE_LEAF_FLAGS, RoutePoint, laid_as_ground};
 use branch::RouteChain;
 
 /// Curve time span of the generated root segment (COURSE01 root 0 also spans 0..8).
@@ -63,6 +64,8 @@ pub enum GenerateError {
     OpenLap,
     #[error("{0} road(s) are not joined to the lap (use Layout::drivable)")]
     LooseRoads(usize),
+    #[error("the road is still the in-game course's own (bent, not generated)")]
+    CourseRoad,
 }
 
 /// A stretch of the lap with no road: the course data runs on (the game
@@ -106,8 +109,18 @@ pub struct GeneratedTrack {
     /// Per branch, (curve time, distance along route B from the fork): how
     /// far along route B each node is, for the branch's own rail stretches.
     pub(crate) branch_route: Vec<Vec<(f32, f32)>>,
+    /// The branches laid as solid ground, and which rails of the real roads
+    /// are open towards them (see `branch.rs`).
+    pub(crate) ground: Vec<branch::Ground>,
+    /// Free roads laid as solid ground, and the rails that are open to them.
+    pub(crate) ground_roads: Vec<ground::GroundRoad>,
+    pub(crate) ground_open: Vec<ground::Opened>,
+    /// The Stage Studio's platforms ([`GeneratedTrack::moving_parts`]).
+    pub(crate) platforms: Vec<crate::motion::MovingPart>,
     /// Custom per-side wall height overrides from Stage Studio.
     pub(crate) wall_frames: Vec<crate::stage_studio::WallFrameDef>,
+    /// Its roads follow their points closely ([`crate::fine`]).
+    pub(crate) fine: bool,
 }
 
 /// One key position along the loop: time, position (x, z), unit heading
@@ -245,7 +258,7 @@ impl LoopParams {
             roll.channels[5] = self.roll_channel(speed);
             SegmentChain { segments: vec![curves, roll, road], leaf_flags: 0 }
         };
-        Ok(GeneratedTrack { chain, times, shape: Shape::Road, sections: Vec::new(), rails: Vec::new(), profiles: Vec::new(), branches: Vec::new(), branch_apart: Vec::new(), branch_rails: Vec::new(), branch_route: Vec::new(), wall_frames: Vec::new() })
+        Ok(GeneratedTrack { chain, times, shape: Shape::Road, sections: Vec::new(), rails: Vec::new(), profiles: Vec::new(), branches: Vec::new(), branch_apart: Vec::new(), branch_rails: Vec::new(), branch_route: Vec::new(), ground: Vec::new(), ground_roads: Vec::new(), ground_open: Vec::new(), platforms: Vec::new(), wall_frames: Vec::new(), fine: false })
     }
 }
 
@@ -371,13 +384,50 @@ pub enum Shape {
         #[serde(default = "default_tunnel_flat")]
         flat: f32,
     },
+    /// An open trough: half a tube, driven in its floor and up its walls
+    /// (retail Half Pipe, `0x00800c00`), or over the top of it (`outside`,
+    /// Undulation, `0x00800c01`).
+    HalfPipe {
+        radius: f32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        outside: bool,
+    },
+}
+
+/// How big a tube is at one place of its section ([`ShapeSection::sizes`]).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TubeSize {
+    /// Where, from 0 (the section's start) to 1 (its end). Two at one place
+    /// make a step.
+    pub at: f32,
+    pub radius: f32,
+    /// A half pipe's depth, as a share of its width: 1 (when left out) is
+    /// round, 0 flat road.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<f32>,
+    /// How much of the circle a half pipe has: 0.5 (when left out) to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<f32>,
+    /// Straight to the next size, not eased.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub straight: bool,
+}
+
+/// A tube's cross-section at one place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    /// 0: as wide as the road there.
+    pub width: f32,
+    pub depth: f32,
+    /// How much of the circle.
+    pub closed: f32,
 }
 
 /// A tube for part of a road lap: lap distances `from..to` (see
 /// [`GeneratedTrack::with_sections`]), entered and left through half-pipe
 /// stages `transition` long each (two per end, as retail Long Pipe; 0 =
 /// straight from road).
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShapeSection {
     pub from: f32,
     pub to: f32,
@@ -387,8 +437,78 @@ pub struct ShapeSection {
     /// Kept in the layout but left off the track (the editor's Hide).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// How it grows and narrows, in order; empty: the shape's radius all the
+    /// way. Not for tunnels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<TubeSize>,
 }
 impl ShapeSection {
+    /// Whether its shape and sizes can be built.
+    pub fn check(&self) -> Result<(), GenerateError> {
+        self.shape.check()?;
+        let half = matches!(self.shape, Shape::HalfPipe { .. });
+        let mut last = 0.0;
+        for size in &self.sizes {
+            let ordered = (last..=1.0).contains(&size.at);
+            let shaped = size.depth.is_none_or(|d| half && (0.0..=1.5).contains(&d)) && size.closed.is_none_or(|c| half && (0.5..=1.0).contains(&c));
+            if !ordered || !(10.0..=MAX_RADIUS).contains(&size.radius) || !shaped || matches!(self.shape, Shape::Tunnel { .. }) {
+                return Err(GenerateError::Parameter("sizes (in order from 0 to 1, radius 10 to 1000; depth and closed only in a half pipe, sizes not in a tunnel)"));
+            }
+            last = size.at;
+        }
+        Ok(())
+    }
+
+    /// This section with another shape: what its sizes have that the shape
+    /// cannot goes.
+    pub fn reshaped(mut self, shape: Shape) -> ShapeSection {
+        self.shape = shape;
+        match shape {
+            Shape::HalfPipe { .. } => {}
+            Shape::Pipe { .. } | Shape::Cylinder { .. } => self.sizes.iter_mut().for_each(|s| (s.depth, s.closed) = (None, None)),
+            Shape::Tunnel { .. } | Shape::Road => self.sizes.clear(),
+        }
+        if matches!(shape, Shape::Tunnel { .. }) {
+            self.transition = 0.0;
+        }
+        self
+    }
+
+    /// Whether one plain tube of the shape's radius says it all.
+    fn is_even(&self) -> bool {
+        self.sizes.is_empty() && !matches!(self.shape, Shape::HalfPipe { .. })
+    }
+
+    fn cut(&self, size: &TubeSize) -> Cut {
+        let whole = if matches!(self.shape, Shape::HalfPipe { .. }) { 0.5 } else { 1.0 };
+        Cut { width: 2.0 * size.radius, depth: 2.0 * size.radius * size.depth.unwrap_or(1.0), closed: size.closed.unwrap_or(whole) }
+    }
+
+    /// The pieces between its sizes: where (0 to 1), from which cut to which,
+    /// and whether straight.
+    pub fn pieces(&self) -> Vec<(f32, f32, Cut, Cut, bool)> {
+        let size = |at: f32, of: &TubeSize| TubeSize { at, ..*of };
+        let own = TubeSize { at: 0.0, radius: self.shape.radius().unwrap_or(0.0), depth: None, closed: None, straight: false };
+        let mut sizes = vec![size(0.0, self.sizes.first().unwrap_or(&own))];
+        sizes.extend(self.sizes.iter().copied());
+        sizes.push(size(1.0, self.sizes.last().unwrap_or(&own)));
+        let mut out: Vec<(f32, f32, Cut, Cut, bool)> = Vec::new();
+        for pair in sizes.windows(2).filter(|pair| pair[1].at > pair[0].at) {
+            let (a, b) = (self.cut(&pair[0]), self.cut(&pair[1]));
+            match out.last_mut() {
+                // (One even piece after another is one.)
+                Some(last) if last.1 == pair[0].at && last.2 == last.3 && a == b && last.3 == a => last.1 = pair[1].at,
+                _ => out.push((pair[0].at, pair[1].at, a, b, pair[0].straight)),
+            }
+        }
+        out
+    }
+
+    /// How many stages it is, ramps and all: each needs a node.
+    pub(crate) fn stage_count(&self) -> usize {
+        section_stages(std::slice::from_ref(self)).len()
+    }
+
     /// Length of each half-pipe stage around this section (0 for tunnels).
     pub fn ramp(&self) -> f32 {
         self.shape.ramp(self.transition)
@@ -463,9 +583,6 @@ pub struct RailSection {
 /// Default length of each half-pipe stage around a tube section.
 pub const DEFAULT_TRANSITION: f32 = 150.0;
 
-/// Most tube sections on one lap: each takes up to six chains (five stages
-/// and the road after it), within `gx_formats::coli_layout::MAX_GENERATED_CHAINS`.
-pub const MAX_SECTIONS: usize = 4;
 
 /// Half-pipe leaf of retail Long Pipe's transitions (`0x00800c01` on
 /// Cylinder Knot), and the child under it whose sy is the circle fraction
@@ -478,7 +595,7 @@ pub const HALF_PIPE_CHILD_FLAGS: u32 = 0x0000_0002;
 pub const HALF_PIPE_FIELD_3C_40: f32 = 3.0;
 
 /// What a run of nodes is along a lap with shape sections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StageKind {
     Road,
     /// Half-pipe deepening from flat road (entering) or flattening out.
@@ -486,6 +603,19 @@ pub enum StageKind {
     /// Half-pipe closing from half a circle into the whole tube, or opening.
     Close { entering: bool },
     Tube,
+    /// From one cut to another; the lap's surface `outside` or inside it.
+    Cuts { from: Cut, to: Cut, straight: bool },
+}
+
+impl StageKind {
+    /// The cut a fraction `u` along [`StageKind::Cuts`], on a road
+    /// `road_width` wide.
+    fn cut(self, u: f32, road_width: f32) -> Option<Cut> {
+        let StageKind::Cuts { from, to, straight } = self else { return None };
+        let u = if straight { u } else { u * u * (3.0 - 2.0 * u) };
+        let width = |cut: Cut| if cut.width > 0.0 { cut.width } else { road_width };
+        Some(Cut { width: width(from) + (width(to) - width(from)) * u, depth: from.depth + (to.depth - from.depth) * u, closed: from.closed + (to.closed - from.closed) * u })
+    }
 }
 
 /// A stretch of lap distance with one kind of cross-section.
@@ -499,22 +629,49 @@ pub struct Stage {
     /// Road rails (both on tube stages).
     pub rails: Rails,
     /// Index of the profile stretch on this road stage, if any.
-    pub profile: Option<u8>,
-    /// Index of the branch on this road stage, if any.
-    pub branch: Option<u8>,
+    pub profile: Option<u16>,
+    /// The branches whose roads run beside this one here, in the order of
+    /// their forks: at most two, the game follows three roads at one place.
+    pub routes: [Option<RouteStage>; 2],
+}
+
+/// What a branch's own road (route B) is on a run of nodes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteStage {
+    /// Index into [`GeneratedTrack::branch_sections`].
+    pub branch: u16,
     /// Which part of the branch: 0 entry, 1 apart, 2 exit.
-    pub branch_part: u8,
-    /// Route B's rails on this run of a branch (`Branch::rails`; both
-    /// elsewhere and while the roads overlap).
-    pub route_rails: Rails,
-    /// Index of route B's own profile stretch on this run of a branch
-    /// (`Branch::profiles`), if any.
-    pub route_profile: Option<u8>,
-    /// Route B's own tube stage on this run of a branch (`Branch::sections`):
-    /// road when it has none.
-    pub route_kind: StageKind,
+    pub part: u8,
+    /// Its rails (`Branch::rails`; both elsewhere and while the roads overlap).
+    pub rails: Rails,
+    /// Index of its own profile stretch (`Branch::profiles`), if any.
+    pub profile: Option<u16>,
+    /// Its own tube stage (`Branch::sections`): road when it has none.
+    pub kind: StageKind,
     /// That stage's tube shape (road for road).
-    pub route_shape: Shape,
+    pub shape: Shape,
+}
+
+impl Stage {
+    /// Plain road, both rails.
+    fn plain(from: f32, to: f32, shape: Shape, kind: StageKind) -> Stage {
+        Stage { from, to, shape, kind, rails: Rails::Both, profile: None, routes: [None; 2] }
+    }
+
+    /// Whether another road runs beside the lap's here.
+    pub fn forked(&self) -> bool {
+        self.routes[0].is_some()
+    }
+
+    /// Branch `index`'s road here.
+    pub fn route(&self, index: usize) -> Option<&RouteStage> {
+        self.routes.iter().flatten().find(|r| usize::from(r.branch) == index)
+    }
+
+    /// What of a stage makes the lap road's cross-section.
+    fn own_road(&self) -> (Shape, StageKind, Option<u16>, f32) {
+        (self.shape, self.kind, self.profile, if self.kind == StageKind::Road { 0.0 } else { self.from })
+    }
 }
 
 /// Road leaf of a custom cross-section (main.rel `fn_1_1B2A4`; 674 retail
@@ -621,11 +778,8 @@ fn default_profile_blend() -> f32 {
 /// Default ease length at each end of a profile stretch.
 pub const DEFAULT_PROFILE_BLEND: f32 = 100.0;
 
-/// Most profile stretches in a lap.
-pub const MAX_PROFILE_SECTIONS: usize = 8;
-
 /// Tallest profile, in units (retail peaks: Sonic Oval 0.8 × 40 = 32).
-pub const MAX_PROFILE_HEIGHT: f32 = 60.0;
+pub const MAX_PROFILE_HEIGHT: f32 = 250.0;
 
 impl ProfileSection {
     /// Profile strength (the scale y under the leaf) at lap distance `d`:
@@ -644,6 +798,11 @@ pub struct Run {
     pub nodes: std::ops::Range<usize>,
     pub times: (f32, f32),
     pub distances: (f32, f32),
+    /// Where the lap road's tube stage or raised stretch in this run begins
+    /// and ends, over all the runs it is cut into: curve times and distances.
+    pub own: ((f32, f32), (f32, f32)),
+    /// The same for each of `stage.routes`' stretches, in curve times.
+    pub route_times: [(f32, f32); 2],
 }
 
 /// A run's segment chain: the frame (path [, roll], leaf) the checkpoints
@@ -661,13 +820,49 @@ struct StageChain {
     routes: Vec<RouteChain>,
 }
 
-/// Most rail stretches in a lap.
-pub const MAX_RAIL_SECTIONS: usize = 16;
+/// Shortest stretch of anything along a road, in lap units: a stretch needs
+/// a node of its own, and nodes are about this far apart.
+pub const MIN_SECTION: f32 = 50.0;
+/// [`MIN_SECTION`] less what a sum of two distances rounds away.
+pub(crate) const SHORTEST: f32 = MIN_SECTION - 0.01;
 
-/// Shortest tube section, in lap units.
-pub const MIN_SECTION: f32 = 100.0;
+/// Largest tube radius: a sanity check, as the widest road is.
+pub const MAX_RADIUS: f32 = 1000.0;
 
 impl Shape {
+    /// What a section can be, each at `radius` (a tunnel at retail's size).
+    pub fn choices(radius: f32) -> [Shape; 5] {
+        [
+            Shape::Pipe { radius },
+            Shape::Cylinder { radius },
+            Shape::Tunnel { radius: TUNNEL_RADIUS, flat: TUNNEL_FLAT },
+            Shape::HalfPipe { radius, outside: false },
+            Shape::HalfPipe { radius, outside: true },
+        ]
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Shape::Road => "Road",
+            Shape::Pipe { .. } => "Pipe",
+            Shape::Cylinder { .. } => "Cylinder",
+            Shape::Tunnel { .. } => "Tunnel",
+            Shape::HalfPipe { outside: false, .. } => "Half pipe",
+            Shape::HalfPipe { outside: true, .. } => "Half cylinder",
+        }
+    }
+
+    /// The same shape at another radius.
+    pub fn sized(self, radius: f32) -> Shape {
+        match self {
+            Shape::Road => Shape::Road,
+            Shape::Pipe { .. } => Shape::Pipe { radius },
+            Shape::Cylinder { .. } => Shape::Cylinder { radius },
+            Shape::Tunnel { flat, .. } => Shape::Tunnel { radius, flat },
+            Shape::HalfPipe { outside, .. } => Shape::HalfPipe { radius, outside },
+        }
+    }
+
     /// Leaf translation that puts the driving surface on the layout curve:
     /// a pipe's axis is raised by r (driven on its floor), a cylinder's
     /// lowered by r (driven on its top).
@@ -676,6 +871,7 @@ impl Shape {
             Shape::Road => 0.0,
             Shape::Pipe { radius } | Shape::Tunnel { radius, .. } => radius,
             Shape::Cylinder { radius } => -radius,
+            Shape::HalfPipe { radius, outside } => if outside { -radius } else { radius },
         }
     }
 
@@ -693,13 +889,20 @@ impl Shape {
             Shape::Pipe { .. } => PIPE_FLAGS,
             Shape::Cylinder { .. } => CYLINDER_FLAGS,
             Shape::Tunnel { .. } => crate::curve::TUNNEL_FLAGS,
+            Shape::HalfPipe { outside, .. } => if *outside { HALF_CYLINDER_FLAGS } else { HALF_PIPE_FLAGS },
         }
+    }
+
+    /// Whether it is driven on the outside.
+    pub fn outside(&self) -> bool {
+        matches!(self, Shape::Cylinder { .. } | Shape::HalfPipe { outside: true, .. })
     }
 
     /// Leaf `+0x3c/+0x40`: 6.0 on generated road, 0 on retail tubes.
     pub fn field_3c_40(&self) -> f32 {
         match self {
             Shape::Road => SEGMENT_FIELD_3C_40,
+            Shape::HalfPipe { .. } => HALF_PIPE_FIELD_3C_40,
             _ => 0.0,
         }
     }
@@ -708,7 +911,7 @@ impl Shape {
     pub fn radius(&self) -> Option<f32> {
         match *self {
             Shape::Road => None,
-            Shape::Pipe { radius } | Shape::Cylinder { radius } | Shape::Tunnel { radius, .. } => Some(radius),
+            Shape::Pipe { radius } | Shape::Cylinder { radius } | Shape::Tunnel { radius, .. } | Shape::HalfPipe { radius, .. } => Some(radius),
         }
     }
 
@@ -726,11 +929,11 @@ impl Shape {
         Ok(shape)
     }
 
-    /// A tube's radius lies in 10..=250; a tunnel's flat half-width in 0..=250.
+    /// A tube's radius lies in 10..=[`MAX_RADIUS`]; a tunnel's flat half-width in 0..=the same.
     pub fn check(&self) -> Result<(), GenerateError> {
         match self.radius() {
-            Some(r) if !(r.is_finite() && (10.0..=250.0).contains(&r)) => Err(GenerateError::Parameter("radius (10 to 250)")),
-            _ if !(self.flat().is_finite() && (0.0..=250.0).contains(&self.flat())) => Err(GenerateError::Parameter("tunnel flat (0 to 250)")),
+            Some(r) if !(r.is_finite() && (10.0..=MAX_RADIUS).contains(&r)) => Err(GenerateError::Parameter("radius (10 to 1000)")),
+            _ if !(self.flat().is_finite() && (0.0..=MAX_RADIUS).contains(&self.flat())) => Err(GenerateError::Parameter("tunnel flat (0 to 1000)")),
             _ => Ok(()),
         }
     }
@@ -762,8 +965,8 @@ impl GeneratedTrack {
         if self.shape != Shape::Road || !self.sections.is_empty() {
             return Err(GenerateError::Parameter("shape (a track is shaped once)"));
         }
-        if matches!(shape, Shape::Tunnel { .. }) {
-            return Err(GenerateError::Parameter("shape (a tunnel is a section of a road lap)"));
+        if matches!(shape, Shape::Tunnel { .. } | Shape::HalfPipe { .. }) {
+            return Err(GenerateError::Parameter("shape (a tunnel or half pipe is a section of a road lap)"));
         }
         self.chain = shaped_chain(&self.chain, shape)?;
         self.shape = shape;
@@ -782,32 +985,29 @@ impl GeneratedTrack {
         if self.shape != Shape::Road || !self.sections.is_empty() {
             return Err(GenerateError::Parameter("sections (only on a road track, once)"));
         }
-        if sections.len() > MAX_SECTIONS {
-            return Err(GenerateError::Parameter("sections (at most 4)"));
-        }
         let mut previous_end = 0.0;
         for section in sections {
             if section.shape.radius().is_none() {
-                return Err(GenerateError::Parameter("section shape (pipe or cylinder)"));
+                return Err(GenerateError::Parameter("section shape (pipe, cylinder, tunnel or half_pipe)"));
             }
-            section.shape.check()?;
+            section.check()?;
             let ramp = 2.0 * section.shape.ramp(section.transition);
             let ordered = section.from.is_finite()
                 && section.to.is_finite()
                 && section.transition.is_finite()
                 && section.transition >= 0.0
                 && section.from - ramp > previous_end
-                && section.to - section.from >= MIN_SECTION;
+                && section.to - section.from >= SHORTEST;
             if !ordered {
                 return Err(GenerateError::Parameter(
-                    "sections (sorted, apart including their transitions, at least 100 long, after the start)",
+                    "sections (sorted, apart including their transitions, at least 50 long, after the start)",
                 ));
             }
             previous_end = section.to + ramp;
         }
         self.sections = sections.to_vec();
         let runs = self.runs();
-        let stages: usize = sections.iter().map(|s| if s.shape.ramp(s.transition) > 0.0 { 5 } else { 1 }).sum();
+        let stages: usize = sections.iter().map(ShapeSection::stage_count).sum();
         let ends_on_road = runs.first().is_some_and(|r| r.stage.kind == StageKind::Road)
             && runs.last().is_some_and(|r| r.stage.kind == StageKind::Road);
         if !ends_on_road || runs.iter().filter(|r| r.stage.kind != StageKind::Road).count() != stages {
@@ -837,9 +1037,6 @@ impl GeneratedTrack {
         if self.shape != Shape::Road || !self.rails.is_empty() {
             return Err(GenerateError::Parameter("rails (only on a road track, once)"));
         }
-        if rails.len() > MAX_RAIL_SECTIONS {
-            return Err(GenerateError::Parameter("rails (at most 16 stretches)"));
-        }
         let lap = self.lap_length();
         let stages = self.stages();
         let mut previous_end = 0.0;
@@ -848,9 +1045,9 @@ impl GeneratedTrack {
                 && rail.to.is_finite()
                 && rail.from > previous_end
                 && rail.to <= lap
-                && rail.to - rail.from >= MIN_SECTION;
+                && rail.to - rail.from >= SHORTEST;
             if !ordered {
-                return Err(GenerateError::Parameter("rails (sorted, apart, at least 100 long, within the lap)"));
+                return Err(GenerateError::Parameter("rails (sorted, apart, at least 50 long, within the lap)"));
             }
             if stages.iter().any(|s| s.from < rail.to && rail.from < s.to) {
                 return Err(GenerateError::Parameter("rails (only on road, clear of tube sections)"));
@@ -883,9 +1080,6 @@ impl GeneratedTrack {
         if self.shape != Shape::Road || !self.profiles.is_empty() {
             return Err(GenerateError::Parameter("profiles (only on a road track, once)"));
         }
-        if profiles.len() > MAX_PROFILE_SECTIONS {
-            return Err(GenerateError::Parameter("profiles (at most 8 stretches)"));
-        }
         let lap = self.lap_length();
         let stages = self.stages();
         let mut previous_end = 0.0;
@@ -894,12 +1088,12 @@ impl GeneratedTrack {
                 && profile.to.is_finite()
                 && profile.from > previous_end
                 && profile.to < lap
-                && profile.to - profile.from >= MIN_SECTION;
+                && profile.to - profile.from >= SHORTEST;
             if !ordered {
-                return Err(GenerateError::Parameter("profiles (sorted, apart, at least 100 long, inside the lap)"));
+                return Err(GenerateError::Parameter("profiles (sorted, apart, at least 50 long, inside the lap)"));
             }
             if !(profile.height.is_finite() && profile.height.abs() <= MAX_PROFILE_HEIGHT && profile.blend.is_finite() && profile.blend >= 0.0) {
-                return Err(GenerateError::Parameter("profiles (height within ±60, blend ≥ 0)"));
+                return Err(GenerateError::Parameter("profiles (height within ±250, blend ≥ 0)"));
             }
             if stages.iter().any(|s| s.from < profile.to && profile.from < s.to) {
                 return Err(GenerateError::Parameter("profiles (only on road, clear of tube sections)"));
@@ -909,13 +1103,10 @@ impl GeneratedTrack {
         self.profiles = profiles.to_vec();
         let runs = self.runs();
         let ends = runs.first().is_some_and(|r| r.stage.profile.is_none()) && runs.last().is_some_and(|r| r.stage.profile.is_none());
-        let mut seen: Vec<u8> = runs.iter().filter_map(|r| r.stage.profile).collect();
+        let mut seen: Vec<u16> = runs.iter().filter_map(|r| r.stage.profile).collect();
         seen.dedup();
         if !ends || seen.len() != profiles.len() {
             return Err(GenerateError::Parameter("profiles (every stretch needs a node, and the first and last nodes stay plain road)"));
-        }
-        if runs.len() > gx_formats::coli_layout::MAX_GENERATED_CHAINS {
-            return Err(GenerateError::Parameter("profiles (too many chains: fewer stretches or rails)"));
         }
         Ok(self)
     }
@@ -932,13 +1123,16 @@ impl GeneratedTrack {
         if self.profiles.is_empty() {
             return Vec::new();
         }
-        self.runs()
-            .iter()
-            .filter_map(|run| {
-                let profile = self.profiles.get(usize::from(run.stage.profile?))?;
-                Some(ProfileSection { from: run.distances.0, to: run.distances.1, ..*profile })
-            })
-            .collect()
+        let mut built: Vec<ProfileSection> = self.runs().iter().filter_map(|run| self.built_profile(run)).collect();
+        built.dedup();
+        built
+    }
+
+    /// The raised stretch of the lap road `run` lies in, as built.
+    fn built_profile(&self, run: &Run) -> Option<ProfileSection> {
+        let profile = self.profiles.get(usize::from(run.stage.profile?))?;
+        let (from, to) = run.own.1;
+        Some(ProfileSection { from, to, ..*profile })
     }
 
     /// A profile run's strength segment and leaf: the strength keyed at
@@ -948,7 +1142,7 @@ impl GeneratedTrack {
         let road = self.road_checkpoints();
         let mut points: Vec<(f32, f32)> = vec![(run.times.0, run.distances.0)];
         points.extend(road[run.nodes.clone()].iter().map(|r| (r.t1, r.distance_end)));
-        let built = ProfileSection { from: run.distances.0, to: run.distances.1, ..*profile };
+        let built = ProfileSection { from: run.own.1.0, to: run.own.1.1, ..*profile };
         let values: Vec<f32> = points.iter().map(|&(_, d)| built.strength(d)).collect();
         let keys = (0..points.len())
             .map(|i| {
@@ -1003,7 +1197,42 @@ pub(crate) fn section_stages(sections: &[ShapeSection]) -> Vec<Stage> {
         let mut stages = Vec::new();
         for section in sections {
             let (t, shape) = (section.shape.ramp(section.transition), section.shape);
-            let stage = |from: f32, to: f32, kind| Stage { from, to, shape, kind, rails: Rails::Both, profile: None, branch: None, branch_part: 0, route_rails: Rails::Both, route_profile: None, route_kind: StageKind::Road, route_shape: Shape::Road };
+            let stage = |from: f32, to: f32, kind| Stage::plain(from, to, shape, kind);
+            if !section.is_even() {
+                let pieces = section.pieces();
+                let cuts = |stages: &mut Vec<Stage>, from: f32, to: f32, a: Cut, b: Cut, straight: bool| stages.push(stage(from, to, StageKind::Cuts { from: a, to: b, straight }));
+                let half = |cut: Cut| Cut { closed: 0.5, ..cut };
+                let flat = Cut { width: 0.0, depth: 0.0, closed: 0.5 };
+                // (A half pipe that is open where it begins has one ramp, as
+                // long as the two of a tube.)
+                if let (true, Some(first)) = (t > 0.0, pieces.first()) {
+                    if first.2.closed > 0.5 {
+                        cuts(&mut stages, section.from - 2.0 * t, section.from - t, flat, half(first.2), true);
+                        cuts(&mut stages, section.from - t, section.from, half(first.2), first.2, true);
+                    } else {
+                        cuts(&mut stages, section.from - 2.0 * t, section.from, flat, first.2, true);
+                    }
+                }
+                let at = |f: f32| section.from + (section.to - section.from) * f;
+                for (from, to, a, b, straight) in &pieces {
+                    // (All of one size, it is the plain tube of that size.)
+                    let plain = shape.sized(a.width / 2.0);
+                    if a == b && !matches!(shape, Shape::HalfPipe { .. }) {
+                        stages.push(Stage::plain(at(*from), at(*to), plain, StageKind::Tube));
+                        continue;
+                    }
+                    cuts(&mut stages, at(*from), at(*to), *a, *b, *straight);
+                }
+                if let (true, Some(last)) = (t > 0.0, pieces.last()) {
+                    if last.3.closed > 0.5 {
+                        cuts(&mut stages, section.to, section.to + t, last.3, half(last.3), true);
+                        cuts(&mut stages, section.to + t, section.to + 2.0 * t, half(last.3), flat, true);
+                    } else {
+                        cuts(&mut stages, section.to, section.to + 2.0 * t, last.3, flat, true);
+                    }
+                }
+                continue;
+            }
             if t > 0.0 {
                 stages.push(stage(section.from - 2.0 * t, section.from - t, StageKind::Trough { entering: true }));
                 stages.push(stage(section.from - t, section.from, StageKind::Close { entering: true }));
@@ -1039,7 +1268,7 @@ pub(crate) fn tube_leaf(kind: StageKind, shape: Shape, times: (f32, f32), width:
         let slope = (to - from) / (t1 - t0).max(1e-6);
         Channel { keys: vec![key(t0, from, slope), key(t1, to, slope)] }
     };
-    let half_flags = if matches!(shape, Shape::Cylinder { .. }) { HALF_CYLINDER_FLAGS } else { HALF_PIPE_FLAGS };
+    let half_flags = if shape.outside() { HALF_CYLINDER_FLAGS } else { HALF_PIPE_FLAGS };
     let child = |fraction: Channel| {
         let mut child = SegmentCurves { statics: [1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0], ..Default::default() };
         child.channels[1] = fraction;
@@ -1049,6 +1278,31 @@ pub(crate) fn tube_leaf(kind: StageKind, shape: Shape, times: (f32, f32), width:
     let mut leaf = SegmentCurves::default();
     Some(match kind {
         StageKind::Road => return None,
+        StageKind::Cuts { straight, .. } => {
+            let (a, b) = (kind.cut(0.0, width)?, kind.cut(1.0, width)?);
+            // Set where it stays, keyed where it changes: Hermite keys with
+            // level ends are the ease of `StageKind::cut`.
+            let put = |segment: &mut SegmentCurves, channel: usize, from: f32, to: f32| {
+                if from == to {
+                    segment.statics[channel] = from;
+                } else if straight {
+                    segment.channels[channel] = ramp(from, to);
+                } else {
+                    segment.channels[channel] = Channel { keys: vec![key(t0, from, 0.0), key(t1, to, 0.0)] };
+                }
+            };
+            let side = if shape.outside() { -0.5 } else { 0.5 };
+            put(&mut leaf, 0, a.width, b.width);
+            put(&mut leaf, 1, a.depth, b.depth);
+            put(&mut leaf, 7, side * a.depth, side * b.depth);
+            let whole = !matches!(shape, Shape::HalfPipe { .. }) && a.closed == 1.0 && b.closed == 1.0;
+            if whole {
+                return Some(TubeLeaf { lift: None, leaf, flags: shape.leaf_flags(), tail: shape.field_3c_40(), child: None });
+            }
+            let mut open = child(Channel::default());
+            put(&mut open, 1, a.closed, b.closed);
+            TubeLeaf { lift: None, leaf, flags: half_flags, tail: HALF_PIPE_FIELD_3C_40, child: Some(open) }
+        }
         StageKind::Tube => {
             if let Shape::Tunnel { flat, .. } = shape {
                 let mut lift = SegmentCurves::default();
@@ -1088,6 +1342,7 @@ fn tube_profile(kind: StageKind, shape: Shape, u: f32, road_width: f32, lift: f3
     let diameter = 2.0 * radius;
     let (width, depth, fraction) = match kind {
         StageKind::Road => return None,
+        StageKind::Cuts { .. } => kind.cut(u, road_width).map(|c| (c.width, c.depth, c.closed))?,
         StageKind::Trough { entering } => {
             let u = if entering { u } else { 1.0 - u };
             (road_width + (diameter - road_width) * u, diameter * u, 0.5)
@@ -1095,7 +1350,7 @@ fn tube_profile(kind: StageKind, shape: Shape, u: f32, road_width: f32, lift: f3
         StageKind::Close { entering } => (diameter, diameter, 0.5 + 0.5 * if entering { u } else { 1.0 - u }),
         StageKind::Tube => (diameter, diameter, 1.0),
     };
-    Some(Profile { width, depth, fraction, around: if matches!(shape, Shape::Cylinder { .. }) { -1.0 } else { 1.0 }, lift, flat: shape.flat() })
+    Some(Profile { width, depth, fraction, around: if shape.outside() { -1.0 } else { 1.0 }, lift, flat: shape.flat() })
 }
 
 impl GeneratedTrack {
@@ -1103,22 +1358,9 @@ impl GeneratedTrack {
     /// Without sections, the whole lap is one run of the track's shape.
     pub fn runs(&self) -> Vec<Run> {
         let road = self.road_checkpoints();
-        let whole = Stage {
-            from: 0.0,
-            to: f32::INFINITY,
-            shape: self.shape,
-            kind: if self.shape == Shape::Road { StageKind::Road } else { StageKind::Tube },
-            rails: Rails::Both,
-            profile: None,
-            branch: None,
-            branch_part: 0,
-            route_rails: Rails::Both,
-            route_profile: None,
-            route_kind: StageKind::Road,
-            route_shape: Shape::Road,
-        };
+        let whole = Stage::plain(0.0, f32::INFINITY, self.shape, if self.shape == Shape::Road { StageKind::Road } else { StageKind::Tube });
         let stages = self.stages();
-        let road_stage = Stage { from: 0.0, to: 0.0, shape: Shape::Road, kind: StageKind::Road, rails: Rails::Both, profile: None, branch: None, branch_part: 0, route_rails: Rails::Both, route_profile: None, route_kind: StageKind::Road, route_shape: Shape::Road };
+        let road_stage = Stage::plain(0.0, 0.0, Shape::Road, StageKind::Road);
         let mut runs: Vec<Run> = Vec::new();
         for (k, record) in road.iter().enumerate() {
             let mid = (record.distance_start + record.distance_end) / 2.0;
@@ -1129,33 +1371,38 @@ impl GeneratedTrack {
             };
             if stage.kind == StageKind::Road {
                 stage.rails = self.rails.iter().find(|r| (r.from..r.to).contains(&mid)).map_or(Rails::Both, |r| r.rails);
-                stage.profile = self.profiles.iter().position(|p| (p.from..p.to).contains(&mid)).map(|i| i as u8);
+                stage.profile = self.profiles.iter().position(|p| (p.from..p.to).contains(&mid)).map(|i| i as u16);
             }
-            // A branch lies on road, or inside a lap tube section (both
-            // its routes are then that tube: a fork inside the tube).
-            let in_tube = stage.kind == StageKind::Tube && !self.sections.is_empty();
-            if stage.kind == StageKind::Road || in_tube {
-                stage.branch = self.branches.iter().position(|b| (b.from..b.to).contains(&mid)).map(|i| i as u8);
-                if let Some(i) = stage.branch {
-                    let (a, b) = self.branch_apart.get(usize::from(i)).copied().unwrap_or((f32::INFINITY, f32::INFINITY));
-                    stage.branch_part = if mid < a { 0 } else if mid < b { 1 } else { 2 };
-                    // Route B's own rail stretches, where the roads are
-                    // apart: by how far along route B this node's middle is.
-                    if stage.branch_part == 1
-                        && !in_tube
-                        && let Some(d) = self.route_distance(usize::from(i), (record.t0 + record.t1) / 2.0)
-                    {
-                        let branch = &self.branches[usize::from(i)];
-                        stage.route_rails = branch.rails.iter().find(|r| (r.from..r.to).contains(&d)).map_or(Rails::Both, |r| r.rails);
-                        // A gap on route B has no rails either.
-                        if branch.gaps.iter().any(|g| (g.from..g.to).contains(&d)) {
-                            stage.route_rails = Rails::None;
-                        }
-                        stage.route_profile = branch.profiles.iter().position(|p| (p.from..p.to).contains(&d)).map(|p| p as u8);
-                        if let Some(tube) = section_stages(&branch.sections).into_iter().find(|s| (s.from..s.to).contains(&d)) {
-                            (stage.route_kind, stage.route_shape) = (tube.kind, tube.shape);
-                        }
+            // The branches whose roads run here (those laid as ground are
+            // no part of the course's graph).
+            let real = self.branches.iter().enumerate().filter(|(i, b)| (b.from..b.to).contains(&mid) && !self.is_ground(*i));
+            for (slot, (i, branch)) in stage.routes.iter_mut().zip(real) {
+                let (a, b) = self.branch_apart.get(i).copied().unwrap_or((f32::INFINITY, f32::INFINITY));
+                let mut route = RouteStage { branch: i as u16, part: if mid < a { 0 } else if mid < b { 1 } else { 2 }, rails: Rails::Both, profile: None, kind: StageKind::Road, shape: Shape::Road };
+                // Its own stretches, where the roads are apart: by how far
+                // along it this node's middle is.
+                if route.part == 1
+                    && let Some(d) = self.route_distance(i, (record.t0 + record.t1) / 2.0)
+                {
+                    route.rails = branch.rails.iter().find(|r| (r.from..r.to).contains(&d)).map_or(Rails::Both, |r| r.rails);
+                    // A gap has no rails either.
+                    if branch.gaps.iter().any(|g| (g.from..g.to).contains(&d)) {
+                        route.rails = Rails::None;
                     }
+                    route.profile = branch.profiles.iter().position(|p| (p.from..p.to).contains(&d)).map(|p| p as u16);
+                    if let Some(tube) = section_stages(&branch.sections).into_iter().find(|s| (s.from..s.to).contains(&d)) {
+                        (route.kind, route.shape) = (tube.kind, tube.shape);
+                    }
+                }
+                route.rails = route.rails.and(self.open_to_ground(Some(i), mid)).and(self.open_to_roads(Some(i), (record.distance_start, record.distance_end)));
+                *slot = Some(route);
+            }
+            if stage.kind == StageKind::Road {
+                stage.rails = stage.rails.and(self.open_to_ground(None, mid));
+                // (The lap's first and last node keep both: laps do not
+                // count otherwise.)
+                if k > 0 && k + 1 < road.len() {
+                    stage.rails = stage.rails.and(self.open_to_roads(None, (record.distance_start, record.distance_end)));
                 }
             }
             match runs.last_mut() {
@@ -1169,8 +1416,28 @@ impl GeneratedTrack {
                     nodes: k..k + 1,
                     times: (record.t0, record.t1),
                     distances: (record.distance_start, record.distance_end),
+                    own: Default::default(),
+                    route_times: Default::default(),
                 }),
             }
+        }
+        // A tube stage or raised stretch may be cut into several runs by
+        // what happens on another road: it eases over its whole length.
+        for i in 0..runs.len() {
+            let span = |same: &dyn Fn(&Stage) -> bool| {
+                let first = (0..i).rev().take_while(|&j| same(&runs[j].stage)).last().unwrap_or(i);
+                let last = (i + 1..runs.len()).take_while(|&j| same(&runs[j].stage)).last().unwrap_or(i);
+                ((runs[first].times.0, runs[last].times.1), (runs[first].distances.0, runs[last].distances.1))
+            };
+            let stage = runs[i].stage;
+            let own = if stage.kind == StageKind::Road && stage.profile.is_none() { (runs[i].times, runs[i].distances) } else { span(&|s| s.own_road() == stage.own_road()) };
+            let route_times = stage.routes.map(|route| match route {
+                Some(r) if r.kind != StageKind::Road || r.profile.is_some() => {
+                    span(&|s| s.route(usize::from(r.branch)).is_some_and(|o| (o.kind, o.shape, o.profile) == (r.kind, r.shape, r.profile))).0
+                }
+                _ => runs[i].times,
+            });
+            (runs[i].own, runs[i].route_times) = (own, route_times);
         }
         runs
     }
@@ -1179,25 +1446,25 @@ impl GeneratedTrack {
     fn stage_chain(&self, run: &Run) -> Result<StageChain, GenerateError> {
         let shape = run.stage.shape;
         let key = |t: f32, value: f32, slope: f32| Keyframe { interpolation: 1, time: t, value, tangent_in: slope, tangent_out: slope };
-        let (t0, t1) = run.times;
+        let (t0, t1) = run.own.0;
         let ramp = |from: f32, to: f32| {
             let slope = (to - from) / (t1 - t0).max(1e-6);
             Channel { keys: vec![key(t0, from, slope), key(t1, to, slope)] }
         };
-        let half_flags = if matches!(shape, Shape::Cylinder { .. }) { HALF_CYLINDER_FLAGS } else { HALF_PIPE_FLAGS };
+        let half_flags = if shape.outside() { HALF_CYLINDER_FLAGS } else { HALF_PIPE_FLAGS };
         let child = |fraction: Channel| {
             let mut child = SegmentCurves { statics: [1.0, 0.5, 1.0, 0.0, 0.0, 0.0, 0.0, -0.5, 0.0], ..Default::default() };
             child.channels[1] = fraction;
             child
         };
-        if let Some(index) = run.stage.branch {
+        if run.stage.forked() {
             return Ok(StageChain {
                 frame: self.chain.clone(),
                 leaf_flags: ROUTE_LEAF_FLAGS,
                 leaf_tail: self.shape.field_3c_40(),
                 child: None,
                 profile: None,
-                routes: self.route_chains_for(run, usize::from(index))?.to_vec(),
+                routes: self.route_chains_for(run)?,
             });
         }
         Ok(match run.stage.kind {
@@ -1235,6 +1502,12 @@ impl GeneratedTrack {
                 profile: None,
                     routes: Vec::new(),
             },
+            StageKind::Cuts { .. } => {
+                let tube = tube_leaf(run.stage.kind, shape, run.own.0, self.chain.width(t0)).ok_or(GenerateError::Parameter("section shape"))?;
+                let mut frame = path_of(&self.chain)?;
+                frame.segments.push(tube.leaf);
+                StageChain { frame, leaf_flags: tube.flags, leaf_tail: tube.tail, child: tube.child, profile: None, routes: Vec::new() }
+            }
             StageKind::Trough { entering } => {
                 let (width, depth, offset) = (self.chain.width(t0), 2.0 * shape.radius().unwrap_or(0.0), shape.floor_offset());
                 let (a, b) = if entering { (0.0, 1.0) } else { (1.0, 0.0) };
@@ -1266,27 +1539,117 @@ impl GeneratedTrack {
         // with_sections checked every stage chain.
         let stages: Vec<StageChain> = runs.iter().map(|run| self.stage_chain(run).expect("stage chains are checked by with_sections")).collect();
         let mut chains: Vec<Vec<GeneratedSegment>> = stages.iter().map(stage_segments).collect();
-        let routes: Vec<Vec<Vec<GeneratedSegment>>> = stages.iter().map(route_segments).collect();
+        let mut routes: Vec<Vec<Vec<GeneratedSegment>>> = stages.iter().map(route_segments).collect();
+        let mut flags = vec![CHECKPOINT_FLAGS; records.len()];
+        if self.has_ground() {
+            for ((run, chain), routes) in runs.iter().zip(&mut chains).zip(&mut routes) {
+                if run.stage.forked() {
+                    let roads = routes.len();
+                    let Some(floor) = self.hover_floor_beside(run, roads) else { continue };
+                    routes.insert(roads - 1, floor);
+                } else if run.stage.kind == StageKind::Road && run.stage.profile.is_some() {
+                    // Beside its road, which comes after it: for the game the
+                    // last piece is where the road is.
+                    routes.push(chain.split_off(chain.len() - 2));
+                    routes.insert(0, ground::hover_floor(1));
+                } else if run.stage.kind == StageKind::Road {
+                    chain.extend(ground::hover_floor(chain.len()));
+                } else {
+                    continue;
+                }
+                // (And the node after them, for a machine that comes from there.)
+                let to = (run.nodes.end + 1).min(flags.len());
+                flags[run.nodes.start..to].fill(ground::HOVER_CHECKPOINT_FLAGS);
+            }
+        }
         let (records, extra) = self.junction_records(records);
         let segments = chains.remove(0);
         let node_chains = if runs.len() == 1 {
             Vec::new()
         } else {
-            runs.iter().enumerate().flat_map(|(index, run)| std::iter::repeat_n(index as u8, run.nodes.len())).collect()
+            runs.iter().enumerate().flat_map(|(index, run)| std::iter::repeat_n(index as u16, run.nodes.len())).collect()
         };
-        GeneratedGraph {
+        let graph = GeneratedGraph {
             segments,
             grid: grid_lists(&records, &extra),
-            checkpoints: records.iter().map(|record| record.to_bytes(CHECKPOINT_FLAGS)).collect(),
+            checkpoints: records.iter().zip(&flags).map(|(record, flags)| record.to_bytes(*flags)).collect(),
             track_length,
             extra_chains: chains,
             node_chains,
             routes: if routes.iter().any(|r| !r.is_empty()) { routes } else { Vec::new() },
             extra_checkpoints: if extra.iter().any(|e| !e.is_empty()) {
-                extra.iter().map(|e| e.iter().map(|record| record.to_bytes(CHECKPOINT_FLAGS)).collect()).collect()
+                extra.iter().zip(&flags).map(|(e, flags)| e.iter().map(|record| record.to_bytes(*flags)).collect()).collect()
             } else {
                 Vec::new()
             },
+        };
+        self.in_short_chains(graph)
+    }
+
+    /// `graph` with no more curve keys in a channel than were ever raced
+    /// ([`crate::layout::MAX_CURVE_KEYS`]): a chain with more keeps only the
+    /// keys its own nodes need, and is repeated for the next nodes when that
+    /// is not enough, as retail courses are made of many short chains. The
+    /// road is the same.
+    fn in_short_chains(&self, graph: GeneratedGraph) -> GeneratedGraph {
+        const MOST: usize = crate::layout::MAX_CURVE_KEYS;
+        let keys = |chain: &[GeneratedSegment]| chain.iter().flat_map(|s| &s.channels).map(Vec::len).max().unwrap_or(0);
+        let all = std::iter::once(&graph.segments).chain(&graph.extra_chains);
+        if all.clone().all(|chain| keys(chain) <= MOST) {
+            return graph;
+        }
+        let time = |key: &[u8; 20]| f32::from_be_bytes([key[4], key[5], key[6], key[7]]);
+        let cut = |chain: &[GeneratedSegment], t0: f32, t1: f32| -> Vec<GeneratedSegment> {
+            let mut chain = chain.to_vec();
+            for segment in &mut chain {
+                // (A raised leaf's curves run across the road.)
+                let flags = u32::from_be_bytes([segment.fields[0], segment.fields[1], segment.fields[2], segment.fields[3]]);
+                if flags & PROFILE_FLAGS & crate::curve::SHAPE_MASK != 0 {
+                    continue;
+                }
+                for channel in &mut segment.channels {
+                    let from = channel.partition_point(|k| time(k) <= t0).saturating_sub(1);
+                    let to = (channel.partition_point(|k| time(k) < t1) + 1).min(channel.len());
+                    *channel = channel[from..to.max(from)].to_vec();
+                }
+            }
+            chain
+        };
+        let chains: Vec<&Vec<GeneratedSegment>> = all.collect();
+        let of = |node: usize| graph.node_chains.get(node).map_or(0, |&c| usize::from(c));
+        let nodes = graph.checkpoints.len();
+        let (mut out, mut routes, mut node_chains) = (Vec::new(), Vec::new(), Vec::with_capacity(nodes));
+        let mut from = 0;
+        while from < nodes {
+            let chain = of(from);
+            let end = (from..nodes).find(|&n| of(n) != chain).unwrap_or(nodes);
+            // As many of the chain's nodes as its keys allow.
+            let made = |to: usize| {
+                let (t0, t1) = (self.times[from], self.times[to]);
+                let own: Vec<Vec<GeneratedSegment>> = graph.routes.get(chain).map_or(Vec::new(), |r| r.iter().map(|route| cut(route, t0, t1)).collect());
+                (cut(chains[chain], t0, t1), own)
+            };
+            let fits = |to: usize| {
+                let (main, own) = made(to);
+                keys(&main) <= MOST && own.iter().all(|route| keys(route) <= MOST)
+            };
+            let mut to = end;
+            while to > from + 1 && !fits(to) {
+                to = from + (to - from).div_ceil(2);
+            }
+            let (main, own) = made(to);
+            node_chains.extend(std::iter::repeat_n(out.len() as u16, to - from));
+            out.push(main);
+            routes.push(own);
+            from = to;
+        }
+        let first = out.remove(0);
+        GeneratedGraph {
+            segments: first,
+            node_chains: if out.is_empty() { Vec::new() } else { node_chains },
+            extra_chains: out,
+            routes: if graph.routes.is_empty() { Vec::new() } else { routes },
+            ..graph
         }
     }
 
@@ -1539,6 +1902,14 @@ impl GeneratedTrack {
     /// there: a retail road's look). The road is drawn up to the last
     /// cross-section before a stretch and from the first one after it.
     pub fn road_strips_without(&self, sections: usize, undrawn: &[(f32, f32)]) -> Vec<Vec<[f32; 8]>> {
+        let mut strips = self.followed_strips_without(sections, undrawn);
+        strips.extend(self.ground_strips(sections));
+        strips
+    }
+
+    /// [`Self::road_strips_without`] but for solid ground
+    /// ([`Self::ground_strips`]): the roads that the game follows.
+    pub fn followed_strips_without(&self, sections: usize, undrawn: &[(f32, f32)]) -> Vec<Vec<[f32; 8]>> {
         let samples = self.sections(sections);
         let lap_samples = samples.as_ptr();
         let per = self.lap_length() / sections.max(1) as f32;
@@ -1547,12 +1918,13 @@ impl GeneratedTrack {
         // (A route's tube stages are walls: `tube_strips` draws them.)
         let route_ranges: Vec<(&[Section], std::ops::RangeInclusive<usize>)> = routes
             .iter()
-            .filter(|(_, route)| route.iter().all(|s| s.profile.is_none()))
-            .flat_map(|(_, route)| strip_ranges(route.len() - 1).map(move |range| (route.as_slice(), range)))
+            .map(|strip| &strip.sections)
+            .filter(|route| route.iter().all(|s| s.profile.is_none()))
+            .flat_map(|route| strip_ranges(route.len() - 1).map(move |range| (route.as_slice(), range)))
             .collect();
         self.ranges_where(&samples, true)
             .into_iter()
-            .filter(|(run, _)| run.stage.branch.is_none())
+            .filter(|(run, _)| !run.stage.forked())
             .flat_map(|(_, ranges)| ranges)
             .map(|range| (samples.as_slice(), range))
             .chain(route_ranges)
@@ -1595,26 +1967,7 @@ impl GeneratedTrack {
                     })
                     .filter(|piece| piece.len() > 1)
             })
-            .flat_map(|samples| {
-                // A profile road is drawn in columns across so it follows
-                // the raised cross-section; flat road is one quad wide.
-                let columns = if samples.iter().any(|s| s.raise.is_some()) { PROFILE_COLUMNS } else { 1 };
-                (0..columns).map(move |column| {
-                    samples
-                        .iter()
-                        .flat_map(|section| {
-                            let v = 1.0 - section.distance / V_UNITS;
-                            let width = 2.0 * section.half_width;
-                            let vertex = |k: usize| {
-                                let across = width * (k as f32 / columns as f32 - 0.5);
-                                let (p, n) = section.surface(across);
-                                [p[0], p[1], p[2], n[0], n[1], n[2], (section.half_width - across) / U_UNITS, v]
-                            };
-                            [vertex(column), vertex(column + 1)]
-                        })
-                        .collect()
-                })
-            })
+            .flat_map(|samples| section_strips(&samples))
             .collect()
     }
 
@@ -1654,12 +2007,18 @@ impl GeneratedTrack {
     /// `U_UNITS`, v along it in `V_UNITS`.
     /// Empty for road.
     pub fn tube_strips(&self, sections: usize) -> Vec<Vec<[f32; 8]>> {
+        self.tube_strips_without(sections, &[])
+    }
+
+    /// [`Self::tube_strips`] with the lap's tubes left undrawn inside each
+    /// `undrawn` stretch of lap distance; they run right up to it. A branch's
+    /// routes keep theirs.
+    pub fn tube_strips_without(&self, sections: usize, undrawn: &[(f32, f32)]) -> Vec<Vec<[f32; 8]>> {
         let samples = self.sections(sections);
-        let time = |index: usize| LOOP_TIME * index as f32 / sections.max(1) as f32;
         let mut strips = Vec::new();
         for (run, ranges) in self.ranges_where(&samples, false) {
             // (A fork inside a tube draws its two routes' tubes, below.)
-            if run.stage.shape.radius().is_none() || run.stage.branch.is_some() {
+            if run.stage.shape.radius().is_none() || run.stage.forked() {
                 continue;
             }
             // Pair order sets the visible face, as (left, right) does for
@@ -1668,14 +2027,15 @@ impl GeneratedTrack {
             // already turns its faces outward. Retail Long Pipe's walls
             // (C13_ROAD09 sub0) point their normals at the axis; the walls
             // are drawn unlit (`gx_formats::gcmf::strip_model_with_unlit`).
+            let pieces: Vec<Vec<(Section, f32)>> = ranges.iter().flat_map(|range| drawn_pieces(&samples, range.clone(), undrawn)).map(|piece| piece.into_iter().map(|(s, index)| (s, LOOP_TIME * index / sections.max(1) as f32)).collect()).collect();
             for side in 0..TUBE_SIDES {
-                for range in &ranges {
+                for piece in &pieces {
                     strips.push(
-                        range
-                            .clone()
-                            .flat_map(|index| {
-                                let mut s = samples[index].clone();
-                                s.profile = self.stage_profile(&run, time(index));
+                        piece
+                            .iter()
+                            .flat_map(|(section, t)| {
+                                let mut s = section.clone();
+                                s.profile = self.stage_profile(&run, *t);
                                 let v = 1.0 - s.distance / V_UNITS;
                                 let vertex = |k: usize| {
                                     let across = s.half_across() * (2.0 * k as f32 / TUBE_SIDES as f32 - 1.0);
@@ -1693,38 +2053,47 @@ impl GeneratedTrack {
         // inside a lap tube).
         let per = self.lap_length() / sections.max(1) as f32;
         let routes = self.route_sections(per);
-        // Which branch each entry belongs to (two routes per branch run).
-        let branch_of: Vec<u8> = self.runs().iter().filter_map(|run| run.stage.branch).flat_map(|b| [b, b]).collect();
-        // A whole round tube's axis and radius over all of a branch's runs.
-        let round = |branch: u8, which: usize| -> Option<(Vec<[f32; 3]>, f32)> {
-            let parts: Vec<&Vec<Section>> =
-                routes.iter().enumerate().filter(|(i, _)| branch_of.get(*i) == Some(&branch) && i % 2 == which).map(|(_, r)| &r.1).collect();
+        // A whole round tube's axis and radius over all the runs that `road`
+        // (`None`: the lap road) and `beside` share.
+        let round = |road: Option<usize>, beside: Option<usize>| -> Option<(Vec<[f32; 3]>, f32)> {
+            let parts: Vec<&Vec<Section>> = routes.iter().filter(|r| r.road == road && beside.is_none_or(|b| r.roads.contains(&Some(b)))).map(|r| &r.sections).collect();
             let p = parts.first()?.first()?.profile?;
             let whole = parts.iter().all(|route| route.iter().all(|s| s.profile.is_some_and(|q| q.fraction >= 1.0 && q.flat == 0.0)));
             whole.then(|| {
                 (parts.iter().flat_map(|route| route.iter()).map(|s| std::array::from_fn(|k| s.center[k] + (p.around * p.radius() - p.lift) * s.up[k])).collect(), p.radius())
             })
         };
-        for (index, (_, route)) in routes.iter().enumerate().filter(|(_, (_, route))| route.iter().any(|s| s.profile.is_some())) {
-            // Inside a forked tube the two routes' tubes overlap as they
-            // part and rejoin: a wall is left out where it lies inside the
-            // other route's tube (raced b17: a wall across the pipe).
-            let other = branch_of.get(index).and_then(|&b| round(b, index % 2).and(round(b, (index + 1) % 2)));
-            // Route B also leaves out what lies on route A's wall: where
-            // the two tubes still coincide only one is drawn (raced b19:
+        for strip in routes.iter().filter(|r| r.sections.iter().any(|s| s.profile.is_some())) {
+            // Inside a forked tube the roads' tubes overlap as they part
+            // and rejoin: a wall is left out where it lies inside another
+            // road's tube (raced b17: a wall across the pipe). Where two
+            // still coincide only the earlier one is drawn (raced b19:
             // mangled textures at the fork, two walls in one place).
-            let slack = if index % 2 == 1 { -1.0 } else { 1.0 };
+            let own = strip.roads.iter().position(|r| *r == strip.road).unwrap_or(0);
+            let others: Vec<(Vec<[f32; 3]>, f32, f32)> = strip
+                .roads
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != own)
+                .filter_map(|(i, &other)| {
+                    round(strip.road, other.or(strip.road))?;
+                    let (axis, radius) = round(other, strip.road.or(other))?;
+                    Some((axis, radius, if own > i { -1.0 } else { 1.0 }))
+                })
+                .collect();
+            let route = &strip.sections;
             let inside = |p: [f32; 3]| -> bool {
-                let Some((axis, radius)) = &other else { return false };
-                let near = axis
-                    .windows(2)
-                    .map(|w| {
-                        let d: [f32; 3] = std::array::from_fn(|k| w[1][k] - w[0][k]);
-                        let t = ((0..3).map(|k| (p[k] - w[0][k]) * d[k]).sum::<f32>() / d.iter().map(|v| v * v).sum::<f32>().max(1e-9)).clamp(0.0, 1.0);
-                        (0..3).map(|k| (p[k] - w[0][k] - t * d[k]).powi(2)).sum::<f32>()
-                    })
-                    .fold(f32::INFINITY, f32::min);
-                near.sqrt() < radius - slack
+                others.iter().any(|(axis, radius, slack)| {
+                    let near = axis
+                        .windows(2)
+                        .map(|w| {
+                            let d: [f32; 3] = std::array::from_fn(|k| w[1][k] - w[0][k]);
+                            let t = ((0..3).map(|k| (p[k] - w[0][k]) * d[k]).sum::<f32>() / d.iter().map(|v| v * v).sum::<f32>().max(1e-9)).clamp(0.0, 1.0);
+                            (0..3).map(|k| (p[k] - w[0][k] - t * d[k]).powi(2)).sum::<f32>()
+                        })
+                        .fold(f32::INFINITY, f32::min);
+                    near.sqrt() < radius - slack
+                })
             };
             let vertex = |s: &Section, k: usize| {
                 let across = s.half_across() * (2.0 * k as f32 / TUBE_SIDES as f32 - 1.0);
@@ -1780,21 +2149,23 @@ impl GeneratedTrack {
             return None;
         }
         let diameter = 2.0 * radius;
-        let u = ((t - run.times.0) / (run.times.1 - run.times.0).max(1e-6)).clamp(0.0, 1.0);
+        let (t0, t1) = run.own.0;
+        let u = ((t - t0) / (t1 - t0).max(1e-6)).clamp(0.0, 1.0);
         let (width, depth, fraction) = match run.stage.kind {
             StageKind::Trough { entering } => {
                 let u = if entering { u } else { 1.0 - u };
-                let road_width = self.chain.width(run.times.0);
+                let road_width = self.chain.width(t0);
                 (road_width + (diameter - road_width) * u, diameter * u, 0.5)
             }
             StageKind::Close { entering } => (diameter, diameter, 0.5 + 0.5 * if entering { u } else { 1.0 - u }),
+            StageKind::Cuts { .. } => run.stage.kind.cut(u, self.chain.width(t0)).map(|c| (c.width, c.depth, c.closed))?,
             _ => (diameter, diameter, 1.0),
         };
         Some(Profile {
             width,
             depth,
             fraction,
-            around: if matches!(run.stage.shape, Shape::Cylinder { .. }) { -1.0 } else { 1.0 },
+            around: if run.stage.shape.outside() { -1.0 } else { 1.0 },
             // A whole-lap tube's chain is the raised axis; sections sample the floor.
             lift: if self.sections.is_empty() { self.shape.floor_offset() } else { 0.0 },
             flat: run.stage.shape.flat(),
@@ -1826,18 +2197,41 @@ fn sample_chain(chain: &SegmentChain, sections: usize) -> Vec<Section> {
     (0..=sections)
         .map(|i| {
             let t = LOOP_TIME * i as f32 / sections as f32;
-            let center = chain.translation(t);
+            let (center, right, up, width) = chain.cross_section(t);
             distance += (0..3).map(|k| f64::from(center[k] - previous[k]).powi(2)).sum::<f64>().sqrt();
             previous = center;
             Section {
                 center,
-                right: chain.right(t),
-                up: chain.up(t),
-                half_width: chain.width(t) * 0.5,
+                right,
+                up,
+                half_width: width * 0.5,
                 distance: distance as f32,
                 profile: None,
                 raise: None,
             }
+        })
+        .collect()
+}
+
+/// The cross-sections of `range` outside the `undrawn` distances, in runs,
+/// with one more right at each end of what is left out; and their places
+/// among the samples.
+fn drawn_pieces(samples: &[Section], range: std::ops::RangeInclusive<usize>, undrawn: &[(f32, f32)]) -> Vec<Vec<(Section, f32)>> {
+    let mut left = vec![(samples[*range.start()].distance, samples[*range.end()].distance)];
+    // (One that runs backwards leaves out nothing: cut there, both parts
+    // would stay and overlap, twice as many with each.)
+    for &(from, to) in undrawn.iter().filter(|(from, to)| to > from) {
+        left = left.into_iter().flat_map(|(a, b)| if to <= a || from >= b { vec![(a, b)] } else { vec![(a, from), (to, b)] }).filter(|(a, b)| b - a > 0.05).collect();
+    }
+    let place = |d: f32| {
+        let i = samples.partition_point(|s| s.distance <= d).clamp(1, samples.len() - 1);
+        let (a, b) = (samples[i - 1].distance, samples[i].distance);
+        (i - 1) as f32 + ((d - a) / (b - a).max(1e-6)).clamp(0.0, 1.0)
+    };
+    left.into_iter()
+        .map(|(a, b)| {
+            let inside = range.clone().filter(|&i| samples[i].distance > a + 0.01 && samples[i].distance < b - 0.01).map(|i| (samples[i].clone(), i as f32));
+            std::iter::once((section_at(samples, a), place(a))).chain(inside).chain(std::iter::once((section_at(samples, b), place(b)))).collect()
         })
         .collect()
 }
@@ -1977,6 +2371,29 @@ impl Section {
     }
 }
 
+/// A road's drawn strips over `samples`, in [`GeneratedTrack::road_strips`]'
+/// form: in columns across where it is raised, one quad wide where flat.
+fn section_strips(samples: &[Section]) -> Vec<Vec<[f32; 8]>> {
+    let columns = if samples.iter().any(|s| s.raise.is_some()) { PROFILE_COLUMNS } else { 1 };
+    (0..columns)
+        .map(|column| {
+            samples
+                .iter()
+                .flat_map(|section| {
+                    let v = 1.0 - section.distance / V_UNITS;
+                    let width = 2.0 * section.half_width;
+                    let vertex = |k: usize| {
+                        let across = width * (k as f32 / columns as f32 - 0.5);
+                        let (p, n) = section.surface(across);
+                        [p[0], p[1], p[2], n[0], n[1], n[2], (section.half_width - across) / U_UNITS, v]
+                    };
+                    [vertex(column), vertex(column + 1)]
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Section index ranges of consecutive strips, sharing their end sections.
 fn strip_ranges(sections: usize) -> impl Iterator<Item = std::ops::RangeInclusive<usize>> {
     (0..sections).step_by(QUADS_PER_STRIP).map(move |first| first..=(first + QUADS_PER_STRIP).min(sections))
@@ -2009,6 +2426,15 @@ impl GeneratedTrack {
         self.barrier_strips_without(sections, &[])
     }
 
+    /// How far along the road, as its strips of `sections` cross-sections
+    /// count it, curve time `t` is.
+    pub fn distance_in(&self, sections: usize, t: f32) -> f32 {
+        let samples = sample_chain(&self.chain, sections);
+        let x = (t / LOOP_TIME).clamp(0.0, 1.0) * (samples.len() - 1) as f32;
+        let i = (x as usize).min(samples.len() - 2);
+        samples[i].distance + (samples[i + 1].distance - samples[i].distance) * (x - i as f32)
+    }
+
     /// The rails of the plain lap road `distance` along it: none on a tube
     /// stage and none where a branch's routes run (their barriers are
     /// their own).
@@ -2025,7 +2451,7 @@ impl GeneratedTrack {
             .map(|distance| {
                 runs.iter()
                     .find(|run| whole || (run.distances.0..run.distances.1).contains(distance))
-                    .filter(|run| run.stage.kind == StageKind::Road && run.stage.branch.is_none())
+                    .filter(|run| run.stage.kind == StageKind::Road && !run.stage.forked())
                     .map_or(Rails::None, |run| run.stage.rails)
             })
             .collect()
@@ -2046,7 +2472,7 @@ impl GeneratedTrack {
                 let railed = self
                     .ranges_where(&samples, true)
                     .into_iter()
-                    .filter(|(run, _)| run.stage.rails.has(side) && run.stage.branch.is_none())
+                    .filter(|(run, _)| run.stage.rails.has(side) && !run.stage.forked())
                     .flat_map(|(_, ranges)| ranges)
                     .map(|range| (samples.as_slice(), range))
                     .chain(
@@ -2134,7 +2560,7 @@ mod tests {
         let track = LoopParams::default().stadium().unwrap();
         let tunnel = Shape::Tunnel { radius: TUNNEL_RADIUS, flat: TUNNEL_FLAT };
         // Tunnels ignore the half-pipe transition (entered straight from road).
-        let section = ShapeSection { from: 1500.0, to: 2100.0, shape: tunnel, transition: 150.0, hidden: false };
+        let section = ShapeSection { from: 1500.0, to: 2100.0, shape: tunnel, transition: 150.0, hidden: false, sizes: Vec::new() };
         let shaped = track.clone().with_sections(&[section]).unwrap();
         let runs = shaped.runs();
         assert_eq!(runs.iter().map(|r| r.stage.kind).collect::<Vec<_>>(), [StageKind::Road, StageKind::Tube, StageKind::Road]);
@@ -2210,12 +2636,12 @@ mod tests {
         let rail = |from: f32, to: f32| RailSection { from, to, rails: Rails::None, hidden: false };
         assert!(track.clone().with_rails(&[rail(0.0, 300.0)]).is_err(), "must start after the line");
         assert!(track.clone().with_rails(&[rail(lap - 300.0, lap)]).is_err(), "the last node keeps its rails");
-        assert!(track.clone().with_rails(&[rail(900.0, 950.0)]).is_err(), "too short");
+        assert!(track.clone().with_rails(&[rail(900.0, 940.0)]).is_err(), "too short");
         assert!(track.clone().with_rails(&[rail(900.0, 1300.0), rail(1200.0, 1600.0)]).is_err(), "overlapping");
         assert!(track.clone().with_rails(&[rail(f32::NAN, 1300.0)]).is_err());
         let piped = track
             .clone()
-            .with_sections(&[ShapeSection { from: 1500.0, to: 2000.0, shape: Shape::Pipe { radius: PIPE_RADIUS }, transition: 150.0, hidden: false }])
+            .with_sections(&[ShapeSection { from: 1500.0, to: 2000.0, shape: Shape::Pipe { radius: PIPE_RADIUS }, transition: 150.0, hidden: false, sizes: Vec::new() }])
             .unwrap();
         assert!(piped.clone().with_rails(&[rail(1100.0, 1500.0)]).is_err(), "clear of the transitions");
         assert!(piped.with_rails(&[rail(400.0, 900.0)]).is_ok());
@@ -2258,6 +2684,26 @@ mod tests {
         assert!(top > track.road_strips(256).iter().flatten().map(|v| v[1]).fold(f32::MIN, f32::max) + 25.0);
     }
 
+    /// The shortest stretch builds wherever it is put.
+    #[test]
+    fn the_shortest_stretch_of_each_kind_has_a_node_of_its_own() {
+        let track = LoopParams::default().stadium().unwrap();
+        let whole = |t: &GeneratedTrack| {
+            let (points, lap) = t.checkpoints();
+            t.runs().iter().all(|r| r.distances.1 > r.distances.0) && points.len() == t.to_graph().checkpoints.len() && lap > 0.0
+        };
+        for k in 0..40 {
+            let (from, to) = (900.0 + 7.3 * k as f32, 900.0 + 7.3 * k as f32 + MIN_SECTION);
+            let railed = track.clone().with_rails(&[RailSection { from, to, rails: Rails::None, hidden: false }]).unwrap();
+            assert!(railed.runs().iter().any(|r| r.stage.rails == Rails::None), "{from}");
+            assert!(whole(&railed), "{from}");
+            let raised = track.clone().with_profiles(&[ProfileSection { from, to, kind: ProfileKind::Hump, height: 5.0, blend: 20.0, hidden: false }]).unwrap();
+            assert!(whole(&raised), "{from}");
+            let tube = track.clone().with_sections(&[ShapeSection { from, to, shape: Shape::Pipe { radius: 40.0 }, transition: 0.0, hidden: false, sizes: Vec::new() }]).unwrap();
+            assert!(whole(&tube), "{from}");
+        }
+    }
+
     #[test]
     fn profile_stretches_are_checked() {
         let track = LoopParams::default().stadium().unwrap();
@@ -2265,9 +2711,9 @@ mod tests {
         let p = |from: f32, to: f32, height: f32| ProfileSection { from, to, kind: ProfileKind::Bowl, height, blend: 100.0, hidden: false };
         assert!(track.clone().with_profiles(&[p(0.0, 300.0, 20.0)]).is_err(), "must start after the line");
         assert!(track.clone().with_profiles(&[p(lap - 300.0, lap, 20.0)]).is_err(), "ends before the line");
-        assert!(track.clone().with_profiles(&[p(900.0, 950.0, 20.0)]).is_err(), "too short");
+        assert!(track.clone().with_profiles(&[p(900.0, 940.0, 20.0)]).is_err(), "too short");
         assert!(track.clone().with_profiles(&[p(900.0, 1300.0, 20.0), p(1200.0, 1600.0, 20.0)]).is_err(), "overlapping");
-        assert!(track.clone().with_profiles(&[p(900.0, 1300.0, 200.0)]).is_err(), "too tall");
+        assert!(track.clone().with_profiles(&[p(900.0, 1300.0, 251.0)]).is_err(), "too tall");
         assert!(track.clone().with_profiles(&[p(900.0, 1300.0, -20.0)]).is_ok(), "a dip");
         let json: ProfileSection = serde_json::from_str(r#"{"from": 900, "to": 1300, "kind": "hump", "height": 8}"#).unwrap();
         assert_eq!((json.kind, json.blend), (ProfileKind::Hump, DEFAULT_PROFILE_BLEND));
@@ -2319,6 +2765,20 @@ mod tests {
             let tangent = [(b[0] - a[0]) / len, 0.0, (b[2] - a[2]) / len];
             assert!(close(curves.forward(t), tangent, 2e-3), "t={t}");
             assert!((len / (2.0 * h) - speed).abs() < speed * 0.02, "t={t} speed {}", len / (2.0 * h));
+        }
+    }
+
+    #[test]
+    fn a_cross_section_is_what_its_parts_say_and_the_lap_is_as_long_as_its_sections() {
+        let mut layout: crate::layout::Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap();
+        for bank in [0.0, 25.0] {
+            layout.points[2].bank = bank;
+            let track = layout.track().unwrap();
+            for i in 0..200 {
+                let t = LOOP_TIME * i as f32 / 199.0;
+                assert_eq!(track.chain.cross_section(t), (track.chain.translation(t), track.chain.right(t), track.chain.up(t), track.chain.width(t)));
+            }
+            assert!([1024, 8192].iter().any(|&steps| track.sections(steps).last().unwrap().distance == track.lap_length()));
         }
     }
 
@@ -2380,7 +2840,7 @@ mod tests {
         assert_eq!(track.rails_at(1200.0), Rails::Both);
         let railed = track.clone().with_rails(&[RailSection { from: 1000.0, to: 1400.0, rails: Rails::Left, hidden: false }]).unwrap();
         assert_eq!((railed.rails_at(1200.0), railed.rails_at(2000.0)), (Rails::Left, Rails::Both));
-        let tube = ShapeSection { from: 1500.0, to: 2100.0, shape: Shape::Tunnel { radius: TUNNEL_RADIUS, flat: TUNNEL_FLAT }, transition: 0.0, hidden: false };
+        let tube = ShapeSection { from: 1500.0, to: 2100.0, shape: Shape::Tunnel { radius: TUNNEL_RADIUS, flat: TUNNEL_FLAT }, transition: 0.0, hidden: false, sizes: Vec::new() };
         assert_eq!(track.clone().with_sections(&[tube]).unwrap().rails_at(1800.0), Rails::None);
     }
 
@@ -2707,7 +3167,12 @@ pub struct CrossSection {
 pub const PIT_V_UNITS: f32 = 22.0;
 
 /// Section spacing used to place surfaces, in course units.
-const SURFACE_STEP: f32 = 8.0;
+pub(crate) const SURFACE_STEP: f32 = 8.0;
+
+/// The length of the road's drawn quads that painted areas allow for: the
+/// builder's plain road and looks have a row every 16 units, rounded to the
+/// lap.
+const DRAWN_ROW: f32 = 17.0;
 
 /// A surface effect's rectangle on the road: collision `layer`, lap
 /// distances `from..to` and lateral units `left..right` from the centre line
@@ -2732,6 +3197,22 @@ pub struct SurfaceSampler {
 }
 
 impl SurfaceSampler {
+    /// The road through `frames` (first to last, once round), flat across.
+    pub fn of_frames(frames: &[crate::warp::Frame]) -> Option<SurfaceSampler> {
+        let mut distance = 0.0;
+        let mut before: Option<[f64; 3]> = None;
+        let sections: Vec<Section> = frames
+            .iter()
+            .map(|f| {
+                distance += before.map_or(0.0, |b| (0..3).map(|k| (f.origin[k] - b[k]).powi(2)).sum::<f64>().sqrt());
+                before = Some(f.origin);
+                let single = |v: [f64; 3]| v.map(|v| v as f32);
+                Section { center: single(f.origin), right: single(f.right), up: single(f.up), half_width: f.width as f32 / 2.0, distance: distance as f32, profile: None, raise: None }
+            })
+            .collect();
+        (sections.len() > 1 && distance.is_finite() && distance > 0.0).then_some(SurfaceSampler { lap: distance as f32, sections })
+    }
+
     /// Same as [`GeneratedTrack::surface_polygons`]: each of
     /// [`SurfaceSampler::rects`] as two triangles.
     pub fn polygons(&self, effects: &Effects) -> Result<Vec<gx_formats::coli_layout::SurfacePolygon>, GenerateError> {
@@ -2813,6 +3294,11 @@ impl SurfaceSampler {
         Ok(rects)
     }
 
+    /// Whether the road is a tube, a pipe or a tunnel there, or a mouth of one.
+    pub fn in_tube(&self, distance: f32) -> bool {
+        section_at(&self.sections, distance).profile.is_some()
+    }
+
     /// The road's cross-section `distance` along it, or `None` outside it.
     pub fn cross_section(&self, distance: f32) -> Option<CrossSection> {
         let lap = self.lap;
@@ -2842,6 +3328,21 @@ impl SurfaceSampler {
         let (position, up) = s.surface(lateral * s.half_across());
         let up_length = up.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
         Some(SurfaceFrame { position, forward: d.map(|v| v / length), up: up.map(|v| v / up_length) })
+    }
+
+    /// How far the road's drawn quads can lie above its true surface at
+    /// `section`. They are flat and [`DRAWN_ROW`] long, so where the road
+    /// twists or climbs in a curve they cut through it, by this much.
+    fn drawn_above(&self, section: &Section) -> f32 {
+        let near = |by: f32| section_at(&self.sections, (section.distance + by).clamp(0.0, self.lap));
+        let (a, b) = (near(-DRAWN_ROW / 2.0), near(DRAWN_ROW / 2.0));
+        let dot = |x: [f32; 3], y: [f32; 3]| (0..3).map(|k| x[k] * y[k]).sum::<f32>();
+        // A quad whose ends are turned against each other, cut along its
+        // diagonal: a quarter of the turn at its middle. (Half as much again
+        // for the paint's own, shorter quads.)
+        let twist = dot(b.right, a.up).abs() * 2.0 * section.half_width / 4.0 * 1.5;
+        let middle: [f32; 3] = std::array::from_fn(|k| (a.center[k] + b.center[k]) / 2.0 - section.center[k]);
+        (twist + dot(middle, section.up).abs()).min(3.0)
     }
 
     /// The patches of surface `layer` as triangle strips in a retail
@@ -2897,17 +3398,30 @@ impl SurfaceSampler {
     }
 
     /// Visible recover lanes for `gx_formats::gcmf::strip_model_from_template`:
-    /// one triangle strip per lane, raised `lift` above the road so it draws
-    /// over it, pairs ordered (left, right) moving forward like
+    /// one triangle strip per lane from end to end, raised `lift` above the
+    /// road so it draws over it, pairs ordered (left, right) moving forward like
     /// [`Self::road_strips`], u across the lane 0..1, v along it.
     pub fn recover_strips(&self, effects: &Effects, lift: f32) -> Vec<Vec<[f32; 8]>> {
+        self.recover_columns(effects, lift, 1)
+    }
+
+    /// [`GeneratedTrack::pit_strips`] of this road alone.
+    pub fn pit_strips(&self, effects: &Effects, lift: f32, columns: usize) -> Vec<Vec<[f32; 11]>> {
+        pit_lanes(self.recover_columns(effects, lift, columns).into_iter())
+    }
+
+    /// [`Self::recover_strips`] with each lane as `columns` strips side by side.
+    fn recover_columns(&self, effects: &Effects, lift: f32, columns: usize) -> Vec<Vec<[f32; 8]>> {
         let sections = &self.sections;
         let mut strips = Vec::new();
         for strip in &effects.recover {
-            for lane_index in 0..recover_lanes(strip, 1.0).len() {
-                let lane: Vec<[f32; 8]> = sections
+            let mut rows = vec![section_at(sections, strip.from)];
+            rows.extend(sections.iter().filter(|s| (strip.from + 0.1..strip.to - 0.1).contains(&s.distance)).cloned());
+            rows.push(section_at(sections, strip.to));
+            for (lane_index, column) in (0..recover_lanes(strip, 1.0).len()).flat_map(|lane| (0..columns).map(move |column| (lane, column))) {
+                let [near, far] = [column, column + 1].map(|c| c as f32 / columns as f32);
+                let lane: Vec<[f32; 8]> = rows
                     .iter()
-                    .filter(|s| (strip.from..=strip.to).contains(&s.distance))
                     .flat_map(|s| {
                         let (left, right) = recover_lanes(strip, s.half_across())[lane_index];
                         let v = s.distance / V_UNITS;
@@ -2916,8 +3430,8 @@ impl SurfaceSampler {
                             let (p, n) = s.surface(across);
                             (std::array::from_fn(|k| p[k] + lift * n[k]), n)
                         };
-                        let ((l, nl), (r, nr)) = (at(left), at(right));
-                        [[l[0], l[1], l[2], nl[0], nl[1], nl[2], 1.0, v], [r[0], r[1], r[2], nr[0], nr[1], nr[2], 0.0, v]]
+                        let ((l, nl), (r, nr)) = (at(left + (right - left) * near), at(left + (right - left) * far));
+                        [[l[0], l[1], l[2], nl[0], nl[1], nl[2], 1.0 - near, v], [r[0], r[1], r[2], nr[0], nr[1], nr[2], 1.0 - far, v]]
                     })
                     .collect();
                 // strip_model_from_template takes at most 65535 vertices per
@@ -2958,7 +3472,19 @@ impl SurfaceSampler {
 impl GeneratedTrack {
     /// Lap length as chord-sum distance.
     pub fn lap_length(&self) -> f32 {
-        self.sections(1024).last().map_or(0.0, |section| section.distance)
+        // (A road with more keys than one channel ever had follows sharper
+        // bends: steps of 1024 to the lap would cut them.)
+        let keys = self.chain.segments.iter().flat_map(|s| &s.channels).map(|c| c.keys.len()).max().unwrap_or(0);
+        let steps = if keys > crate::layout::MAX_CURVE_KEYS { 8192 } else { 1024 };
+        // (The last of `sections`' distances, without its cross-sections.)
+        let mut previous = self.chain.translation(0.0);
+        let mut distance = 0.0f64;
+        for i in 0..=steps {
+            let at = self.chain.translation(LOOP_TIME * i as f32 / steps as f32);
+            distance += (0..3).map(|k| f64::from(at[k] - previous[k]).powi(2)).sum::<f64>().sqrt();
+            previous = at;
+        }
+        distance as f32
     }
 
     /// Collision polygons for `effects`: dash plates on
@@ -2971,6 +3497,7 @@ impl GeneratedTrack {
         for (sampler, effects) in self.effect_sets(effects) {
             polygons.extend(sampler.polygons(effects)?);
         }
+        polygons.extend(self.ground_polygons());
         Ok(polygons)
     }
 
@@ -3008,7 +3535,8 @@ impl GeneratedTrack {
     }
 
     /// The lap with `effects`, then each branch's route B with that
-    /// branch's own effects: every place pads lie.
+    /// branch's own effects, then the roads laid as ground: every place
+    /// pads lie.
     fn effect_sets<'a>(&'a self, effects: &'a Effects) -> Vec<(SurfaceSampler, &'a Effects)> {
         let mut sets = vec![(self.surface_sampler(), effects)];
         for (index, branch) in self.branches.iter().enumerate() {
@@ -3018,6 +3546,7 @@ impl GeneratedTrack {
                 sets.push((sampler, &branch.effects));
             }
         }
+        sets.extend(self.ground_effects());
         sets
     }
 
@@ -3064,10 +3593,45 @@ impl GeneratedTrack {
         let half = section_at(&sampler.sections, middle).half_across();
         let width = (paint.right - paint.left) * half;
         let [across, along] = paint.tile.unwrap_or([width.max(1.0), width.max(1.0)]);
-        // (A layer no pad uses: this patch is drawn, never collided with.)
-        let layer = 0;
-        let effects = Effects { surfaces: vec![SurfacePatch { layer, from: paint.from, to: paint.to, lateral: (paint.left + paint.right) / 2.0, width, hidden: false }], ..Effects::default() };
-        sampler.surface_layer_strips(&effects, layer, &[[1.0 / across, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0 / along, 0.0]], lift)
+        let (left, right) = (paint.left * half, paint.right * half);
+        let (from, to) = (paint.from, paint.to);
+        // (One that runs off its road is refused, not cut short.)
+        if !(0.0 <= from && from < to && to <= sampler.lap && left < right && lift.is_finite()) {
+            return Vec::new();
+        }
+        let mut rows = vec![section_at(&sampler.sections, from)];
+        rows.extend(sampler.sections.iter().filter(|s| from < s.distance && s.distance < to).cloned());
+        rows.push(section_at(&sampler.sections, to));
+        // On a raised road or in a tube it bends with the road's own columns.
+        let columns = if rows.iter().any(|s| s.profile.is_some()) {
+            TUBE_SIDES
+        } else if rows.iter().any(|s| s.raise.is_some()) {
+            PROFILE_COLUMNS
+        } else {
+            1
+        };
+        let mut edges = vec![left];
+        edges.extend((1..columns).map(|k| half * (2.0 * k as f32 / columns as f32 - 1.0)).filter(|e| left + 0.01 < *e && *e < right - 0.01));
+        edges.push(right);
+        let lifts: Vec<f32> = rows.iter().map(|s| lift + sampler.drawn_above(s)).collect();
+        let mut strips = Vec::new();
+        for pair in edges.windows(2) {
+            let strip: Vec<Vec<f32>> = rows
+                .iter()
+                .zip(&lifts)
+                .flat_map(|(s, lift)| {
+                    [pair[1], pair[0]].map(|at| {
+                        let (p, n) = s.surface(at);
+                        let mut v: Vec<f32> = (0..3).map(|k| p[k] + lift * n[k]).chain(n).collect();
+                        v.extend([(at - left) / across, (s.distance - from) / along]);
+                        v
+                    })
+                })
+                .collect();
+            strips.push(strip.clone());
+            strips.push(strip.as_chunks::<2>().0.iter().flat_map(|pair| [pair[1].clone(), pair[0].clone()]).collect());
+        }
+        strips
     }
 
     /// [`SurfaceSampler::surface_layer_strips`] over the lap and every
@@ -3080,26 +3644,10 @@ impl GeneratedTrack {
     /// (`gx_formats::gcmf::ATTR_POS_NRM_CLR_TEX01`, `C01_POWER_UP` submesh 2):
     /// colour `0xb2b2b2ff`; uv0 u across the lane 0..1 and v falling 1 per
     /// [`PIT_V_UNITS`] along it; uv1 u across and v 0..1 over the lane's length.
-    /// Each lane is drawn in both windings.
-    pub fn pit_strips(&self, effects: &Effects, lift: f32) -> Vec<Vec<[f32; 11]>> {
-        let colour = f32::from_bits(0xb2b2_b2ff);
-        self.recover_strips(effects, lift)
-            .into_iter()
-            .step_by(2) // one winding; both are rebuilt below
-            .flat_map(|strip| {
-                let (first, last) = (strip[0][7] * V_UNITS, strip[strip.len() - 1][7] * V_UNITS);
-                let span = (last - first).abs().max(1e-3);
-                let lane: Vec<[f32; 11]> = strip
-                    .iter()
-                    .map(|v| {
-                        let along = v[7] * V_UNITS - first;
-                        [v[0], v[1], v[2], v[3], v[4], v[5], colour, v[6], -along / PIT_V_UNITS, v[6], along / span]
-                    })
-                    .collect();
-                let back = lane.chunks(2).flat_map(|pair| [pair[1], pair[0]]).collect();
-                [lane, back]
-            })
-            .collect()
+    /// Lanes that go on where another ends are one lane in this. Each lane is
+    /// drawn in both windings, as `columns` strips side by side.
+    pub fn pit_strips(&self, effects: &Effects, lift: f32, columns: usize) -> Vec<Vec<[f32; 11]>> {
+        pit_lanes(self.effect_sets(effects).into_iter().flat_map(|(sampler, effects)| sampler.recover_columns(effects, lift, columns)))
     }
 
     /// [`SurfaceSampler::recover_strips`] over the lap and every branch's
@@ -3107,6 +3655,44 @@ impl GeneratedTrack {
     pub fn recover_strips(&self, effects: &Effects, lift: f32) -> Vec<Vec<[f32; 8]>> {
         self.effect_sets(effects).into_iter().flat_map(|(sampler, effects)| sampler.recover_strips(effects, lift)).collect()
     }
+}
+
+/// [`GeneratedTrack::pit_strips`] of the lanes `both`, each there in one
+/// winding and then the other.
+fn pit_lanes(both: impl Iterator<Item = Vec<[f32; 8]>>) -> Vec<Vec<[f32; 11]>> {
+    let colour = f32::from_bits(0xb2b2_b2ff);
+    // One winding; both are rebuilt below.
+    let lanes: Vec<Vec<[f32; 8]>> = both.step_by(2).collect();
+    // Whether `b` begins where `a` ends (their widths may differ a little).
+    let goes_on = |a: &[[f32; 8]], b: &[[f32; 8]]| {
+        let end = &a[a.len() - 2..];
+        (0..2).all(|i| (end[i][7] - b[i][7]).abs() * V_UNITS < 0.5 && (0..3).map(|k| (end[i][k] - b[i][k]).powi(2)).sum::<f32>() < 16.0)
+    };
+    lanes
+        .iter()
+        .flat_map(|strip| {
+            let (mut begin, mut end) = (strip, strip);
+            // (Always farther back, then farther on: a very short one
+            // touches itself.)
+            while let Some(before) = lanes.iter().find(|l| l[0][7] < begin[0][7] && goes_on(l, begin)) {
+                begin = before;
+            }
+            while let Some(after) = lanes.iter().find(|l| l[l.len() - 1][7] > end[end.len() - 1][7] && goes_on(end, l)) {
+                end = after;
+            }
+            let (first, last) = (begin[0][7] * V_UNITS, end[end.len() - 1][7] * V_UNITS);
+            let span = (last - first).abs().max(1e-3);
+            let lane: Vec<[f32; 11]> = strip
+                .iter()
+                .map(|v| {
+                    let along = v[7] * V_UNITS - first;
+                    [v[0], v[1], v[2], v[3], v[4], v[5], colour, v[6], -along / PIT_V_UNITS, v[6], along / span]
+                })
+                .collect();
+            let back = lane.chunks(2).flat_map(|pair| [pair[1], pair[0]]).collect();
+            [lane, back]
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3140,6 +3726,37 @@ mod surface_tests {
                 let [a, b, c] = [0, 1, 2].map(|i| polygon.vertices[i]);
                 gx_formats::collision::TrianglePolygonRecord::from_vertices(a, b, c).unwrap();
             }
+        }
+    }
+
+    /// On a road that twists as it curves, the road's own flat quads never
+    /// come through what is painted on it.
+    #[test]
+    fn paint_lies_above_the_drawn_road_where_it_twists() {
+        let track = LoopParams { bank: 20.0, width: 88.0, ..LoopParams::default() }.stadium().unwrap();
+        let lap = track.lap_length();
+        let paint = |left, right| crate::layout::Paint { from: 10.0, to: lap - 10.0, left, right, texture: crate::layout::TextureRef::Retail { stage: 1, texture: 3 }, tile: None, adjust: None, hidden: false };
+        let road = track.road_strips((lap / 16.0) as usize);
+        let quads: Vec<[[f32; 3]; 3]> = road.iter().flat_map(|s| s.windows(3).map(|t| [0, 1, 2].map(|i| [t[i][0], t[i][1], t[i][2]]))).collect();
+        for area in [paint(-1.0, 1.0), paint(-0.3, 0.6)] {
+            let strips = track.paint_strips(&area, crate::layout::PAINT_LIFT);
+            let mut checked = 0;
+            for t in strips[0].windows(3) {
+                // The middle of each painted triangle, seen straight down.
+                let c: [f32; 3] = std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0);
+                for q in &quads {
+                    let side = |a: [f32; 3], b: [f32; 3]| (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+                    let (w0, w1, w2) = (side(q[1], q[2]), side(q[2], q[0]), side(q[0], q[1]));
+                    let sum = w0 + w1 + w2;
+                    if sum.abs() < 1e-3 || [w0, w1, w2].iter().any(|w| w / sum < 0.0) {
+                        continue;
+                    }
+                    let height = (w0 * q[0][1] + w1 * q[1][1] + w2 * q[2][1]) / sum;
+                    assert!(c[1] > height && c[1] < height + 5.0, "{} over {height} at {c:?}", c[1]);
+                    checked += 1;
+                }
+            }
+            assert!(checked > 100, "{checked}");
         }
     }
 
@@ -3211,11 +3828,41 @@ mod surface_tests {
     }
 
     #[test]
+    fn lanes_end_to_end_are_drawn_as_one() {
+        let track = LoopParams::default().stadium().unwrap();
+        let strip = |from, to, lateral| RecoverStrip { from, to, side: Side::Both, width: Some(20.0), lateral: Some(lateral), hidden: false };
+        let drawn = |recover: Vec<RecoverStrip>| track.pit_strips(&Effects { recover, ..Default::default() }, 0.5, 1);
+        // The colour runs once from the first end to the last (uv1's v), and
+        // the picture along the lane does not start again (uv0's v).
+        let parts = drawn(vec![strip(100.0, 203.0, 0.0), strip(203.0, 251.0, 0.0), strip(251.0, 400.0, 0.0)]);
+        assert_eq!(parts.len(), 6);
+        let ends = |s: &Vec<[f32; 11]>| (s[0], s[s.len() - 1]);
+        for (at, pair) in [(103.0, [&parts[0], &parts[2]]), (151.0, [&parts[2], &parts[4]])] {
+            let ((_, a), (b, _)) = (ends(pair[0]), ends(pair[1]));
+            assert!((a[10] - at / 300.0).abs() < 0.01 && (b[10] - at / 300.0).abs() < 0.01, "{a:?} {b:?}");
+            assert!((a[8] - b[8]).abs() < 0.01, "{a:?} {b:?}");
+            // No road shows between them.
+            let (last, first) = (&pair[0][pair[0].len() - 2..], &pair[1][..2]);
+            assert!((0..2).all(|i| (0..3).all(|k| (last[i][k] - first[i][k]).abs() < 0.01)), "{last:?} {first:?}");
+        }
+        assert_eq!((parts[0][0][10], ends(&parts[4]).1[10]), (0.0, 1.0));
+        // One hardly longer than nothing does not go on from itself.
+        let mut tiny = strip(100.0, 100.2, 0.0);
+        tiny.width = Some(2.0);
+        assert_eq!(drawn(vec![tiny]).len(), 2);
+        // Lanes that are apart, along or across, each have their own.
+        for other in [strip(260.0, 400.0, 0.0), strip(203.0, 400.0, 0.9)] {
+            let parts = drawn(vec![strip(100.0, 203.0, 0.0), other]);
+            assert!(parts.iter().step_by(2).all(|s| s[0][10] == 0.0 && (ends(s).1[10] - 1.0).abs() < 1e-4));
+        }
+    }
+
+    #[test]
     fn pads_in_a_tube_lie_on_its_wall_facing_the_driven_side() {
         use gx_formats::coli_layout::SURFACE_RECOVER;
         let base = LoopParams::default().stadium().unwrap();
         for shape in [Shape::Pipe { radius: 60.0 }, Shape::Cylinder { radius: 60.0 }] {
-            let section = ShapeSection { from: 1000.0, to: 2000.0, shape, transition: 150.0, hidden: false };
+            let section = ShapeSection { from: 1000.0, to: 2000.0, shape, transition: 150.0, hidden: false, sizes: Vec::new() };
             let track = base.clone().with_sections(&[section]).unwrap();
             let floor = track.surface_frame(1500.0, 0.0).unwrap();
             // On this flat loop the floor faces +y; the axis is r above a
@@ -3312,7 +3959,7 @@ mod surface_tests {
         assert_eq!(flat.rim.len(), 2, "road: its two edges");
         let edge: [f32; 3] = std::array::from_fn(|k| flat.centre[k] + flat.half_width * flat.right[k]);
         assert!((0..3).all(|k| (flat.rim[1][k] - edge[k]).abs() < 1e-3));
-        let section = ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false };
+        let section = ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() };
         let track = base.with_sections(&[section]).unwrap();
         let tube = track.road_samples().into_iter().find(|s| (s.distance - 1500.0).abs() < 8.0).unwrap();
         assert_eq!(tube.rim.len(), 17, "a tube: round its arc");
@@ -3408,7 +4055,42 @@ mod shape_tests {
         assert!(Shape::parse("pipe", Some(12.0)).is_ok());
         assert_eq!(Shape::parse("cylinder", None).unwrap(), Shape::Cylinder { radius: CYLINDER_RADIUS });
         assert_eq!(Shape::parse("road", None).unwrap(), Shape::Road);
-        assert!(Shape::parse("half_pipe", None).is_err(), "not in this plan");
+        assert!(Shape::parse("half_pipe", None).is_err(), "the start needs road: only for part of a lap");
+    }
+
+    /// A half pipe and a pipe that grow, close and step: what the game gets,
+    /// what the ribs draw and what machines meet are one surface.
+    #[test]
+    fn sizes_along_a_tube_reach_the_leaf_the_ribs_and_the_checkpoints() {
+        let size = |at, radius, depth, closed| TubeSize { at, radius, depth, closed, straight: false };
+        let base = LoopParams::default().stadium().unwrap();
+        let section = |shape, sizes| ShapeSection { from: 700.0, to: 2400.0, shape, transition: 150.0, hidden: false, sizes };
+        for shape in [Shape::HalfPipe { radius: 60.0, outside: false }, Shape::HalfPipe { radius: 60.0, outside: true }] {
+            let half = section(shape, vec![size(0.0, 60.0, None, None), size(0.5, 90.0, Some(0.5), Some(0.75)), size(1.0, 60.0, None, None)]);
+            let track = base.clone().with_sections(&[half]).unwrap();
+            let runs = track.runs();
+            // Ramp, two pieces, ramp.
+            let flags: Vec<u32> = runs.iter().filter(|r| r.stage.kind != StageKind::Road).map(|r| track.stage_chain(r).unwrap().leaf_flags).collect();
+            assert_eq!(flags, vec![shape.leaf_flags(); 4]);
+            let sampler = track.surface_sampler();
+            let p = section_at(&sampler.sections, 1550.0).profile.unwrap();
+            assert!((p.width - 180.0).abs() < 2.0 && (p.depth - 90.0).abs() < 2.0 && (p.fraction - 0.75).abs() < 0.02, "{p:?}");
+            assert!(track.tube_strips(64).iter().flatten().flatten().all(|v| v.is_finite()));
+        }
+        // A step: two sizes at one place.
+        let pipe = section(Shape::Pipe { radius: 60.0 }, vec![size(0.0, 60.0, None, None), size(0.5, 60.0, None, None), size(0.5, 120.0, None, None), size(1.0, 120.0, None, None)]);
+        assert_eq!(pipe.pieces().len(), 2);
+        let track = base.clone().with_sections(std::slice::from_ref(&pipe)).unwrap();
+        let sampler = track.surface_sampler();
+        let radius = |d| section_at(&sampler.sections, d).profile.unwrap().width / 2.0;
+        assert!((radius(1000.0) - 60.0).abs() < 0.5 && (radius(2100.0) - 120.0).abs() < 0.5);
+        // What cannot be is refused.
+        for bad in [vec![size(0.6, 60.0, None, None), size(0.5, 60.0, None, None)], vec![size(0.0, 5.0, None, None)], vec![size(0.0, 60.0, Some(0.5), None)], vec![size(f32::NAN, 60.0, None, None)]] {
+            assert!(base.clone().with_sections(&[ShapeSection { sizes: bad, ..pipe.clone() }]).is_err());
+        }
+        // A layout without sizes reads and writes as before.
+        let plain = section(Shape::Pipe { radius: 60.0 }, Vec::new());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("sizes"));
     }
 
     #[test]
@@ -3459,7 +4141,7 @@ mod shape_tests {
         let road = &base.road_strips(64)[0];
         assert!(cross(road)[1] > 0.0, "road's first triangle faces up");
         for shape in [Shape::Pipe { radius: 60.0 }, Shape::Cylinder { radius: 60.0 }] {
-            let section = ShapeSection { from: 1000.0, to: 2000.0, shape, transition: DEFAULT_TRANSITION, hidden: false };
+            let section = ShapeSection { from: 1000.0, to: 2000.0, shape, transition: DEFAULT_TRANSITION, hidden: false, sizes: Vec::new() };
             for track in [base.clone().with_shape(shape).unwrap(), base.clone().with_sections(&[section]).unwrap()] {
                 for strip in track.tube_strips(256) {
                     let n = cross(&strip);
@@ -3509,7 +4191,7 @@ mod section_tests {
     }
 
     fn pipe(from: f32, to: f32) -> ShapeSection {
-        ShapeSection { from, to, shape: Shape::Pipe { radius: 60.0 }, transition: 0.0, hidden: false }
+        ShapeSection { from, to, shape: Shape::Pipe { radius: 60.0 }, transition: 0.0, hidden: false, sizes: Vec::new() }
     }
 
     fn ramped(from: f32, to: f32) -> ShapeSection {
@@ -3573,15 +4255,16 @@ mod section_tests {
             vec![pipe(100.0, 500.0), pipe(400.0, 800.0)],
             vec![pipe(0.0, 500.0)],
             vec![pipe(1000.0, lap - 10.0)],
-            vec![pipe(1000.0, 1050.0)],
-            vec![ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Road, transition: 0.0, hidden: false }],
-            vec![ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: f32::NAN }, transition: 0.0, hidden: false }],
+            vec![pipe(1000.0, 1040.0)],
+            vec![ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Road, transition: 0.0, hidden: false, sizes: Vec::new() }],
+            vec![ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: f32::NAN }, transition: 0.0, hidden: false, sizes: Vec::new() }],
             vec![pipe(f32::NAN, 2000.0)],
-            vec![pipe(300.0, 450.0), pipe(600.0, 750.0), pipe(900.0, 1050.0), pipe(1200.0, 1350.0), pipe(1500.0, 1650.0)],
             vec![pipe(1.0, 500.0)],
         ] {
             assert!(track.clone().with_sections(&sections).is_err(), "{sections:?}");
         }
+        let many: Vec<ShapeSection> = (0..7).map(|k| pipe(300.0 + 300.0 * k as f32, 450.0 + 300.0 * k as f32)).collect();
+        assert!(track.clone().with_sections(&many).is_ok(), "any number of them");
         let whole = track.clone().with_shape(Shape::Pipe { radius: 29.0 }).unwrap();
         assert!(whole.with_sections(&[pipe(1000.0, 2000.0)]).is_err(), "a whole-lap tube takes no sections");
         // Road is no shape at all: the CLI applies it to every layout.

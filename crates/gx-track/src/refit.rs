@@ -29,8 +29,6 @@ pub const DEFAULT_SPACING: f64 = 200.0;
 /// (halved down to [`MIN_KEY_STRIDE`] until the keys follow the bend).
 const KEY_STRIDE: f64 = 40.0;
 const MIN_KEY_STRIDE: f64 = 2.5;
-/// Most control points (as for layouts).
-pub const MAX_POINTS: usize = 512;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum RefitError {
@@ -75,6 +73,9 @@ struct NodeSpan {
     s0: f64,
     s1: f64,
     chain: crate::curve::SegmentChain,
+    /// The chain that ends in the road itself, where that is not where
+    /// `chain` is ([`elsewhere`]) or it is raised.
+    road: Option<crate::curve::SegmentChain>,
 }
 
 /// The main route of a track graph by lap distance (record 0 of each node;
@@ -100,7 +101,7 @@ impl LapMap {
             if ![t0, t1, s0, s1].iter().all(|v| v.is_finite()) || t1 <= t0 || s1 < s0 {
                 return Err(RefitError::Distances(n));
             }
-            spans.push(NodeSpan { root: node.root, t0, t1, s0: f64::from(s0), s1: f64::from(s1), chain });
+            spans.push(NodeSpan { root: node.root, t0, t1, s0: f64::from(s0), s1: f64::from(s1), road: crate::convert::road_chain(root).filter(|road| road.1 || elsewhere(&chain, &road.0, (t0 + t1) / 2.0)).map(|road| road.0), chain });
         }
         let length = f64::from(graph.track_length);
         if spans.is_empty() || length.is_nan() || length <= 0.0 {
@@ -125,6 +126,27 @@ impl LapMap {
     pub fn frame(&self, s: f64) -> Option<Frame> {
         let (span, t) = self.span_at(s);
         frame(&span.chain, t)
+    }
+
+    /// Like [`Self::frame`], of the road itself: the main route may only be
+    /// the path that it hangs under, and may be upside down where a raised
+    /// road dips.
+    pub fn road_frame(&self, s: f64) -> Option<Frame> {
+        let (span, t) = self.span_at(s);
+        frame(span.road.as_ref().unwrap_or(&span.chain), t).map(right_side_up)
+    }
+
+    /// Where the road ends in the air and goes on elsewhere, which the lap's
+    /// distances do not count.
+    pub fn jumps(&self) -> Vec<f64> {
+        let ends = |span: &NodeSpan, t: f32| frame(span.road.as_ref().unwrap_or(&span.chain), t).map(|f| f.origin);
+        self.spans
+            .windows(2)
+            .filter_map(|pair| {
+                let (a, b) = (ends(&pair[0], pair[0].t1)?, ends(&pair[1], pair[1].t0)?);
+                (dot(sub(a, b), sub(a, b)) > 9.0).then_some(pair[0].s1)
+            })
+            .collect()
     }
 
     /// Lap distance of curve time `t` on `root` (clamped to its nodes).
@@ -178,6 +200,25 @@ impl LapMap {
     }
 }
 
+/// Half of Dragon Slope's road is mirrored: its y points into the road.
+/// Its x and its heading are as everywhere (the lap lands on it from above).
+pub(crate) fn right_side_up(mut f: Frame) -> Frame {
+    let (r, u, w) = (f.right, f.up, f.forward);
+    let across = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    if dot(across, r) > 0.0 {
+        f.up = u.map(|v| -v);
+    }
+    f
+}
+
+/// Whether the road itself is not where its `path` is at `t`: a path may
+/// have no width (its scale is 1), or its road under it, or turned over.
+fn elsewhere(path: &crate::curve::SegmentChain, road: &crate::curve::SegmentChain, t: f32) -> bool {
+    let (Some(a), Some(b)) = (frame(path, t), frame(road, t)) else { return true };
+    let away = sub(a.origin, b.origin);
+    a.width <= 1.5 || dot(away, away) > 0.25 || dot(a.up, b.up) < 0.9
+}
+
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
@@ -199,7 +240,7 @@ fn flat_right(forward: [f64; 3]) -> [f64; 3] {
 
 /// Bank of a frame in degrees: how far its right edge dips below level
 /// (positive = right edge down, the layout convention).
-fn bank_of(f: &Frame) -> f64 {
+pub(crate) fn bank_of(f: &Frame) -> f64 {
     let r0 = flat_right(f.forward);
     let u0 = cross(r0, f.forward);
     (-dot(f.right, u0)).atan2(dot(f.right, r0)).to_degrees()
@@ -278,7 +319,7 @@ impl LapMap {
                 bank = p + (bank - p + 180.0).rem_euclid(360.0) - 180.0;
             }
             previous = Some(bank);
-            let point = LayoutPoint { x: f.origin[0] as f32, y: f.origin[1] as f32, z: f.origin[2] as f32, bank: bank as f32 };
+            let point = LayoutPoint { x: f.origin[0] as f32, y: f.origin[1] as f32, z: f.origin[2] as f32, bank: bank as f32, width: None, pitch: None, turn: None };
             // (Some courses' lap distance runs on where the road does not: no repeated points.)
             let apart = points.last().is_none_or(|q: &LayoutPoint| ((q.x - point.x).powi(2) + (q.y - point.y).powi(2) + (q.z - point.z).powi(2)).sqrt() >= 2.0);
             if apart {
@@ -325,11 +366,11 @@ pub fn place(points: &mut [LayoutPoint], anchor: usize, at: [f32; 3], heading: [
 }
 
 /// Fit a lens to `graph`'s main route: points every `spacing` units of lap
-/// (at least 8, at most [`MAX_POINTS`]).
+/// (at least 8, and [`MIN_POINT_GAP`] apart).
 pub fn fit(graph: &TrackGraph, spacing: f64) -> Result<Lens, RefitError> {
     let map = LapMap::new(graph)?;
     let spacing = if spacing.is_finite() && spacing > 1.0 { spacing } else { DEFAULT_SPACING };
-    let n = ((map.length / spacing).round() as usize).clamp(8, MAX_POINTS);
+    let n = ((map.length / spacing).round() as usize).clamp(8, ((map.length / f64::from(MIN_POINT_GAP)) as usize).max(8));
     let at: Vec<f64> = (0..n).map(|i| map.length * i as f64 / n as f64).collect();
     fit_lap(&map, &at)
 }
@@ -340,7 +381,7 @@ pub fn fit(graph: &TrackGraph, spacing: f64) -> Result<Lens, RefitError> {
 pub fn fit_at(graph: &TrackGraph, anchors: &[f32]) -> Result<Lens, RefitError> {
     let map = LapMap::new(graph)?;
     let rising = anchors.first() == Some(&0.0) && anchors.windows(2).all(|w| w[1] > w[0]);
-    if !(4..=MAX_POINTS).contains(&anchors.len()) || !rising || anchors.last().is_some_and(|&a| f64::from(a) >= map.length) {
+    if anchors.len() < 4 || !rising || anchors.last().is_some_and(|&a| f64::from(a) >= map.length) {
         return Err(RefitError::Shape("anchors must rise from 0 within the lap"));
     }
     let at: Vec<f64> = anchors.iter().map(|&a| f64::from(a)).collect();
@@ -378,9 +419,6 @@ pub fn insert_point(graph: &TrackGraph, fitted: &Lens, edited: &Lens, s: f64) ->
     check_lens(fitted, edited)?;
     let map = LapMap::new(graph)?;
     let n = fitted.points.len();
-    if n >= MAX_POINTS {
-        return Err(RefitError::PointEdit(format!("a lens has at most {MAX_POINTS} points")));
-    }
     if !(s.is_finite() && s > 0.0 && s < map.length) {
         return Err(RefitError::PointEdit("the new point must be on the lap, after the start".into()));
     }
@@ -413,6 +451,8 @@ pub fn insert_point(graph: &TrackGraph, fitted: &Lens, edited: &Lens, s: f64) ->
             y: (f64::from(p.y) + offset(|q| q.y)) as f32,
             z: (f64::from(p.z) + offset(|q| q.z)) as f32,
             bank: (f64::from(p.bank) + offset(|q| q.bank)) as f32,
+            width: None,
+ pitch: None, turn: None,
         };
         (point, (f64::from(w) * (ratio(near[1]) * (1.0 - f) + ratio(near[2]) * f)) as f32)
     };
@@ -479,7 +519,7 @@ fn fit_lap(map: &LapMap, at: &[f64]) -> Result<Lens, RefitError> {
         }
         previous = Some(bank);
         lens.anchors.push(s as f32);
-        lens.points.push(LayoutPoint { x: f.origin[0] as f32, y: f.origin[1] as f32, z: f.origin[2] as f32, bank: bank as f32 });
+        lens.points.push(LayoutPoint { x: f.origin[0] as f32, y: f.origin[1] as f32, z: f.origin[2] as f32, bank: bank as f32, width: None, pitch: None, turn: None });
         lens.widths.push(f.width as f32);
     }
     Ok(lens)
@@ -625,7 +665,7 @@ impl Pair<'_> {
 
 fn check_lens(baseline: &Lens, edited: &Lens) -> Result<(), RefitError> {
     let n = baseline.points.len();
-    if !(4..=MAX_POINTS).contains(&n) || baseline.anchors.len() != n || baseline.widths.len() != n {
+    if n < 4 || baseline.anchors.len() != n || baseline.widths.len() != n {
         return Err(RefitError::Shape("fitted lens"));
     }
     if edited.points.len() != n || edited.widths.len() != n {

@@ -1,7 +1,7 @@
 //! The track being edited: a `Layout` with selection, guards and undo.
 //! Every change goes through here; nothing else mutates the layout.
 
-use gx_track::generate::{Branch, DashPlate, MAX_BRANCHES, RoutePoint, MAX_PROFILE_HEIGHT, MAX_PROFILE_SECTIONS, MAX_RAIL_SECTIONS, MAX_SECTIONS, MIN_SECTION, ProfileSection, RailSection, Rails, RecoverStrip, Shape, ShapeSection, Side, SurfacePatch};
+use gx_track::generate::{Branch, DashPlate, RoutePoint, MAX_PROFILE_HEIGHT, MIN_SECTION, ProfileSection, RailSection, Rails, RecoverStrip, Shape, ShapeSection, Side, SurfacePatch};
 use gx_track::layout::{Layout, LayoutPoint, PlacedModel, Scenery, SplineKind, TextureRef};
 use gx_track::roads::{End, RoadId};
 use crate::objects::{self, Asset, ObjectId};
@@ -74,7 +74,18 @@ pub fn describe(before: &Layout, after: &Layout) -> String {
         );
     } else if before.roads != after.roads {
         let hidden = before.roads.iter().zip(&after.roads).any(|(x, y)| x.hidden != y.hidden);
-        parts.push(if hidden { "hid or showed a road" } else { "changed a road" }.to_string());
+        let ground = before.roads.iter().zip(&after.roads).any(|(x, y)| x.ground != y.ground);
+        let moves = before.roads.iter().zip(&after.roads).any(|(x, y)| x.motion != y.motion);
+        parts.push(if ground { "changed a road to or from solid ground" } else if hidden { "hid or showed a road" } else if moves { "changed how a road moves" } else { "changed a road" }.to_string());
+    }
+    let goal_road = |l: &Layout| l.roads.iter().position(|r| r.goal);
+    if (&before.goal, goal_road(before)) != (&after.goal, goal_road(after)) && before.points == after.points {
+        parts.retain(|part| part != "changed a road");
+        parts.push(if after.goal.is_none() && goal_road(after).is_none() { "put the goal back at the start line" } else { "moved the goal" }.to_string());
+        return parts.join(", ");
+    }
+    if before.open == after.open && before.points.len() == after.points.len() && a.first() != b.first() && a.iter().zip(b).all(|(x, y)| x != y) && before.course.is_none() {
+        return "moved the start line".into();
     }
     if roads_changed {
         // Item distances are re-measured from the start line by the cut or
@@ -224,14 +235,62 @@ pub struct LayoutDoc {
     undo: Vec<Layout>,
     redo: Vec<Layout>,
     gesture: Option<Layout>,
+    /// The pointer is down: what is edited until it is let go is one step.
+    held: bool,
+    /// The gesture was opened by an edit under a held pointer.
+    held_gesture: bool,
     revision: u64,
     /// Undo and redo steps taken (ids into the layout's lists may now name
     /// other entries).
     travels: u64,
+    /// The road of the in-game course the track was made from.
+    pub course: Option<std::sync::Arc<gx_formats::coli_layout::TrackGraph>>,
+}
+
+/// In the refusal of an edit that a road of normal points would take.
+pub const NEEDS_NORMAL_POINTS: &str = "needs normal points first";
+
+/// What a track that is still an in-game course may not become by an edit:
+/// its road bends, and nothing else.
+fn stays_the_course(before: &Layout, next: &Layout) -> Result<(), String> {
+    if !(before.is_course_road() && next.is_course_road()) {
+        return Ok(());
+    }
+    let unbuilt: Vec<&str> = next.needs_normal_points().into_iter().filter(|what| !before.needs_normal_points().contains(what)).collect();
+    if !unbuilt.is_empty() {
+        return Err(format!("the course's own road cannot carry {}: it {NEEDS_NORMAL_POINTS}", unbuilt.join(", ")));
+    }
+    if next.points.first() != before.points.first() {
+        return Err("this point is the course's start line and stays where the game lines up the racers".into());
+    }
+    if (next.open, next.start, next.spline) != (before.open, before.start, before.spline) {
+        return Err("the course's own road stays one closed lap".into());
+    }
+    next.check().map_err(|e| e.to_string())
 }
 
 fn finite(values: &[f32]) -> Result<(), String> {
     if values.iter().all(|v| v.is_finite()) { Ok(()) } else { Err("values must be finite".into()) }
+}
+
+/// A road's points, whether it is closed, its curve, and its measures.
+type Measured = (Vec<LayoutPoint>, bool, gx_track::layout::SplineKind, Option<(Vec<f64>, f64)>);
+
+/// [`gx_track::layout::point_distances`], which the panels and the 3D view ask
+/// for many times a frame: the last roads measured are kept, and found again by
+/// their points.
+pub fn measure(points: &[LayoutPoint], closed: bool, spline: gx_track::layout::SplineKind) -> Option<(Vec<f64>, f64)> {
+    const KEPT: usize = 32;
+    thread_local!(static LAST: std::cell::RefCell<std::collections::VecDeque<Measured>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) });
+    LAST.with_borrow_mut(|last| {
+        if let Some(known) = last.iter().find(|m| m.1 == closed && m.2 == spline && m.0 == points) {
+            return known.3.clone();
+        }
+        let measured = gx_track::layout::point_distances(points, closed, spline);
+        last.truncate(KEPT - 1);
+        last.push_front((points.to_vec(), closed, spline, measured.clone()));
+        measured
+    })
 }
 
 /// The lap distance (from the start line) of each of a closed lap's control
@@ -240,7 +299,7 @@ pub fn lap_point_distances(layout: &Layout) -> Option<(Vec<f32>, f32)> {
     if layout.open {
         return None;
     }
-    let (from_first, length) = gx_track::layout::point_distances(&layout.points, true, layout.spline)?;
+    let (from_first, length) = measure(&layout.points, true, layout.spline)?;
     let start = *from_first.get(layout.start)?;
     Some((from_first.iter().map(|d| (d - start).rem_euclid(length) as f32).collect(), length as f32))
 }
@@ -250,6 +309,9 @@ const ON_POINT: f32 = 1.0;
 
 /// The gap ends that sit on a control point: (gap, far end, point).
 pub fn gap_anchors(layout: &Layout) -> Vec<(usize, bool, usize)> {
+    if layout.gaps.is_empty() {
+        return Vec::new();
+    }
     let Some((at, _)) = lap_point_distances(layout) else { return Vec::new() };
     let on = |d: f32| at.iter().position(|p| (p - d).abs() < ON_POINT);
     layout.gaps.iter().enumerate().flat_map(|(k, gap)| [(k, false, on(gap.from)), (k, true, on(gap.to))]).filter_map(|(k, far, point)| Some((k, far, point?))).collect()
@@ -266,9 +328,18 @@ fn gap_builds(before: &Layout, next: &Layout) -> Result<(), String> {
     }
 }
 
+/// A name no design of `designs` has, starting from `base`.
+pub fn free_design_name(designs: &[gx_track::layout::Design], base: &str) -> String {
+    let free = |name: &str| !designs.iter().any(|d| d.name == name);
+    if free(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base} {n}")).find(|name| free(name)).expect("some number is free")
+}
+
 impl LayoutDoc {
     pub fn new(layout: Layout) -> Self {
-        Self { layout, point: None, effects: Vec::new(), clipboard: Vec::new(), dirty: false, undo: Vec::new(), redo: Vec::new(), gesture: None, revision: 0, travels: 0 }
+        Self { layout, point: None, effects: Vec::new(), clipboard: Vec::new(), dirty: false, undo: Vec::new(), redo: Vec::new(), gesture: None, held: false, held_gesture: false, revision: 0, travels: 0, course: None }
     }
 
     pub fn select_point(&mut self, point: Option<usize>) {
@@ -524,16 +595,6 @@ impl LayoutDoc {
         if let Clip::Branch(b) = &clip {
             Self::check_branch(b)?;
         }
-        let full = match &clip {
-            Clip::Section(_) => (self.layout.sections.len() >= MAX_SECTIONS).then(|| format!("a lap holds at most {MAX_SECTIONS} tube sections")),
-            Clip::Rail(_) => (self.layout.rails.len() >= MAX_RAIL_SECTIONS).then(|| format!("a lap holds at most {MAX_RAIL_SECTIONS} rail stretches")),
-            Clip::Branch(_) => (self.layout.branches.len() >= MAX_BRANCHES).then(|| format!("a lap holds at most {MAX_BRANCHES} branches")),
-            Clip::Profile(_) => (self.layout.profiles.len() >= MAX_PROFILE_SECTIONS).then(|| format!("a lap holds at most {MAX_PROFILE_SECTIONS} profile stretches")),
-            _ => None,
-        };
-        if let Some(error) = full {
-            return Err(error);
-        }
         self.insert_clips(vec![(None, clip)], 0.0);
         self.effect().ok_or_else(|| "nothing added".into())
     }
@@ -712,8 +773,14 @@ impl LayoutDoc {
     fn edit(&mut self, change: impl FnOnce(&mut Layout) -> Result<(), String>) -> Result<(), String> {
         let mut next = self.layout.clone();
         change(&mut next)?;
+        stays_the_course(&self.layout, &next)?;
         // A gap end that sits on a control point stays on it when the points move.
         let before = &self.layout;
+        if next.course.as_ref().is_some_and(|c| c.converted.is_some()) {
+            // On an in-game course all that lies along the road stays at its
+            // place when a corner is moved.
+            gx_track::keep::follow(before, &mut next);
+        }
         if !before.gaps.is_empty() && next.gaps == before.gaps && next.points != before.points && next.points.len() == before.points.len() && next.start == before.start {
             let anchors = gap_anchors(before);
             if let Some((at, _)) = lap_point_distances(&next) {
@@ -722,6 +789,10 @@ impl LayoutDoc {
                     *end = at[point];
                 }
             }
+        }
+        if self.held && self.gesture.is_none() {
+            self.begin_gesture();
+            self.held_gesture = true;
         }
         let previous = std::mem::replace(&mut self.layout, next);
         if self.gesture.is_none() {
@@ -750,8 +821,8 @@ impl LayoutDoc {
 
     fn bank(layout: &mut Layout, index: usize, bank: f32) -> Result<(), String> {
         finite(&[bank])?;
-        if bank.abs() > gx_track::layout::MAX_BANK {
-            return Err("bank must be within ±720°".into());
+        if bank.abs() > gx_track::layout::MAX_BANK.max(layout.points[index].bank.abs()) {
+            return Err("bank must be within ±7200°".into());
         }
         layout.points[index].bank = bank;
         Ok(())
@@ -771,6 +842,22 @@ impl LayoutDoc {
     pub fn begin_gesture(&mut self) {
         if self.gesture.is_none() {
             self.gesture = Some(self.layout.clone());
+        }
+    }
+
+    /// The pointer is down on some control, or was let go just now. Until
+    /// [`Self::release`] everything edited is one undo step, so a field can
+    /// simply set its value on every frame of a drag.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    /// The pointer is up and its last edits are in. (A gesture somebody
+    /// opened themselves stays theirs to end.)
+    pub fn release(&mut self) {
+        self.held = false;
+        if std::mem::take(&mut self.held_gesture) {
+            self.end_gesture();
         }
     }
 
@@ -829,6 +916,7 @@ impl LayoutDoc {
     }
 
     pub fn end_gesture(&mut self) {
+        self.held_gesture = false;
         if let Some(before) = self.gesture.take()
             && before != self.layout
         {
@@ -843,26 +931,22 @@ impl LayoutDoc {
     /// (a hair's difference where the curve is tight). The new point is
     /// selected. Returns its index and how far the road moved at most.
     pub fn insert_on_curve(&mut self, road: RoadId, after: usize) -> Result<(usize, f32), String> {
+        if self.layout.is_course_road() {
+            return Ok((self.insert_on_course(after, 0.5)?, 0.0));
+        }
         let layout = &self.layout;
         let (points, closed) = layout.road(road).ok_or("no such road")?;
         let n = points.len();
         if after >= n || (!closed && after + 1 == n) {
             return Err("there is no road after this point: it is the road's last end".into());
         }
-        if n >= 512 {
-            return Err("a road holds at most 512 points".into());
-        }
-        let width = match road {
-            RoadId::Free(r) => layout.roads[r].width.unwrap_or(layout.width),
-            RoadId::Lap => layout.width,
-        };
-        let sampled = |points: &[LayoutPoint]| gx_track::layout::road_path(points, closed, layout.spline, width, 4.0).ok_or("the road cannot be measured here");
+        let sampled = |points: &[LayoutPoint]| layout.path_through(road, points, closed, 4.0).ok_or("the road cannot be measured here");
         let path = sampled(points)?;
         let from = path.point_distances[after];
         let to = path.point_distances.get(after + 1).copied().unwrap_or(path.length);
         let middle = (from + to) / 2.0;
         let at = path.samples.iter().min_by(|a, b| (a.distance - middle).abs().total_cmp(&(b.distance - middle).abs())).ok_or("the road cannot be measured here")?;
-        let node = LayoutPoint { x: at.position[0], y: at.position[1], z: at.position[2], bank: at.bank };
+        let node = at.point(points.iter().any(|p| p.width.is_some()));
         let mut next = points.to_vec();
         next.insert(after + 1, node);
         // How far the road moves: each old sample to the nearest new one.
@@ -892,19 +976,17 @@ impl LayoutDoc {
     pub fn node_at_road_distance(&mut self, road: RoadId, along: f32) -> Result<usize, String> {
         let layout = &self.layout;
         let (points, closed) = layout.road(road).ok_or("no such road")?;
-        let width = match road {
-            RoadId::Free(r) => layout.roads[r].width.unwrap_or(layout.width),
-            RoadId::Lap => layout.width,
-        };
-        let path = gx_track::layout::road_path(points, closed, layout.spline, width, 4.0).ok_or("the road cannot be measured here")?;
+        let path = layout.path_of(road, 4.0).ok_or("the road cannot be measured here")?;
         if !(along.is_finite() && (0.0..=path.length).contains(&along)) {
             return Err("that spot is not on the road".into());
         }
         if let Some(at) = path.point_distances.iter().position(|p| (p - along).abs() <= ON_POINT) {
             return Ok(at);
         }
-        if points.len() >= 512 {
-            return Err("a road holds at most 512 points".into());
+        if layout.is_course_road() {
+            let after = path.point_distances.iter().rposition(|p| *p <= along).unwrap_or(0);
+            let (from, to) = (path.point_distances[after], path.point_distances.get(after + 1).copied().unwrap_or(path.length));
+            return self.insert_on_course(after, f64::from((along - from) / (to - from).max(1e-3)));
         }
         // The closed lap's own insert keeps its gaps' ends on their points.
         if road == RoadId::Lap && closed {
@@ -913,7 +995,7 @@ impl LayoutDoc {
         }
         let after = path.point_distances.iter().rposition(|p| *p <= along).unwrap_or(0);
         let at = path.samples.iter().min_by(|a, b| (a.distance - along).abs().total_cmp(&(b.distance - along).abs())).ok_or("the road cannot be measured here")?;
-        let node = LayoutPoint { x: at.position[0], y: at.position[1], z: at.position[2], bank: at.bank };
+        let node = at.point(points.iter().any(|p| p.width.is_some()));
         self.edit(|l| {
             match road {
                 RoadId::Lap => {
@@ -944,7 +1026,7 @@ impl LayoutDoc {
     /// (from the start line).
     pub fn split_at_lap_distance(&mut self, d: f32) -> Result<(usize, Option<RoadId>), String> {
         let layout = &self.layout;
-        let path = gx_track::layout::road_path(&layout.points, !layout.open, layout.spline, layout.width, 4.0).ok_or("the road cannot be measured here")?;
+        let path = layout.path_of(RoadId::Lap, 4.0).ok_or("the road cannot be measured here")?;
         let start = path.point_distances.get(layout.start).copied().unwrap_or(0.0);
         self.split_at_road_distance(RoadId::Lap, (d + start).rem_euclid(path.length.max(1.0)))
     }
@@ -953,8 +1035,15 @@ impl LayoutDoc {
     /// start line) and select it.
     pub fn insert_point(&mut self, after: usize, point: LayoutPoint) -> Result<usize, String> {
         self.check_index(after)?;
-        if self.layout.points.len() >= 512 {
-            return Err("a layout holds at most 512 points".into());
+        if self.layout.is_course_road() {
+            return self.grouped(|doc| {
+                let at = doc.insert_on_course(after, 0.5)?;
+                doc.edit(|l| {
+                    Self::place(l, at, [point.x, point.y, point.z])?;
+                    Self::bank(l, at, point.bank)
+                })?;
+                Ok(at)
+            });
         }
         finite(&[point.x, point.y, point.z, point.bank])?;
         if [point.x, point.y, point.z].iter().any(|v| v.abs() > gx_track::layout::MAX_COORDINATE) {
@@ -971,10 +1060,67 @@ impl LayoutDoc {
         Ok(after + 1)
     }
 
+    /// The course's road with its points as fitted and as they are now, when
+    /// the lap is still the course's own.
+    #[allow(clippy::type_complexity)]
+    fn course_lenses(&self) -> Result<Option<(std::sync::Arc<gx_formats::coli_layout::TrackGraph>, gx_track::refit::Lens, gx_track::refit::Lens)>, String> {
+        let Some(edited) = self.layout.course_lens() else { return Ok(None) };
+        let graph = self.course.clone().ok_or("the course's own road is not loaded")?;
+        let fitted = gx_track::refit::baseline(&graph, &edited).map_err(|e| e.to_string())?;
+        Ok(Some((graph, fitted, edited)))
+    }
+
+    /// A point on the course's own road, `part` of the way (0 to 1) from
+    /// point `after` to the next: the road stays as it is.
+    fn insert_on_course(&mut self, after: usize, part: f64) -> Result<usize, String> {
+        self.check_index(after)?;
+        let (graph, fitted, edited) = self.course_lenses()?.ok_or("this is not a course's own road")?;
+        let from = f64::from(edited.anchors[after]);
+        let to = edited.anchors.get(after + 1).map_or(f64::from(graph.track_length), |&a| f64::from(a));
+        let (_, next, at) = gx_track::refit::insert_point(&graph, &fitted, &edited, from + (to - from) * part).map_err(|e| e.to_string())?;
+        self.edit(|l| {
+            l.set_course_lens(next);
+            Ok(())
+        })?;
+        self.select_point(Some(at));
+        Ok(at)
+    }
+
+    /// The width of the lap road at point `index` (`None`: the road's own).
+    pub fn set_point_width(&mut self, index: usize, width: Option<f32>) -> Result<(), String> {
+        self.check_index(index)?;
+        self.edit(|l| {
+            l.points[index].width = width;
+            l.check().map_err(|e| e.to_string())
+        })
+    }
+
+    /// The width of a course's own road at point `index`.
+    pub fn set_course_width(&mut self, index: usize, width: f32) -> Result<(), String> {
+        self.check_index(index)?;
+        if !(width.is_finite() && width > 0.0 && width <= 1000.0) {
+            return Err("the width must be above 0 and at most 1000".into());
+        }
+        self.edit(|l| {
+            let road = l.course.as_mut().and_then(|c| c.road.as_mut()).ok_or("this is not a course's own road")?;
+            road.widths[index] = width;
+            Ok(())
+        })
+    }
+
     pub fn delete(&mut self, index: usize) -> Result<(), String> {
         self.check_index(index)?;
         if index == self.layout.start {
             return Err("this point is the start line and cannot be deleted".into());
+        }
+        if let Some((graph, fitted, edited)) = self.course_lenses()? {
+            let (_, next) = gx_track::refit::remove_point(&graph, &fitted, &edited, index).map_err(|e| e.to_string())?;
+            self.edit(|l| {
+                l.set_course_lens(next);
+                Ok(())
+            })?;
+            self.point = Some(PointRef::Main(index.saturating_sub(1)));
+            return Ok(());
         }
         let least = if self.layout.open { 2 } else { 3 };
         if self.layout.points.len() <= least {
@@ -1011,7 +1157,7 @@ impl LayoutDoc {
     fn bank_on_road(layout: &mut Layout, road: usize, i: usize, bank: f32) -> Result<(), String> {
         finite(&[bank])?;
         if bank.abs() > gx_track::layout::MAX_BANK {
-            return Err("bank must be within ±720°".into());
+            return Err("bank must be within ±7200°".into());
         }
         layout.roads[road].points[i].bank = bank;
         Ok(())
@@ -1082,7 +1228,7 @@ impl LayoutDoc {
                         return Err(format!("coordinates are limited to ±{}", gx_track::layout::MAX_COORDINATE));
                     }
                     if p.bank.abs() > gx_track::layout::MAX_BANK {
-                        return Err("bank must be within ±720°".into());
+                        return Err("bank must be within ±7200°".into());
                     }
                 }
                 let start = self.layout.start;
@@ -1111,6 +1257,15 @@ impl LayoutDoc {
         })?;
         self.clamp_selection();
         Ok(())
+    }
+
+    /// The width of free road `road` at its point `i` (`None`: the whole road's).
+    pub fn set_road_point_width(&mut self, road: usize, i: usize, width: Option<f32>) -> Result<(), String> {
+        self.check_road_point(road, i)?;
+        self.edit(|l| {
+            l.roads[road].points[i].width = width;
+            l.check().map_err(|e| e.to_string())
+        })
     }
 
     pub fn set_road_bank(&mut self, road: RoadId, i: usize, bank: f32) -> Result<(), String> {
@@ -1385,15 +1540,12 @@ impl LayoutDoc {
     /// Returns the new point's index.
     fn insert_at_lap_distance(&mut self, d: f32) -> Result<usize, String> {
         let layout = &self.layout;
-        if layout.points.len() >= 512 {
-            return Err("a road holds at most 512 points".into());
-        }
-        let path = gx_track::layout::road_path(&layout.points, true, layout.spline, layout.width, 4.0).ok_or("the road cannot be measured here")?;
+        let path = layout.path_of(RoadId::Lap, 4.0).ok_or("the road cannot be measured here")?;
         // Along the road from its first point, where lap distance `d` is.
         let along = (d + path.point_distances[layout.start]).rem_euclid(path.length);
         let after = path.point_distances.iter().rposition(|p| *p <= along).unwrap_or(0);
         let at = path.samples.iter().min_by(|a, b| (a.distance - along).abs().total_cmp(&(b.distance - along).abs())).ok_or("the road cannot be measured here")?;
-        let node = LayoutPoint { x: at.position[0], y: at.position[1], z: at.position[2], bank: at.bank };
+        let node = at.point(layout.points.iter().any(|p| p.width.is_some()));
         let anchored = gap_anchors(layout);
         self.edit(|l| {
             l.points.insert(after + 1, node);
@@ -1530,6 +1682,59 @@ impl LayoutDoc {
 
     /// Jump plates before the gaps of an incomplete track (see
     /// [`Layout::drivable`]).
+    /// The lap distance of point `i` of the lap road (from the start line,
+    /// negative before it on an open one).
+    pub fn lap_distance_of(&self, i: usize) -> Option<f32> {
+        let layout = &self.layout;
+        if !layout.open {
+            return lap_point_distances(layout)?.0.get(i).copied();
+        }
+        let (from_first, _) = measure(&layout.points, false, layout.spline)?;
+        Some((from_first.get(i)? - from_first.get(layout.start)?) as f32)
+    }
+
+    /// Where the race ends: a goal on the lap road, the end of free road
+    /// `road`, or neither (the start line).
+    pub fn set_goal(&mut self, goal: Option<gx_track::goal::Goal>, road: Option<usize>) -> Result<(), String> {
+        if road.is_some_and(|r| self.layout.roads.get(r).is_none_or(|road| road.closed)) {
+            return Err("the goal goes at the end of a road that has ends".into());
+        }
+        if road.is_some_and(|r| self.layout.roads[r].ground) {
+            return Err("the game does not follow solid ground: a road to the goal is a plain one".into());
+        }
+        if road.is_some() && self.layout.open {
+            return Err("the road to the goal leaves a closed lap: close the lap road first".into());
+        }
+        self.edit(|l| {
+            l.goal = goal;
+            for (r, free) in l.roads.iter_mut().enumerate() {
+                free.goal = Some(r) == road;
+            }
+            Ok(())
+        })
+    }
+
+    /// Make point `node` of the lap road the start line ([`Layout::start_at`]).
+    pub fn start_at(&mut self, node: usize) -> Result<Vec<String>, String> {
+        let mut notes = Vec::new();
+        self.edit(|l| {
+            notes = l.start_at(node)?;
+            Ok(())
+        })?;
+        self.select_point(Some(self.layout.start));
+        Ok(notes)
+    }
+
+    /// [`Self::start_at`] a place of the closed lap: a node is put there.
+    pub fn start_at_lap_distance(&mut self, d: f32) -> Result<Vec<String>, String> {
+        self.grouped(|doc| {
+            let path = doc.layout.path_of(RoadId::Lap, 4.0).ok_or("the road cannot be measured here")?;
+            let start = path.point_distances.get(doc.layout.start).copied().unwrap_or(0.0);
+            let node = doc.node_at_road_distance(RoadId::Lap, (d + start).rem_euclid(path.length.max(1.0)))?;
+            doc.start_at(node)
+        })
+    }
+
     pub fn set_jump_at_ends(&mut self, on: bool) -> Result<(), String> {
         self.edit(|l| {
             l.jump_at_ends = on;
@@ -1543,6 +1748,47 @@ impl LayoutDoc {
         }
         self.edit(|l| {
             l.roads[road].hidden = hidden;
+            Ok(())
+        })
+    }
+
+    /// Lay free road `road` as solid ground, or not.
+    pub fn set_road_ground(&mut self, road: usize, ground: bool) -> Result<(), String> {
+        let own = self.layout.roads.get(road).ok_or("no such road")?;
+        if ground && own.goal {
+            return Err("the goal is at the end of this road, and the game does not follow solid ground: put the goal elsewhere first".into());
+        }
+        if ground && own.items.sections.iter().any(|s| !s.hidden) {
+            return Err("solid ground cannot be a tube: take the tube off this road first".into());
+        }
+        self.edit(|l| {
+            l.roads[road].ground = ground;
+            // (Only solid ground can move.)
+            l.roads[road].motion = l.roads[road].motion.filter(|_| ground);
+            Ok(())
+        })
+    }
+
+    /// How solid ground `road` moves (`None`: it lies still).
+    pub fn set_road_motion(&mut self, road: usize, motion: Option<gx_track::motion::Motion>) -> Result<(), String> {
+        let own = self.layout.roads.get(road).ok_or("no such road")?;
+        if motion.is_some() && !own.ground {
+            return Err("only a road laid as solid ground can move".into());
+        }
+        self.edit(|l| {
+            l.roads[road].motion = motion;
+            Ok(())
+        })
+    }
+
+    /// Lay branch `k` as solid ground, or not.
+    pub fn set_branch_ground(&mut self, k: usize, ground: bool) -> Result<(), String> {
+        let own = self.layout.branches.get(k).ok_or("no such branch")?;
+        if ground && own.sections.iter().any(|s| !s.hidden) {
+            return Err("solid ground cannot be a tube: take the tube off this branch first".into());
+        }
+        self.edit(|l| {
+            l.branches[k].ground = ground;
             Ok(())
         })
     }
@@ -1581,6 +1827,9 @@ impl LayoutDoc {
     }
 
     pub fn set_spline(&mut self, spline: SplineKind) -> Result<(), String> {
+        if self.layout.fine && spline != SplineKind::Cubic {
+            return Err("this road follows an in-game course's: its points are fitted for the cubic curve".into());
+        }
         self.edit(|l| {
             l.spline = spline;
             Ok(())
@@ -1595,39 +1844,18 @@ impl LayoutDoc {
         })
     }
 
-    /// Update the track's editable AI racing line settings inside a live drag/slider gesture.
-    pub fn set_ai_line_live(&mut self, ai_line: gx_track::ai_line::AiLineSettings) -> Result<(), String> {
-        self.begin_gesture();
-        self.edit(|l| {
-            l.ai_line = ai_line;
-            Ok(())
-        })
-    }
-
     /// Replace each object in `updates` using its own `(ObjectId, pos, yaw)` payload (one undo step).
     pub fn edit_objects_by_id(
         &mut self,
         updates: &[(crate::objects::ObjectId, [f32; 3], f32)],
         mut f: impl FnMut(&mut [f32; 3], &mut f32, &mut f32, [f32; 3], f32),
     ) -> Result<(), String> {
-        use crate::objects::ObjectId;
         if updates.is_empty() {
             return Ok(());
         }
         self.edit(|l| {
             for &(id, np, ny) in updates {
-                match id {
-                    ObjectId::Retail(k) => {
-                        if let Some(m) = l.retail_scenery.get_mut(k) {
-                            f(&mut m.position, &mut m.yaw, &mut m.scale, np, ny);
-                        }
-                    }
-                    ObjectId::Glb(k) => {
-                        if let Some(s) = l.scenery.get_mut(k) {
-                            f(&mut s.position, &mut s.yaw, &mut s.scale, np, ny);
-                        }
-                    }
-                }
+                objects::change_place(l, id, |m| f(m.position, m.yaw, m.scale, np, ny));
             }
             Ok(())
         })
@@ -1635,25 +1863,13 @@ impl LayoutDoc {
 
     /// Update vertical pitch (degrees) for each `(ObjectId, new_pitch)` in one undo step.
     pub fn edit_objects_pitch(&mut self, updates: &[(crate::objects::ObjectId, f32)]) -> Result<(), String> {
-        use crate::objects::ObjectId;
         if updates.is_empty() {
             return Ok(());
         }
         self.edit(|l| {
             for &(id, np) in updates {
                 let p = (np + 180.0).rem_euclid(360.0) - 180.0;
-                match id {
-                    ObjectId::Retail(k) => {
-                        if let Some(m) = l.retail_scenery.get_mut(k) {
-                            m.pitch = p;
-                        }
-                    }
-                    ObjectId::Glb(k) => {
-                        if let Some(s) = l.scenery.get_mut(k) {
-                            s.pitch = p;
-                        }
-                    }
-                }
+                objects::change_place(l, id, |m| *m.pitch = p);
             }
             Ok(())
         })
@@ -1667,26 +1883,16 @@ impl LayoutDoc {
         })
     }
 
-    /// Update the track's venue atmosphere inside a live slider/color-picker gesture.
-    pub fn set_atmosphere_live(&mut self, atmosphere: gx_track::atmosphere::VenueAtmosphere) -> Result<(), String> {
-        self.begin_gesture();
+    /// Update the sky and the Studio settings together (one undo step).
+    pub fn set_world(&mut self, atmosphere: gx_track::atmosphere::VenueAtmosphere, studio: gx_track::stage_studio::StageStudio) -> Result<(), String> {
         self.edit(|l| {
-            l.atmosphere = atmosphere;
+            (l.atmosphere, l.studio) = (atmosphere, studio);
             Ok(())
         })
     }
 
-    /// Update the track's Stage Studio configuration (one undo step).
+    /// Update the track's Studio settings (one undo step).
     pub fn set_studio(&mut self, studio: gx_track::stage_studio::StageStudio) -> Result<(), String> {
-        self.edit(|l| {
-            l.studio = studio;
-            Ok(())
-        })
-    }
-
-    /// Update Stage Studio inside a live drag/slider gesture.
-    pub fn set_studio_live(&mut self, studio: gx_track::stage_studio::StageStudio) -> Result<(), String> {
-        self.begin_gesture();
         self.edit(|l| {
             l.studio = studio;
             Ok(())
@@ -1695,25 +1901,13 @@ impl LayoutDoc {
 
     /// Update `roll` (degrees) on one or more placed objects.
     pub fn edit_objects_roll(&mut self, updates: &[(crate::objects::ObjectId, f32)]) -> Result<(), String> {
-        use crate::objects::ObjectId;
         if updates.is_empty() {
             return Ok(());
         }
         self.edit(|l| {
             for &(id, nr) in updates {
                 let r = (nr + 180.0).rem_euclid(360.0) - 180.0;
-                match id {
-                    ObjectId::Retail(k) => {
-                        if let Some(m) = l.retail_scenery.get_mut(k) {
-                            m.roll = r;
-                        }
-                    }
-                    ObjectId::Glb(k) => {
-                        if let Some(s) = l.scenery.get_mut(k) {
-                            s.roll = r;
-                        }
-                    }
-                }
+                objects::change_place(l, id, |m| *m.roll = r);
             }
             Ok(())
         })
@@ -1721,24 +1915,12 @@ impl LayoutDoc {
 
     /// Update non-uniform `scale_xyz` on one or more placed objects.
     pub fn edit_objects_scale_xyz(&mut self, updates: &[(crate::objects::ObjectId, Option<[f32; 3]>)]) -> Result<(), String> {
-        use crate::objects::ObjectId;
         if updates.is_empty() {
             return Ok(());
         }
         self.edit(|l| {
             for &(id, sxyz) in updates {
-                match id {
-                    ObjectId::Retail(k) => {
-                        if let Some(m) = l.retail_scenery.get_mut(k) {
-                            m.scale_xyz = sxyz;
-                        }
-                    }
-                    ObjectId::Glb(k) => {
-                        if let Some(s) = l.scenery.get_mut(k) {
-                            s.scale_xyz = sxyz;
-                        }
-                    }
-                }
+                objects::change_place(l, id, |m| *m.scale_xyz = sxyz);
             }
             Ok(())
         })
@@ -1764,6 +1946,7 @@ impl LayoutDoc {
     }
 
     /// Add `design` to the track's designs.
+    #[cfg(test)]
     pub fn add_design(&mut self, design: gx_track::layout::Design) -> Result<(), String> {
         self.edit_assets(|l| l.designs.push(design))
     }
@@ -1813,9 +1996,37 @@ impl LayoutDoc {
     /// earlier use is refused.
     pub fn add_design_use(&mut self, used: gx_track::layout::DesignUse) -> Result<(), String> {
         if self.layout.design_uses.iter().any(|u| !u.hidden && u.from < used.to && used.from < u.to) {
-            return Err("another design is already drawn on part of that stretch: take it off first (Covers)".into());
+            return Err("another look is already drawn on part of that stretch".into());
         }
         self.edit_assets(|l| l.design_uses.push(used))
+    }
+
+    /// Draw the lap road from `from` to `to` with `design` (`None`: as the
+    /// plain road) in place of what it is drawn with there: one step. A
+    /// design with the same parts as one the track has is that one; another
+    /// gets a name of its own. The designs named in `spare` go when nothing
+    /// is drawn with them any more. Returns the design's name.
+    pub fn draw_stretch(&mut self, design: Option<gx_track::layout::Design>, from: f32, to: f32, spare: &[String]) -> Result<Option<String>, String> {
+        if !(from.is_finite() && to.is_finite()) || from < 0.0 || to - from < 4.0 {
+            return Err("a look needs at least 4 units of road, from the start line on".into());
+        }
+        let mut name = None;
+        self.edit_assets(|l| {
+            l.clear_road_look(from, to);
+            let uses = &l.design_uses;
+            l.designs.retain(|d| !spare.contains(&d.name) || uses.iter().any(|u| u.design == d.name));
+            if let Some(mut design) = design {
+                let known = l.designs.iter().find(|d| d.parts == design.parts).map(|d| d.name.clone());
+                let used = known.clone().unwrap_or_else(|| free_design_name(&l.designs, &design.name));
+                if known.is_none() {
+                    design.name = used.clone();
+                    l.designs.push(design);
+                }
+                l.design_uses.push(gx_track::layout::DesignUse { design: used.clone(), from, to, adjust: None, hidden: false });
+                name = Some(used);
+            }
+        })?;
+        Ok(name)
     }
 
     /// Take design use `index` off the road.
@@ -1884,13 +2095,13 @@ impl LayoutDoc {
         let mut used = self.layout.design_uses.get(index).cloned().ok_or("there is no such use")?;
         change(&mut used);
         if !(used.from.is_finite() && used.to.is_finite()) || used.to - used.from < 4.0 || used.from < 0.0 {
-            return Err("a design needs at least 4 units of road, from the start line on".into());
+            return Err("a look needs at least 4 units of road, from the start line on".into());
         }
         if !self.layout.designs.iter().any(|d| d.name == used.design) {
             return Err(format!("there is no design {:?}", used.design));
         }
         if self.layout.design_uses.iter().enumerate().any(|(i, u)| i != index && !u.hidden && u.from < used.to && used.from < u.to) {
-            return Err("another design is already drawn on part of that stretch".into());
+            return Err("another look is already drawn on part of that stretch".into());
         }
         self.edit_assets(|l| l.design_uses[index] = used)
     }
@@ -1951,6 +2162,18 @@ impl LayoutDoc {
         self.edit_assets(|l| l.retail_scenery[k] = item)
     }
 
+    /// Give several of the game's models their behaviour, as one step.
+    pub fn set_behaviors(&mut self, changes: Vec<(usize, gx_track::stage_studio::ObjectBehavior)>) -> Result<(), String> {
+        if changes.iter().any(|&(k, _)| k >= self.layout.retail_scenery.len()) {
+            return Err("an object to change no longer exists".into());
+        }
+        self.edit_assets(|l| {
+            for (k, behavior) in changes {
+                l.retail_scenery[k].behavior = behavior;
+            }
+        })
+    }
+
     /// Place `asset` at `position` (yaw 0, scale 1); returns its id.
     pub fn add_object(&mut self, asset: &Asset, position: [f32; 3]) -> Result<ObjectId, String> {
         match asset {
@@ -1974,6 +2197,12 @@ impl LayoutDoc {
         }
         let mut out = Vec::new();
         self.edit_assets(|l| {
+            // (A course's own object stays in the course, hidden.)
+            for &id in ids {
+                if let ObjectId::Course(k) = id {
+                    l.change_course_object(k, |place| place.hidden = true);
+                }
+            }
             // Remove every replaced entry (highest index first), then append.
             let mut retail: Vec<usize> = ids.iter().filter_map(|id| if let ObjectId::Retail(k) = id { Some(*k) } else { None }).collect();
             let mut glb: Vec<usize> = ids.iter().filter_map(|id| if let ObjectId::Glb(k) = id { Some(*k) } else { None }).collect();
@@ -2002,12 +2231,18 @@ impl LayoutDoc {
         })?;
         Ok(out)
     }
-    /// Remove every object in `ids` (one undo step).
+    /// Remove every object in `ids` (one undo step). One of the in-game
+    /// course's own is hidden: it can be shown or put back again.
     pub fn remove_objects(&mut self, ids: &[ObjectId]) -> Result<(), String> {
         if ids.iter().any(|&id| objects::object_asset(&self.layout, id).is_none()) {
             return Err("an object to remove no longer exists".into());
         }
         self.edit_assets(|l| {
+            for &id in ids {
+                if let ObjectId::Course(k) = id {
+                    l.change_course_object(k, |place| place.hidden = true);
+                }
+            }
             let mut retail: Vec<usize> = ids.iter().filter_map(|id| if let ObjectId::Retail(k) = id { Some(*k) } else { None }).collect();
             let mut glb: Vec<usize> = ids.iter().filter_map(|id| if let ObjectId::Glb(k) = id { Some(*k) } else { None }).collect();
             retail.sort_unstable();
@@ -2047,10 +2282,22 @@ impl LayoutDoc {
                         l.scenery.push(copy);
                         out.push(ObjectId::Glb(l.scenery.len() - 1));
                     }
+                    ObjectId::Course(k) => {
+                        let Some(mut copy) = objects::course_model(l, k) else { continue };
+                        (0..3).for_each(|a| copy.position[a] += offset[a]);
+                        l.retail_scenery.push(copy);
+                        out.push(ObjectId::Retail(l.retail_scenery.len() - 1));
+                    }
                 }
             }
         })?;
         Ok(out)
+    }
+
+    /// Have the course's own objects among `ids` as the course has them.
+    pub fn put_back_objects(&mut self, ids: &[ObjectId]) -> Result<(), String> {
+        let slots: Vec<usize> = ids.iter().filter_map(|id| if let ObjectId::Course(k) = id { Some(*k) } else { None }).collect();
+        self.edit_assets(|l| l.put_back_course_objects(&slots))
     }
 
     /// Change objects in place: `change(position, yaw, scale)` for each.
@@ -2060,16 +2307,7 @@ impl LayoutDoc {
         }
         self.edit_assets(|l| {
             for &id in ids {
-                match id {
-                    ObjectId::Retail(k) => {
-                        let m = &mut l.retail_scenery[k];
-                        change(&mut m.position, &mut m.yaw, &mut m.scale);
-                    }
-                    ObjectId::Glb(k) => {
-                        let m = &mut l.scenery[k];
-                        change(&mut m.position, &mut m.yaw, &mut m.scale);
-                    }
-                }
+                objects::change_place(l, id, |m| change(m.position, m.yaw, m.scale));
             }
         })
     }
@@ -2078,10 +2316,10 @@ impl LayoutDoc {
     pub fn set_objects_hidden(&mut self, ids: &[ObjectId], hidden: bool) -> Result<(), String> {
         self.edit_assets(|l| {
             for &id in ids {
-                if let ObjectId::Retail(k) = id
-                    && let Some(m) = l.retail_scenery.get_mut(k)
-                {
-                    m.hidden = hidden;
+                match id {
+                    ObjectId::Retail(k) => l.retail_scenery.get_mut(k).into_iter().for_each(|m| m.hidden = hidden),
+                    ObjectId::Course(k) => drop(l.change_course_object(k, |place| place.hidden = hidden)),
+                    ObjectId::Glb(_) => {}
                 }
             }
         })
@@ -2095,20 +2333,24 @@ impl LayoutDoc {
         self.begin_gesture();
         let result = self.edit_assets(|l| {
             for &id in ids {
-                let (position, yaw) = match id {
-                    ObjectId::Retail(k) => {
-                        let m = &mut l.retail_scenery[k];
-                        (&mut m.position, &mut m.yaw)
-                    }
-                    ObjectId::Glb(k) => {
-                        let m = &mut l.scenery[k];
-                        (&mut m.position, &mut m.yaw)
-                    }
-                };
-                for axis in 0..3 {
-                    position[axis] += delta[axis];
-                }
-                *yaw += turn;
+                objects::change_place(l, id, |m| {
+                    (0..3).for_each(|axis| m.position[axis] += delta[axis]);
+                    [*m.pitch, *m.yaw, *m.roll] = objects::turned([*m.pitch, *m.yaw, *m.roll], [0.0, 1.0, 0.0], turn);
+                });
+            }
+        });
+        self.close_refused_nudge(opened, &result);
+        result
+    }
+
+    /// Turn each object `degrees` about the world's `axis` through its own
+    /// place ([`objects::turned`]), inside a gesture.
+    pub fn turn_objects(&mut self, ids: &[ObjectId], axis: [f32; 3], degrees: f32) -> Result<(), String> {
+        let opened = self.gesture.is_none();
+        self.begin_gesture();
+        let result = self.edit_assets(|l| {
+            for &id in ids {
+                objects::change_place(l, id, |m| [*m.pitch, *m.yaw, *m.roll] = objects::turned([*m.pitch, *m.yaw, *m.roll], axis, degrees));
             }
         });
         self.close_refused_nudge(opened, &result);
@@ -2156,7 +2398,7 @@ impl LayoutDoc {
     pub fn nudge_route_point(&mut self, k: usize, i: usize, delta: [f32; 3], bank: f32) -> Result<(), String> {
         let p = self.route_point_of(k, i)?;
         let mut branch = self.layout.branches[k].clone();
-        branch.points[i] = RoutePoint { x: p.x + delta[0], y: p.y + delta[1], z: p.z + delta[2], bank: p.bank + bank };
+        branch.points[i] = RoutePoint { x: p.x + delta[0], y: p.y + delta[1], z: p.z + delta[2], bank: p.bank + bank, width: p.width };
         let opened = self.gesture.is_none();
         self.begin_gesture();
         let result = self.set_branch(k, branch);
@@ -2170,7 +2412,8 @@ impl LayoutDoc {
             l.effects.dash.push(plate);
             Ok(())
         });
-        let k = self.layout.effects.dash.len() - 1;
+        // (A road that cannot carry one refused it.)
+        let Some(k) = self.layout.effects.dash.len().checked_sub(1) else { return 0 };
         self.select_effect(Some(EffectRef::Dash(k)));
         k
     }
@@ -2211,7 +2454,8 @@ impl LayoutDoc {
             l.effects.recover.push(strip);
             Ok(())
         });
-        let k = self.layout.effects.recover.len() - 1;
+        // (A road that cannot carry one refused it.)
+        let Some(k) = self.layout.effects.recover.len().checked_sub(1) else { return 0 };
         self.select_effect(Some(EffectRef::Recover(k)));
         k
     }
@@ -2250,11 +2494,8 @@ impl LayoutDoc {
     /// into the lap or 600 past the previous section's exit transition, as
     /// raced in rung 4d. Ordering and fit are the preview's to report.
     pub fn add_section(&mut self) -> Result<usize, String> {
-        if self.layout.sections.len() >= MAX_SECTIONS {
-            return Err(format!("a lap holds at most {MAX_SECTIONS} tube sections"));
-        }
         let from = self.layout.sections.last().map_or(1500.0, |s| s.to + 2.0 * s.ramp() + 600.0);
-        let section = ShapeSection { from, to: from + 1700.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false };
+        let section = ShapeSection { from, to: from + 1700.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() };
         self.edit(|l| {
             l.sections.push(section);
             Ok(())
@@ -2288,12 +2529,9 @@ impl LayoutDoc {
     /// A 1700-long `shape` section with 150 ramps starting at lap
     /// `distance`, kept in lap order and selected.
     pub fn add_section_at(&mut self, distance: f32, shape: Shape) -> Result<usize, String> {
-        if self.layout.sections.len() >= MAX_SECTIONS {
-            return Err(format!("a lap holds at most {MAX_SECTIONS} tube sections"));
-        }
         finite(&[distance])?;
         let transition = if matches!(shape, Shape::Tunnel { .. }) { 0.0 } else { 150.0 };
-        let section = ShapeSection { from: distance, to: distance + 1700.0, shape, transition, hidden: false };
+        let section = ShapeSection { from: distance, to: distance + 1700.0, shape, transition, hidden: false, sizes: Vec::new() };
         let k = self.layout.sections.partition_point(|s| s.from < distance);
         self.edit(|l| {
             l.sections.insert(k, section);
@@ -2353,9 +2591,6 @@ impl LayoutDoc {
     /// the line), kept in lap order and selected. Overlaps, tubes and the lap
     /// end are the preview's and the timeline's to report.
     pub fn add_rail_at(&mut self, distance: f32, rails: Rails) -> Result<usize, String> {
-        if self.layout.rails.len() >= MAX_RAIL_SECTIONS {
-            return Err(format!("a lap holds at most {MAX_RAIL_SECTIONS} rail stretches"));
-        }
         let from = distance.max(MIN_SECTION / 2.0);
         let stretch = RailSection { from, to: from + 300.0, rails, hidden: false };
         Self::check_rail(&stretch)?;
@@ -2427,14 +2662,14 @@ impl LayoutDoc {
     }
 
     /// A new branch over `distance..distance + 600` (moved to fit the lap):
-    /// route B leaves to the right of the road, swings 260 units out through
-    /// four points level with the road, and rejoins. Built from the road
+    /// route B leaves the road, swings out through four points level with it,
+    /// and rejoins: 260 units to the right, or where another branch is there
+    /// already to the left, or further out. Built from the road
     /// alone, so it stays valid whatever the layout's other branches do.
     /// Where it overlaps a tube, rail stretch or profile the timeline flags
     /// it; nothing here checks that.
     pub fn default_branch(&self, distance: f32) -> Result<Branch, String> {
         const LENGTH: f32 = 600.0;
-        const SWING: f32 = 260.0;
         let mut plain = self.layout.clone();
         plain.branches.clear();
         let track = plain.track().map_err(|e| e.to_string())?;
@@ -2445,31 +2680,38 @@ impl LayoutDoc {
         }
         let from = if distance.is_finite() { distance } else { 0.0 }.clamp(50.0, lap - LENGTH - 50.0);
         let at = |d: f32| samples.iter().min_by(|a, b| (a.distance - d).abs().total_cmp(&(b.distance - d).abs()));
-        let points = [(0.2, 0.55), (0.4, 1.0), (0.6, 1.0), (0.8, 0.55)]
-            .into_iter()
-            .map(|(f, out)| {
-                let s = at(from + LENGTH * f).ok_or("no road")?;
-                let r = SWING * out;
-                Ok(RoutePoint { x: s.centre[0] + s.right[0] * r, y: s.centre[1] + s.right[1] * r, z: s.centre[2] + s.right[2] * r, bank: 0.0 })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Branch { from, to: from + LENGTH, points, width: None, hidden: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() })
+        let laid = |swing: f32| {
+            [(0.2, 0.55), (0.4, 1.0), (0.6, 1.0), (0.8, 0.55)]
+                .into_iter()
+                .map(|(f, out)| {
+                    let s = at(from + LENGTH * f).ok_or("no road")?;
+                    let r = swing * out;
+                    Ok(RoutePoint { x: s.centre[0] + s.right[0] * r, y: s.centre[1] + s.right[1] * r, z: s.centre[2] + s.right[2] * r, bank: 0.0, width: None })
+                })
+                .collect::<Result<Vec<_>, String>>()
+        };
+        let beside: Vec<&RoutePoint> = self.layout.branches.iter().filter(|b| !b.hidden && b.from < from + LENGTH && from < b.to).flat_map(|b| &b.points).collect();
+        let room = self.layout.width * 1.5;
+        let free = |points: &[RoutePoint]| points[1..3].iter().all(|p| beside.iter().all(|q| (p.x - q.x).hypot(p.z - q.z).max((p.y - q.y).abs() * 2.0) > room));
+        let mut points = laid(260.0)?;
+        for swing in (1..=8).flat_map(|k| [260.0 * k as f32, -260.0 * k as f32]) {
+            let there = laid(swing)?;
+            if free(&there) {
+                points = there;
+                break;
+            }
+        }
+        Ok(Branch { from, to: from + LENGTH, points, width: None, hidden: false, ground: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() })
     }
 
     /// Add a default branch at `distance`, kept in lap order and selected.
     pub fn add_branch_at(&mut self, distance: f32) -> Result<usize, String> {
-        if self.layout.branches.len() >= MAX_BRANCHES {
-            return Err(format!("a lap holds at most {MAX_BRANCHES} branches"));
-        }
         let branch = self.default_branch(distance)?;
         self.add_branch(branch)
     }
 
     /// Add `branch` in lap order and select it (one undo step).
     pub fn add_branch(&mut self, branch: Branch) -> Result<usize, String> {
-        if self.layout.branches.len() >= MAX_BRANCHES {
-            return Err(format!("a lap holds at most {MAX_BRANCHES} branches"));
-        }
         Self::check_branch(&branch)?;
         let k = self.layout.branches.partition_point(|b| b.from < branch.from);
         self.edit(|l| {
@@ -2485,8 +2727,8 @@ impl LayoutDoc {
         if branch.to <= branch.from {
             return Err("a branch must end after it starts".into());
         }
-        if branch.points.is_empty() || branch.points.len() > 64 {
-            return Err("route B needs 1 to 64 points".into());
+        if branch.points.is_empty() {
+            return Err("route B needs a point".into());
         }
         for p in &branch.points {
             finite(&[p.x, p.y, p.z, p.bank])?;
@@ -2494,7 +2736,7 @@ impl LayoutDoc {
                 return Err(format!("coordinates are limited to ±{}", gx_track::layout::MAX_COORDINATE));
             }
             if p.bank.abs() > gx_track::layout::MAX_BANK {
-                return Err("bank must be within ±720°".into());
+                return Err("bank must be within ±7200°".into());
             }
         }
         if let Some(width) = branch.width
@@ -2505,9 +2747,9 @@ impl LayoutDoc {
         Ok(())
     }
 
-    /// Replace branch `k`. Checked here: finite values, from < to, 1 to 64
-    /// points, width and bank ranges; the length (at least 400),
-    /// clear road and one branch per stretch are the timeline's flags and
+    /// Replace branch `k`. Checked here: finite values, from < to, a
+    /// point, width and bank ranges; the length and flat road where it
+    /// parts are the timeline's flags and
     /// the generator's.
     pub fn set_branch(&mut self, k: usize, branch: Branch) -> Result<(), String> {
         if k >= self.layout.branches.len() {
@@ -2534,7 +2776,7 @@ impl LayoutDoc {
     pub fn set_route_point(&mut self, k: usize, i: usize, position: [f32; 3]) -> Result<(), String> {
         let p = self.route_point_of(k, i)?;
         let mut branch = self.layout.branches[k].clone();
-        branch.points[i] = RoutePoint { x: position[0], y: position[1], z: position[2], bank: p.bank };
+        branch.points[i] = RoutePoint { x: position[0], y: position[1], z: position[2], ..p };
         self.set_branch(k, branch)
     }
 
@@ -2575,12 +2817,12 @@ impl LayoutDoc {
     pub fn insert_route_point(&mut self, k: usize, i: usize) -> Result<usize, String> {
         let p = self.route_point_of(k, i)?;
         let points = &self.layout.branches[k].points;
-        let mid = |a: RoutePoint, b: RoutePoint| RoutePoint { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: (a.z + b.z) / 2.0, bank: (a.bank + b.bank) / 2.0 };
+        let mid = |a: RoutePoint, b: RoutePoint| RoutePoint { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: (a.z + b.z) / 2.0, bank: (a.bank + b.bank) / 2.0, width: None };
         let new = match points.get(i + 1) {
             Some(&next) => mid(p, next),
             None if i > 0 => {
                 let q = points[i - 1];
-                RoutePoint { x: p.x + (p.x - q.x) / 2.0, y: p.y + (p.y - q.y) / 2.0, z: p.z + (p.z - q.z) / 2.0, bank: p.bank }
+                RoutePoint { x: p.x + (p.x - q.x) / 2.0, y: p.y + (p.y - q.y) / 2.0, z: p.z + (p.z - q.z) / 2.0, bank: p.bank, width: None }
             }
             None => RoutePoint { z: p.z - 100.0, ..p },
         };
@@ -2624,7 +2866,7 @@ impl LayoutDoc {
         if section.shape.radius().is_none() {
             return Err("a tube section is a pipe or a cylinder".into());
         }
-        section.shape.check().map_err(|e| e.to_string())?;
+        section.check().map_err(|e| e.to_string())?;
         self.edit(|l| {
             l.sections[k] = section;
             Ok(())
@@ -2717,7 +2959,7 @@ mod tests {
         assert!(d.add_branch(bad).is_err());
         // A point inserted at index 1 is selected; one undo step removes it.
         let depth = d.history().len();
-        let p = RoutePoint { x: 5.0, y: 600.0, z: -5.0, bank: 0.0 };
+        let p = RoutePoint { x: 5.0, y: 600.0, z: -5.0, bank: 0.0, width: None };
         assert_eq!(d.add_route_point(0, 1, p), Ok(1));
         assert_eq!((d.layout.branches[0].points[1], d.route_point()), (p, Some((0, 1))));
         assert_eq!(d.history().len(), depth + 1);
@@ -2916,7 +3158,7 @@ mod tests {
         // One undo step; the last end of an open road has nothing after it.
         assert!(d.undo());
         assert_eq!(d.layout.points, before);
-        let road = d.add_road(vec![LayoutPoint { x: 3000.0, y: 0.0, z: 0.0, bank: 0.0 }, LayoutPoint { x: 3400.0, y: 0.0, z: 100.0, bank: 10.0 }]).unwrap();
+        let road = d.add_road(vec![LayoutPoint { x: 3000.0, y: 0.0, z: 0.0, bank: 0.0, width: None, pitch: None, turn: None }, LayoutPoint { x: 3400.0, y: 0.0, z: 100.0, bank: 10.0, width: None, pitch: None, turn: None }]).unwrap();
         assert!(d.insert_on_curve(RoadId::Free(road), 1).is_err());
         let (index, _) = d.insert_on_curve(RoadId::Free(road), 0).unwrap();
         assert_eq!((index, d.layout.roads[road].points.len(), d.road_point()), (1, 3, Some((road, 1))));
@@ -2956,7 +3198,7 @@ mod tests {
         assert_eq!(describe(&before, &d.layout), "added a road profile");
         assert!(d.set_profile(0, ProfileSection { kind: ProfileKind::Valley, ..bowl }).is_ok());
         assert_eq!(d.layout.profiles[0].kind, ProfileKind::Valley);
-        assert!(d.set_profile(0, ProfileSection { height: 61.0, ..bowl }).is_err());
+        assert!(d.set_profile(0, ProfileSection { height: 251.0, ..bowl }).is_err());
         assert!(d.set_profile(0, ProfileSection { to: 700.0, ..bowl }).is_err());
         assert!(d.set_profile(1, bowl).is_err());
         assert!(d.layout.track().unwrap().profile_sections().len() == 1, "the preview builds it");
@@ -2994,10 +3236,10 @@ mod tests {
         assert!(d.set_branch(1, b.clone()).is_err());
         assert!(d.set_route_point(0, 9, [0.0; 3]).is_err());
         assert!(d.set_route_point(0, 0, [f32::INFINITY, 0.0, 0.0]).is_err());
-        assert!(d.set_route_bank(0, 0, 900.0).is_err());
+        assert!(d.set_route_bank(0, 0, 7201.0).is_err());
         d.set_route_point(0, 2, [1.0, 2.0, 3.0]).unwrap();
         d.set_route_bank(0, 2, 15.0).unwrap();
-        assert_eq!(d.layout.branches[0].points[2], RoutePoint { x: 1.0, y: 2.0, z: 3.0, bank: 15.0 });
+        assert_eq!(d.layout.branches[0].points[2], RoutePoint { x: 1.0, y: 2.0, z: 3.0, bank: 15.0, width: None });
         // A point is inserted halfway and selected, and at least one stays.
         let n = d.insert_route_point(0, 0).unwrap();
         assert_eq!((n, d.route_point(), d.layout.branches[0].points.len()), (1, Some((0, 1)), 5));
@@ -3031,19 +3273,33 @@ mod tests {
     }
 
     #[test]
-    fn a_lap_holds_at_most_four_branches() {
+    fn a_lap_holds_any_number_of_branches_and_new_ones_find_a_free_side() {
         let mut d = doc();
-        for k in 0..4 {
-            d.add_branch_at(500.0 + 1000.0 * k as f32).unwrap();
+        for k in 0..6 {
+            d.add_branch_at(500.0 + 800.0 * k as f32).unwrap();
         }
-        assert!(d.layout.track().is_ok());
-        assert!(d.add_branch_at(4900.0).is_err());
+        assert!(d.layout.track().is_ok(), "{:?}", d.layout.track().err());
+        // Three more over the first one: each has a place of its own, the
+        // third road beside the lap's (and any later one) is solid ground.
+        for _ in 0..3 {
+            d.add_branch_at(500.0).unwrap();
+        }
+        let first: Vec<&Branch> = d.layout.branches.iter().filter(|b| b.from < 600.0).collect();
+        assert_eq!(first.len(), 4);
+        for (i, a) in first.iter().enumerate() {
+            for b in &first[..i] {
+                let (p, q) = (a.points[1], b.points[1]);
+                assert!((p.x - q.x).hypot(p.z - q.z) > d.layout.width, "{p:?} {q:?}");
+            }
+        }
+        assert_eq!(d.layout.ground_branches().len(), 2);
+        assert!(!d.layout.track().unwrap().ground_polygons().is_empty());
     }
 
     #[test]
     fn bank_and_parameters_are_range_checked() {
         let mut d = doc();
-        assert!(d.set_bank(2, 721.0).is_err());
+        assert!(d.set_bank(2, 7201.0).is_err());
         assert!(d.set_bank(2, 180.0).is_ok(), "upside down");
         assert!(d.set_bank(2, -30.0).is_ok());
         assert!(d.set_width(0.0).is_err());
@@ -3072,34 +3328,33 @@ mod tests {
 
     #[test]
     fn sections_can_be_added_edited_and_removed() {
-        use gx_track::generate::{MAX_SECTIONS, Shape, ShapeSection};
+        use gx_track::generate::{Shape, ShapeSection};
         let mut d = doc();
         let original = d.layout.clone();
         let k = d.add_section().unwrap();
-        let first = d.layout.sections[k];
-        assert_eq!(first, ShapeSection { from: 1500.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false });
+        let first = d.layout.sections[k].clone();
+        assert_eq!(first, ShapeSection { from: 1500.0, to: 3200.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() });
         // The next default starts 600 past the previous exit transition.
         let next = d.add_section().unwrap();
         assert_eq!(d.layout.sections[next].from, 3200.0 + 300.0 + 600.0);
-        let cylinder = ShapeSection { shape: Shape::Cylinder { radius: 45.0 }, ..first };
-        d.set_section(k, cylinder).unwrap();
+        let cylinder = ShapeSection { shape: Shape::Cylinder { radius: 45.0 }, ..first.clone() };
+        d.set_section(k, cylinder.clone()).unwrap();
         assert_eq!(d.layout.sections[k], cylinder);
         for bad in [
-            ShapeSection { shape: Shape::Pipe { radius: 5.0 }, ..first },
-            ShapeSection { shape: Shape::Road, ..first },
-            ShapeSection { to: first.from, ..first },
-            ShapeSection { from: f32::NAN, ..first },
-            ShapeSection { transition: -1.0, ..first },
+            ShapeSection { shape: Shape::Pipe { radius: 5.0 }, ..first.clone() },
+            ShapeSection { shape: Shape::Road, ..first.clone() },
+            ShapeSection { to: first.from, ..first.clone() },
+            ShapeSection { from: f32::NAN, ..first.clone() },
+            ShapeSection { transition: -1.0, ..first.clone() },
         ] {
-            assert!(d.set_section(k, bad).is_err(), "{bad:?}");
+            assert!(d.set_section(k, bad.clone()).is_err(), "{bad:?}");
         }
         assert!(d.set_section(9, first).is_err());
-        while d.layout.sections.len() < MAX_SECTIONS {
+        while d.layout.sections.len() < 9 {
             d.add_section().unwrap();
         }
-        assert!(d.add_section().is_err(), "at most {MAX_SECTIONS} sections");
         d.remove_section(0);
-        assert_eq!(d.layout.sections.len(), MAX_SECTIONS - 1);
+        assert_eq!(d.layout.sections.len(), 8);
         while d.undo() {}
         assert_eq!(d.layout, original);
     }
@@ -3119,10 +3374,10 @@ mod tests {
         assert_eq!((d.layout.effects.recover[recover].from, d.layout.effects.recover[recover].to), (850.0, 1150.0));
         // A live section drag is one undo step; removing the selection keeps indices valid.
         let before = d.layout.clone();
-        let mut s = d.layout.sections[1];
+        let mut s = d.layout.sections[1].clone();
         for step in 1..5 {
             s.from += step as f32;
-            d.set_section_live(1, s).unwrap();
+            d.set_section_live(1, s.clone()).unwrap();
         }
         d.end_gesture();
         assert!(d.undo());
@@ -3198,7 +3453,7 @@ mod tests {
 
     #[test]
     fn rail_stretches_can_be_added_edited_and_removed() {
-        use gx_track::generate::{MAX_RAIL_SECTIONS, RailSection, Rails};
+        use gx_track::generate::{RailSection, Rails};
         let mut d = doc();
         let original = d.layout.clone();
         let k = d.add_rail_at(2000.0, Rails::None).unwrap();
@@ -3233,12 +3488,11 @@ mod tests {
         assert_eq!(d.effect(), Some(EffectRef::Rail(1)), "later stretches shift down");
         d.remove_selected();
         assert_eq!(d.effect(), None);
-        while d.layout.rails.len() < MAX_RAIL_SECTIONS {
+        while d.layout.rails.len() < 40 {
             let at = d.layout.rails.last().map_or(100.0, |r| r.to + 50.0);
             d.add_rail_at(at, Rails::None).unwrap();
         }
-        assert!(d.add_rail_at(9000.0, Rails::None).is_err(), "at most {MAX_RAIL_SECTIONS} stretches");
-        d.select_effect(Some(EffectRef::Rail(MAX_RAIL_SECTIONS - 1)));
+        d.select_effect(Some(EffectRef::Rail(39)));
         while d.undo() {}
         assert_eq!(d.layout, original);
         assert_eq!(d.effect(), None, "undo drops a stale rail selection");
@@ -3385,5 +3639,64 @@ mod tests {
         assert!(d.undo());
         assert_eq!(d.layout, original);
         assert!(!d.can_undo());
+    }
+
+    /// Course 9 of the disc, open as a track.
+    fn course_doc() -> Option<LayoutDoc> {
+        let iso = std::env::var_os("GX_RETAIL_ISO").map(std::path::PathBuf::from)?;
+        let mut doc = LayoutDoc::new(gx_project::course::layout_of(&iso, 9).unwrap());
+        let coli = gx_formats::lz::decompress(&gx_formats::disc::Disc::open(&iso).unwrap().read_raw(b"stage/COLI_COURSE09.lz").unwrap()).unwrap();
+        doc.course = Some(std::sync::Arc::new(gx_formats::coli_layout::read_track_graph(&coli).unwrap()));
+        Some(doc)
+    }
+
+    #[test]
+    fn a_courses_road_takes_and_gives_points_in_one_step_and_stays_a_course() {
+        let Some(mut doc) = course_doc() else { return };
+        let before = doc.layout.clone();
+        let n = before.points.len();
+        let at = doc.insert_on_curve(RoadId::Lap, 4).unwrap().0;
+        let lens = doc.layout.course_lens().unwrap();
+        assert_eq!((at, lens.points.len(), lens.anchors.len(), lens.widths.len()), (5, n + 1, n + 1, n + 1));
+        doc.delete(at).unwrap();
+        assert_eq!(doc.layout.course_lens().unwrap().anchors, before.course_lens().unwrap().anchors);
+        doc.set_course_width(3, 60.0).unwrap();
+        doc.set_bank(3, 20.0).unwrap();
+        for _ in 0..4 {
+            assert!(doc.undo());
+        }
+        assert_eq!(doc.layout, before, "each was one step");
+        assert!(!doc.can_undo());
+        // What only a road of normal points can have is refused, with why.
+        doc.add_dash(500.0);
+        doc.add_recover(500.0, 800.0);
+        assert!(doc.set_jump_at_ends(true).is_ok() || doc.layout == before);
+        assert!(doc.layout.effects.dash.is_empty() && doc.layout.effects.recover.is_empty());
+        assert!(doc.set_point(0, [0.0, 50.0, 0.0]).unwrap_err().contains("start line"));
+        assert!(doc.delete(0).is_err() && doc.split_at_lap_distance(500.0).is_err());
+        assert!(doc.set_spline(SplineKind::Cubic).is_err());
+    }
+
+    #[test]
+    fn a_road_fitted_to_a_course_keeps_its_curve() {
+        let mut d = doc();
+        d.set_spline(SplineKind::CatmullRom).unwrap();
+        d.set_spline(SplineKind::Cubic).unwrap();
+        d.layout.fine = true;
+        assert!(d.set_spline(SplineKind::CatmullRom).unwrap_err().contains("in-game course"));
+        assert_eq!(d.layout.spline, SplineKind::Cubic);
+    }
+
+    #[test]
+    fn a_road_measured_before_is_measured_again_once_it_changed() {
+        let mut points: Vec<LayoutPoint> = (0..5).map(|i| LayoutPoint { x: 100.0 * i as f32, y: 0.0, z: (i % 2) as f32 * 50.0, bank: 0.0, width: None, pitch: None, turn: None }).collect();
+        for step in 0..80 {
+            points[step % 5].z += 7.0;
+            for closed in [false, true, false] {
+                for spline in [SplineKind::Cubic, SplineKind::CatmullRom] {
+                    assert_eq!(measure(&points, closed, spline), gx_track::layout::point_distances(&points, closed, spline));
+                }
+            }
+        }
     }
 }

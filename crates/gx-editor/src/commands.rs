@@ -59,9 +59,10 @@ use Category::*;
 /// Every command, in menu order.
 pub(super) const COMMANDS: &[Command] = &[
     command("file.save", "Save track", "Write layout.json now", File, "Ctrl+S"),
-    command("file.import_road", "Import road from a course", "Take a stretch of a retail course's lap as a road", File, ""),
+    command("file.import_road", "Import road from a course", "Replace your whole road by that of one of the game's courses; your sky, scenery and objects stay", File, ""),
     command("file.import_asset", "Import texture or model…", "Copy .png texture(s) into track/textures/ or .glb model(s) into track/models/", File, "Ctrl+I"),
-    command("file.export_pack", "Build map set…", "Create a PC map set (FZGX-Native) or a GameCube map set (.iso / .fzcourse with Space, RAM, and CPU hardware indicators)", File, "Ctrl+Shift+B"),
+    command("file.save_starter", "Save as a starter track", "Offer this track, with everything on it, on the Home page as one to begin with", File, ""),
+    command("file.export_pack", "Export…", "The finished track to share or to play: a course pack, a folder for FZGX-Native, or a disc image", File, "Ctrl+Shift+B"),
     command("edit.undo", "Undo", "Take back the last change", Edit, "Ctrl+Z"),
     command("edit.redo", "Redo", "Put back the change just undone", Edit, "Ctrl+Shift+Z"),
     command("edit.delete", "Delete selection", "Remove the selected point, items or objects", Edit, "Delete"),
@@ -87,17 +88,22 @@ pub(super) const COMMANDS: &[Command] = &[
     command("road.draw", "Draw road", "Click points on the ground for a new road, or a road end to continue it", Track, "N"),
     command("road.draw_branch", "Draw branch", "Fork on the road, points on the ground, merge on the road", Track, "B"),
     command("road.cut", "Split road here", "Split at the selected point, else at the cursor (a node is added on the curve there: the road keeps its shape): nothing is removed, the two ends touch", Track, ""),
-    command("road.gap", "Open a gap", "No road over the marked stretch, or for 250 units from the cursor, on the lap road or on a branch's road: machines must jump it (Gaps in the Filter tab edits the lap's, the branch's rows its own)", Track, ""),
+    command("road.gap", "Open a gap", "No road over the marked stretch, or for 250 units from the cursor, on the lap road or on a branch's road: machines must jump it (Gaps in the Outliner edits the lap's, the branch's rows its own)", Track, ""),
     command("road.gap_node", "Add a shaping node in the gap", "A node inside the gap, where no road is: moving it bends the way across between the gap's two road ends", Track, ""),
     command("road.connect", "Connect end to the nearest end", "A generated road from the selected road end to the nearest other end, leaving and arriving along the roads' headings", Track, ""),
     command("road.close", "Close the lap road", "Join the lap road's two ends with a new stretch", Track, ""),
     command("road.add_node", "Add node after this point", "A new node halfway to the next one, on the road as it is: the road keeps its shape", Track, ""),
     command("road.splice", "Insert road into the lap", "Make the road selected whole part of the lap where it lies: the lap leaves at the spot nearest one of its ends and comes back at the spot nearest the other, with a smooth curve at each end (shown in green and red)", Track, ""),
+    command("goal.start_here", "Start line here", "The race starts at the selected point, else at the cursor; the track is turned as a whole, so nothing on it changes place", Track, ""),
+    command("goal.here", "Goal here", "The race ends at the selected point or the cursor (on a road beside the lap: at its end) instead of the start line", Track, ""),
+    command("goal.window", "Start line and goals…", "Where the race starts and ends: every lap, one goal elsewhere, several goals, or a road that leaves the lap", Track, ""),
     command("road.jump_plates", "Jump plates at road ends", "Turn on or off a jump plate before every gap of an incomplete track", Track, ""),
+    command("road.normal_points", "Change to normal points…", "Make an in-game course's own road one that anything can be added to; it stays the course's own wherever you change nothing", Track, ""),
     command("road.next_end", "Go to the next road end", "Select the next road end and look at it", Track, ""),
     command("road.prev_end", "Go to the previous road end", "Select the road end before this one and look at it", Track, ""),
     command("road.whole", "Select the whole road", "Every point of the selected point's road at once: drag, turn or insert it", Track, ""),
     command("road.hide", "Hide or show the road", "A hidden road stays in the track but is left out of builds", Track, ""),
+    command("road.ground", "Solid ground on or off", "Lay the selected road or branch as fixed ground: driven like any road, without rails, for shortcuts and run-offs; the game does not follow it", Track, ""),
     command("road.delete", "Delete the road", "Remove the selected road and what lies on it (not the lap road)", Track, ""),
     command("track.shapes", "Shapes & turns…", "Lay a turn, hairpin, S-bend, chicane, hill, ramp or helix from the selected point; move, turn, scale, level or bank many points at once; start from an oval, rectangle, figure eight or triangle", Track, "M"),
     command("track.reset_bank", "Reset bank / yaw", "Reset selected point(s) bank or selected object(s) yaw to 0°", Track, "\\"),
@@ -107,9 +113,13 @@ pub(super) const COMMANDS: &[Command] = &[
     command("track.build", "Build & Test", "Save, build and race the track (PC port by default, or Dolphin)", Track, "F5"),
     command("track.stop", "Stop the race", "Close the running game (FZGX-Native or Dolphin)", Track, "Shift+F5"),
     command("track.notices", "Show track notices", "Problems, cautions and the lap's size", Track, ""),
-    command("object.duplicate", "Duplicate objects", "A copy of each selected object beside it", Object, "Alt+drag"),
+    command("object.duplicate", "Duplicate objects", "A copy of each selected object beside it", Object, "Ctrl+drag"),
     command("object.turn_left", "Turn objects left", "Turn the selected objects 15° left ([ alone: 1°)", Object, "Shift+["),
     command("object.turn_right", "Turn objects right", "Turn the selected objects 15° right (] alone: 1°)", Object, "Shift+]"),
+    command("object.tip_away", "Tip objects away", "Tip the selected objects 15° away from you (Alt+Up: 1°)", Object, "Alt+Shift+Up"),
+    command("object.tip_toward", "Tip objects toward you", "Tip the selected objects 15° toward you (Alt+Down: 1°)", Object, "Alt+Shift+Down"),
+    command("object.lean_left", "Lean objects left", "Lean the selected objects 15° to the left as you see them (Alt+Left: 1°)", Object, "Alt+Shift+Left"),
+    command("object.lean_right", "Lean objects right", "Lean the selected objects 15° to the right as you see them (Alt+Right: 1°)", Object, "Alt+Shift+Right"),
     command("object.bigger", "Make objects bigger", "Scale the selected objects up by a quarter", Object, ""),
     command("object.smaller", "Make objects smaller", "Scale the selected objects down by a fifth", Object, ""),
     command("object.level", "Level objects with the road", "Put the selected objects at the height of the nearest road", Object, ""),
@@ -121,18 +131,19 @@ pub(super) const COMMANDS: &[Command] = &[
     command("texture.paint_brush", "Texture paint brush", "Toggle Texture Paint Brush in Texture mode (click road in 3D to paint stretches)", Track, "B"),
     command("texture.eyedropper", "Texture eyedropper", "Sample the texture of any road spot or painted area in 3D and equip it", Track, "I"),
     command("texture.full_width", "Toggle full-width paint", "Toggle painting across the full road width vs. a custom strip", Track, "A"),
-    command("texture.flip_uv", "Flip / mirror texture UV", "Flip texture repeats across the selected design mesh", Track, "R"),
+    command("texture.flip_uv", "Flip / mirror texture UV", "Flip texture repeats across the picked mesh of a road look", Track, "R"),
     command("texture.reset_adjust", "Reset texture adjustments", "Reset hue, saturation, brightness, and tint on the selected mesh or section", Track, "Shift+R"),
-    command("texture.capture_look", "Capture retail road design", "Capture the retail road design at the current course/spot", Track, "L"),
-    command("view.textured_road", "Textured road preview", "Show textured road and designs in Track, Surface, and Decorate modes too", View, "Alt+T"),
-    command("view.frame", "Frame selection", "Frame the selected point, item, or object in the 3D view and timeline", View, "F"),
+    command("texture.capture_look", "Same course look here", "Make the marked stretch (or the whole lap) look like the course you chose last", Track, "L"),
+    command("view.textured_road", "Textured road preview", "Show or hide the road's textures in Track, Surface, and Decorate modes (shown by themselves once the road has a look or textures)", View, "Alt+T"),
+    command("view.frame", "Frame selection", "Frame the selected point, item, or object in the 3D view and on the lap strip", View, "F"),
     command("view.reset", "Frame the whole track", "Reset the camera to show everything", View, "Home"),
     command("view.top", "Top view", "Look straight down (again: back)", View, "T"),
     command("view.drive", "Drive the lap", "Chase camera along the road from the cursor (again: stop)", View, "P"),
+    command("view.fly", "Fly with W A S D", "Move the camera with W A S D, E and Q (up, down) with no button held; Shift is faster, Ctrl slower (again, or Esc: stop)", View, "Z"),
     command("view.simulate", "Simulate CPU race", "Run 5 lightweight ghost CPU machines on the track with emulated F-Zero physics (again: stop)", View, "Shift+P"),
     command("view.quick_add", "Quick-Add menu", "Pop up the Quick-Add palette at the cursor to add pads, surfaces, pipes, rails, branches or gaps in any mode", View, "Shift+A"),
     command("view.guides_menu", "View & Guides menu", "Pop up quick toggles for grid, stems, markers, coords, compass, nodes and snap", View, "V"),
-    command("view.snap", "Toggle snapping", "Turn 3D point grid snap and timeline snap on or off", View, "S"),
+    command("view.snap", "Toggle snapping", "Turn 3D point grid snap and lap strip snap on or off", View, "S"),
     command("view.plane_floor", "Reset work plane to Floor", "Lay the work plane flat back on the horizontal floor", View, "Ctrl+Space"),
     command("view.plane_up", "Shift the work plane up", "On the floor: stand a wall up ahead to build on (x and y move, z stays), the camera turned to face it; on a wall: lay it back down as the floor", View, "Ctrl+Up"),
     command("view.plane_down", "Shift the work plane down", "On the floor: the wall behind, the camera turned round to face it; on a wall: back to the floor", View, "Ctrl+Down"),
@@ -147,6 +158,7 @@ pub(super) const COMMANDS: &[Command] = &[
     command("view.save", "Save this camera view", "Keep the camera here under the first free number", View, "Alt+1…9"),
     command("view.next", "Next saved camera view", "Go to the next saved camera view", View, "1…9"),
     command("view.forget", "Delete this camera view", "Forget the saved view the camera is at (or right-click its box)", View, "Alt+Shift+1…9"),
+    command("help.first_lap", "First lap guide", "Show or put away the steps from an empty field to your first race", Help, ""),
     command("help.shortcuts", "Show shortcuts", "The list of keys", Help, "?"),
 ];
 
@@ -162,7 +174,7 @@ pub(super) enum Entry {
 use Entry::{Line, More, Run};
 
 /// What a track adds to the File menu.
-pub(super) const FILE: &[&str] = &["file.save", "file.import_road", "file.import_asset", "file.export_pack"];
+pub(super) const FILE: &[&str] = &["file.save", "file.import_road", "file.import_asset", "file.save_starter", "file.export_pack"];
 
 /// The menus a track adds to the menu bar. Every command has one home here
 /// (or in [`FILE`]).
@@ -183,7 +195,7 @@ pub(super) const MENUS: &[(&str, &[Entry])] = &[
             Run("edit.increase"),
             Run("edit.decrease"),
             Line,
-            More("Objects", &["object.duplicate", "object.turn_left", "object.turn_right", "object.bigger", "object.smaller", "object.level", "decorate.stamp", "decorate.eyedropper", "decorate.align_road", "decorate.randomize", "decorate.array_road"]),
+            More("Objects", &["object.duplicate", "object.turn_left", "object.turn_right", "object.tip_away", "object.tip_toward", "object.lean_left", "object.lean_right", "object.bigger", "object.smaller", "object.level", "decorate.stamp", "decorate.eyedropper", "decorate.align_road", "decorate.randomize", "decorate.array_road"]),
             More("Texture", &["texture.paint_brush", "texture.eyedropper", "texture.full_width", "texture.flip_uv", "texture.reset_adjust", "texture.capture_look"]),
             Line,
             Run("edit.preferences"),
@@ -205,9 +217,9 @@ pub(super) const MENUS: &[(&str, &[Entry])] = &[
             More("Surface", &["add.jump", "add.ice", "add.dirt", "add.damage"]),
         ],
     ),
-    ("Track", &[Run("track.shapes"), Run("track.reset_bank"), Run("track.smooth"), Run("track.level"), Run("track.mirror"), Line, Run("road.add_node"), Run("road.cut"), Run("road.gap"), Run("road.gap_node"), Run("road.connect"), Run("road.close"), Run("road.splice"), Run("road.jump_plates"), More("Open roads", &["road.next_end", "road.prev_end", "road.whole", "road.hide", "road.delete"]), Line, Run("track.notices"), Run("track.build"), Run("track.stop")]),
-    ("View", &[Run("view.frame"), Run("view.reset"), Run("view.top"), Run("view.textured_road"), Run("view.drive"), Run("view.simulate"), Line, Run("view.quick_add"), Run("view.guides_menu"), Run("view.snap"), Line, Run("view.save"), Run("view.next"), Run("view.forget"), Line, More("Work plane", &["view.plane_up", "view.plane_down", "view.plane_left", "view.plane_right", "view.plane_floor"]), Line, Run("view.nodes"), More("Guides", &["view.grid", "view.stems", "view.markers", "view.coords", "view.compass"])]),
-    ("Help", &[Run("help.shortcuts")]),
+    ("Track", &[Run("track.shapes"), Run("track.reset_bank"), Run("track.smooth"), Run("track.level"), Run("track.mirror"), Line, Run("road.add_node"), Run("road.cut"), Run("road.gap"), Run("road.gap_node"), Run("road.connect"), Run("road.close"), Run("road.splice"), Run("road.jump_plates"), Run("road.normal_points"), Line, Run("goal.window"), Run("goal.start_here"), Run("goal.here"), More("Open roads", &["road.next_end", "road.prev_end", "road.whole", "road.ground", "road.hide", "road.delete"]), Line, Run("track.notices"), Run("track.build"), Run("track.stop")]),
+    ("View", &[Run("view.frame"), Run("view.reset"), Run("view.top"), Run("view.textured_road"), Run("view.fly"), Run("view.drive"), Run("view.simulate"), Line, Run("view.quick_add"), Run("view.guides_menu"), Run("view.snap"), Line, Run("view.save"), Run("view.next"), Run("view.forget"), Line, More("Work plane", &["view.plane_up", "view.plane_down", "view.plane_left", "view.plane_right", "view.plane_floor"]), Line, Run("view.nodes"), More("Guides", &["view.grid", "view.stems", "view.markers", "view.coords", "view.compass"])]),
+    ("Help", &[Run("help.first_lap"), Run("help.shortcuts")]),
 ];
 
 /// The toolbar's tools in `mode`, ordered most-used first (what does not fit
@@ -216,7 +228,7 @@ pub(super) const MENUS: &[(&str, &[Entry])] = &[
 pub(super) fn toolbar_groups(mode: Mode) -> &'static [(&'static str, &'static [&'static str])] {
     match mode {
         Mode::Track => &[
-            ("Track", &["road.draw", "road.cut", "road.add_node", "road.gap", "road.draw_branch", "track.shapes", "road.connect", "road.close", "road.splice", "track.smooth", "track.level", "track.reset_bank"]),
+            ("Track", &["road.draw", "road.cut", "road.add_node", "road.gap", "road.draw_branch", "track.shapes", "road.connect", "road.close", "road.splice", "goal.window", "track.smooth", "track.level", "track.reset_bank"]),
         ],
         Mode::Surface => &[
             ("Surface", &["add.boost", "add.recover", "add.jump", "add.ice", "add.dirt", "add.damage", "view.quick_add"]),
@@ -228,6 +240,12 @@ pub(super) fn toolbar_groups(mode: Mode) -> &'static [(&'static str, &'static [&
             ("Texture", &["texture.paint_brush", "texture.eyedropper", "texture.full_width", "texture.flip_uv", "texture.capture_look", "texture.reset_adjust"]),
         ],
     }
+}
+
+/// The commands that mean something in the Studio: the track's and the
+/// view's. (The ones that edit a selection wait for a mode to be back.)
+fn works_in_studio(id: &str) -> bool {
+    id.starts_with("file.") && id != "file.import_road" || id.starts_with("view.") && id != "view.quick_add" || matches!(id, "edit.undo" | "edit.redo" | "edit.preferences" | "track.build" | "track.stop" | "track.notices" | "help.first_lap" | "help.shortcuts")
 }
 
 /// The toolbar's name for command `id`: crisp 1-2 word verb with uniform
@@ -250,10 +268,14 @@ pub(super) fn short_name(id: &str) -> &'static str {
         "road.add_node" => "Node",
         "road.close" => "Close",
         "road.jump_plates" => "Jump ends",
+        "goal.window" => "Goals",
+        "goal.start_here" => "Start",
+        "goal.here" => "Goal",
         "road.next_end" => "Next",
         "road.prev_end" => "Prev",
         "road.whole" => "Whole",
         "road.hide" => "Hide",
+        "road.ground" => "Ground",
         "road.delete" => "Del road",
         "add.pipe" => "Pipe",
         "add.rails" => "No rails",
@@ -273,7 +295,7 @@ pub(super) fn short_name(id: &str) -> &'static str {
         "texture.paint_brush" => "Paint",
         "texture.full_width" => "Width",
         "texture.flip_uv" => "Flip UV",
-        "texture.capture_look" => "Capture",
+        "texture.capture_look" => "Same look",
         "texture.reset_adjust" => "Reset",
         "edit.duplicate" | "object.duplicate" => "Dup",
         "edit.hide" => "Hide",
@@ -357,7 +379,7 @@ impl Mode {
             Mode::Track => "Shape the road: points, banks, tubes, rails, branches, gaps and open road ends come to hand first",
             Mode::Surface => "Dress the road: boosts, recover strips and surfaces come to hand first; points still drag when you are right on them",
             Mode::Decorate => "Place and arrange objects: they are picked before anything else",
-            Mode::Texture => "How things are drawn: designs made of meshes and texture layers, and where they are used. Only F4 (or Texture mode in a right-click menu) enters it, and only an F key leaves it",
+            Mode::Texture => "What the road looks like: course looks, textures and colours, for the whole lap or stretch by stretch. Only F4 (or Texture mode in a right-click menu) enters it, and only an F key leaves it",
         }
     }
 
@@ -481,6 +503,7 @@ pub(super) const GLOBAL_KEYS: &[Binding] = &[
     Binding { chord: "Ctrl+Shift+B", key: Some(egui::Key::B), ctrl: true, shift: Some(true), alt: false, view: false, id: "file.export_pack" },
     Binding { chord: "Ctrl+I", key: Some(egui::Key::I), ctrl: true, shift: Some(false), alt: false, view: false, id: "file.import_asset" },
     alted("Alt+T", egui::Key::T, "view.textured_road"),
+    in_view("Z", egui::Key::Z, false, "view.fly"),
     in_view("P", egui::Key::P, false, "view.drive"),
     shifted("Shift+P", egui::Key::P, "view.simulate"),
     // View, Quick-Add, Guides & Work Plane
@@ -490,6 +513,10 @@ pub(super) const GLOBAL_KEYS: &[Binding] = &[
     in_view("V", egui::Key::V, false, "view.guides_menu"),
     bound("S", egui::Key::S, "view.snap"),
     shifted("Shift+A", egui::Key::A, "view.quick_add"),
+    shown("Alt+Shift+Up", "object.tip_away"),
+    shown("Alt+Shift+Down", "object.tip_toward"),
+    shown("Alt+Shift+Left", "object.lean_left"),
+    shown("Alt+Shift+Right", "object.lean_right"),
     shown("Alt+1…9", "view.save"),
     shown("1…9", "view.next"),
     shown("Alt+Shift+1…9", "view.forget"),
@@ -521,7 +548,7 @@ pub(super) fn mode_keys(mode: Mode) -> &'static [Binding] {
         in_view("A", Key::A, false, "decorate.align_road"),
         in_view("R", Key::R, false, "decorate.randomize"),
         shifted("Shift+R", Key::R, "decorate.array_road"),
-        shown("Alt+drag", "object.duplicate"),
+        shown("Ctrl+drag", "object.duplicate"),
     ];
     const TEXTURE: &[Binding] = &[
         in_view("B", Key::B, false, "texture.paint_brush"),
@@ -635,6 +662,21 @@ impl TrackTab {
         }
     }
 
+    /// Whether the owner gave command `id` another key that counts in this
+    /// mode (its own key then does nothing here).
+    fn has_user_key(&self, id: &str) -> bool {
+        self.user_keys.iter().any(|k| k.id == id && (k.mode.is_none() || k.mode == Some(self.mode)))
+    }
+
+    /// Another command that `chord` runs in `scope` (`None`: in some mode).
+    pub(super) fn key_taken(&self, scope: Option<Mode>, id: &str, chord: &str) -> Option<&'static Command> {
+        let modes: &[Mode] = match &scope {
+            Some(mode) => std::slice::from_ref(mode),
+            None => &Mode::ALL,
+        };
+        COMMANDS.iter().filter(|c| c.id != id).find(|c| modes.iter().any(|&mode| self.key_of(mode, c.id).eq_ignore_ascii_case(chord)))
+    }
+
     /// As [`key_anywhere`], with the owner's keys.
     pub(super) fn key_of_anywhere(&self, id: &str) -> Option<(String, Mode)> {
         let here = self.key_of(self.mode, id);
@@ -697,16 +739,6 @@ pub(super) fn search(query: &str) -> Vec<&'static Command> {
     found
 }
 
-/// How a command's button is drawn.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Look {
-    /// A small outlined button (the inspector).
-    Small,
-    /// Text alone, lit under the pointer (the toolbar).
-    Flat,
-}
-
 /// The open command bar.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CommandBar {
@@ -715,9 +747,56 @@ pub(super) struct CommandBar {
     pub picked: usize,
 }
 
+/// What a line of the command bar does.
+#[derive(Clone, Copy)]
+enum Go {
+    Run(&'static str),
+    Item(crate::layout_doc::EffectRef),
+    Object(ObjectId),
+    Point(usize),
+    Road(usize),
+    Set(fn(&mut TrackTab)),
+}
+
+/// A line of the command bar.
+struct Found {
+    name: String,
+    about: String,
+    go: Go,
+}
+
+/// The settings `#` finds: name, other words for it with where it is, and how
+/// to get there.
+const SETTINGS: &[(&str, &str, fn(&mut TrackTab))] = &[
+    ("Theme", "Colours of the editor · Preferences, View", |t| t.open_prefs(super::prefs::Page::View)),
+    ("Snap grid", "Grid for dragged points: S switches it, its size is in the toolbar's Snap", |t| t.status = "The grid's size is in the toolbar: Snap. S switches it".into()),
+    ("Trackpad", "What two fingers do in the 3D view · Preferences, View", |t| t.open_prefs(super::prefs::Page::View)),
+    ("Camera speed", "Free camera, always-on WASD keys · Preferences, View", |t| t.open_prefs(super::prefs::Page::View)),
+    ("Keys", "Shortcuts of every command · Preferences, Keys", |t| t.open_prefs(super::prefs::Page::Keys)),
+    ("Panels", "Where Inspect, Outliner, Assets and Textures are · Preferences, Panels", |t| t.open_prefs(super::prefs::Page::Panels)),
+    ("Test in", "Native game or Dolphin, race or time attack, rivals, controller, old builds · Preferences, Test", |t| t.open_prefs(super::prefs::Page::Test)),
+    ("Course slot", "The retail course this track replaces, minimap · Inspect with nothing selected", |t| t.show_course_settings()),
+    ("Road width", "Of the whole track · Inspect with nothing selected", |t| t.show_course_settings()),
+    ("Node spacing and curve", "Checkpoint nodes, spline · Inspect with nothing selected", |t| t.show_course_settings()),
+    ("Start line and goals", "Where the race starts and ends, laps", |t| t.goals_open = true),
+    ("Sky and mood", "Skybox, layers, surroundings · Studio, Sky & surroundings", |t| t.set_studio(Some(super::studio::Section::World))),
+    ("Fog", "Colour, near and far, over time · Studio, Sky & surroundings", |t| t.set_studio(Some(super::studio::Section::World))),
+    ("Fall-off height", "How low a racer is out, death plane · Studio, Zones & rules", |t| t.set_studio(Some(super::studio::Section::Zones))),
+    ("Wall heights", "Guardrails along a stretch · Studio, Walls & lights", |t| t.set_studio(Some(super::studio::Section::Walls))),
+    ("Paths", "Game disc, native game, Dolphin", |t| t.wants_paths = true),
+];
+
 const NEED_CURSOR: &str = "Click the road first: the cursor says where it goes";
 const NEED_CLOSED: &str = "The lap road is open: close it first";
 const NEED_OBJECT: &str = "Select an object first";
+
+/// Whether command `id` needs a road of normal points.
+fn needs_normal_points(id: &str) -> bool {
+    id.starts_with("add.")
+        || (id.starts_with("road.") && !matches!(id, "road.add_node" | "road.normal_points"))
+        || id.starts_with("texture.")
+        || matches!(id, "file.save_starter" | "track.shapes")
+}
 
 impl TrackTab {
     /// Why command `id` cannot run now (`Ok` when it can).
@@ -726,25 +805,29 @@ impl TrackTab {
         let need = |ok: bool, why: &str| if ok { Ok(()) } else { Err(why.to_string()) };
         let selected = self.doc.picked().is_some() || !self.doc.selected().is_empty() || !self.objects.is_empty() || self.whole_road.is_some();
         match id {
-            "edit.undo" => need(self.doc.can_undo(), "Nothing to undo"),
+            "edit.undo" => need(self.doc.can_undo() || self.road_draw.is_some() || self.road_put_away.is_some(), "Nothing to undo"),
             "edit.redo" => need(self.doc.can_redo(), "Nothing to redo"),
             "edit.delete" => need(selected || self.group.is_some() || self.picked_section().is_some(), "Nothing is selected"),
-            "edit.stretch_points" => need(!open, "The lap road is open: Shift+click its points or Ctrl+drag a box round them").and(need(self.timeline.range.is_some(), "Mark a stretch first (Shift+click the road)")),
+            "edit.stretch_points" => need(!open, "The lap road is open: Shift+click its points or drag a box round them").and(need(self.timeline.range.is_some(), "Mark a stretch first (Shift+click the road)")),
             "edit.duplicate" => need(!self.doc.selected().is_empty() || !self.objects.is_empty() || self.picked_section().is_some(), "Select items or objects first"),
             "edit.hide" => need(!self.doc.selected().is_empty(), "Select items first"),
-            id if id.starts_with("add.") => need(!open, NEED_CLOSED).and(need(self.timeline.cursor.is_some() || self.route_cursor().is_some(), NEED_CURSOR)),
+            id if id.starts_with("add.") => need(!open, NEED_CLOSED),
             "road.draw_branch" => need(!open && self.preview.track.is_some(), NEED_CLOSED),
+            "road.normal_points" => need(self.doc.layout.is_course_road(), "The road has normal points already"),
             "road.cut" => need(self.cut_target().is_some(), "Select a control point, or click the road, to say where"),
             "road.add_node" => need(self.doc.picked().is_some() || self.doc.route_point().is_some(), "Select the node it goes after"),
             "road.connect" => need(self.doc.picked().is_some_and(|(road, i)| self.end_of(road, i).is_some()), "Select a road end first (a ringed point)"),
             "road.gap" => need(!open, "The lap road is open: it has a gap wherever a road ends").and(need(self.timeline.cursor.is_some() || self.timeline.range.is_some() || self.route_cursor().is_some(), NEED_CURSOR)),
             "road.gap_node" => self.gap_in_hand().map(|_| ()),
+            "goal.start_here" => self.can_start_here(),
+            "goal.here" => self.can_goal_here(),
             "road.splice" => match self.whole_road {
                 Some(road) => self.splice_of(road).map(|_| ()),
                 None => Err("Select a road whole first: click its body".into()),
             },
             "road.next_end" | "road.prev_end" => need(!self.ends().is_empty(), "No road has ends: split the lap road, or draw a road"),
             "road.whole" => need(matches!(self.doc.picked(), Some((RoadId::Free(_), _))), "Select a point of a road beside the lap first"),
+            "road.ground" => need(self.road_in_hand().is_some() || self.branch_in_hand().is_some(), "Select a road beside the lap or a branch first"),
             "road.hide" | "road.delete" => need(self.road_in_hand().is_some(), "Select a road beside the lap first (a point of it, or the road whole)"),
             "road.close" => need(open, "The lap road is already closed").and(need(self.doc.layout.points.len() >= 3, "A loop needs three points")),
             "track.build" => match self.preview.issues.iter().find(|i| i.severity == gx_track::layout::Severity::Error) {
@@ -766,7 +849,7 @@ impl TrackTab {
     /// the lap's ruler).
     pub(super) fn route_cursor(&self) -> Option<(usize, f32, f32, f32)> {
         let k = self.timeline.route?;
-        let at = self.timeline.route_state.1?;
+        let at = self.timeline.route_cursor?;
         Some((k, self.doc.layout.branches.get(k)?.from, self.route_length(k)?, at))
     }
 
@@ -774,7 +857,7 @@ impl TrackTab {
     /// timeline shows: (branch, from, to) along that road from its fork.
     pub(super) fn route_stretch(&self) -> Option<(usize, f32, f32)> {
         let k = self.timeline.route?;
-        let (from, to) = self.timeline.route_state.2?;
+        let (from, to) = self.timeline.route_range?;
         let fork = self.doc.layout.branches.get(k)?.from;
         Some((k, from - fork, to - fork))
     }
@@ -785,9 +868,58 @@ impl TrackTab {
         self.designer.piece.filter(|_| self.mode == Mode::Texture)
     }
 
+    /// Take an `add.…` command in hand, or put it away when it is there.
+    fn take_in_hand(&mut self, command: &'static Command) {
+        let again = self.placing == Some(command.id);
+        self.put_tools_away();
+        if again {
+            self.status = format!("{}: put away", short_name(command.id));
+        } else {
+            self.placing = Some(command.id);
+            (self.timeline.cursor, self.timeline.range) = (None, None);
+            self.status = format!("{}: click the road where it goes (Esc stops)", command.label);
+        }
+    }
+
+    /// No brush, picker or tool in hand.
+    pub(super) fn put_tools_away(&mut self) {
+        (self.placing, self.stamp, self.paint_brush, self.eyedropper) = (None, None, None, false);
+    }
+
+    /// Put the thing in hand on the road at `at`; it stays in hand.
+    pub(super) fn place_in_hand(&mut self, at: super::RoadAt) {
+        let Some(id) = self.placing.take() else { return };
+        self.timeline.range = None;
+        match at {
+            super::RoadAt::Lap(spot) => {
+                self.show_route(None);
+                self.timeline.cursor = Some(spot.distance);
+                self.cursor_across = Some((None, spot.lateral));
+            }
+            super::RoadAt::Route(k, spot) => {
+                self.click_route_road(k, spot.distance, false);
+                self.cursor_across = Some((Some(k), spot.lateral));
+            }
+        }
+        self.run_key_at_mark(id);
+        // The mark was only for this one.
+        (self.timeline.cursor, self.timeline.route_cursor) = (None, None);
+        self.placing = Some(id);
+    }
+
     /// Run command `id` (refused with its reason when unavailable).
     pub(super) fn run_command(&mut self, id: &str) -> Result<(), String> {
         self.command_state(id)?;
+        if self.doc.layout.is_course_road() && needs_normal_points(id) {
+            return self.offer_normal_points(find(id).map(|command| command.id));
+        }
+        // No place is marked on the road: the next clicks say where.
+        if let Some(command) = find(id).filter(|c| c.id.starts_with("add."))
+            && (self.placing.is_some() || (self.timeline.cursor.is_none() && self.route_cursor().is_none()))
+        {
+            self.take_in_hand(command);
+            return Ok(());
+        }
         let cursor = self.timeline.cursor.unwrap_or(0.0);
         let objects = self.objects.clone();
         // With the cursor on a branch's route B (the route the timeline
@@ -807,12 +939,9 @@ impl TrackTab {
             tab.doc.begin_gesture();
             let result = match on_route {
                 Some((k, fork, length, at)) if route_kind != kind => {
-                    tab.timeline.active = Some((k, fork, length));
-                    let result = tab.add_default(route_kind, at);
-                    tab.timeline.active = None;
-                    result
+                    tab.add_default(route_kind, at, Some((k, fork, length)))
                 }
-                _ => tab.add_default(kind, cursor),
+                _ => tab.add_default(kind, cursor, None),
             };
             if result.is_ok() {
                 tab.put_across_at_cursor();
@@ -836,11 +965,18 @@ impl TrackTab {
             }
             "file.import_asset" => {
                 let shelf = if self.mode == Mode::Texture {
-                    crate::assets_tab::Shelf::Textures
+                    crate::library::Shelf::Textures
                 } else {
-                    crate::assets_tab::Shelf::Models
+                    crate::library::Shelf::Models
                 };
                 self.import_asset_dialog(shelf);
+                Ok(())
+            }
+            "file.save_starter" => {
+                let name = self.workspace.root().file_name().map_or_else(|| "My track".into(), |n| n.to_string_lossy().into_owned());
+                let name = crate::presets::free_track_name(&name);
+                let starter = crate::presets::Starter { name, about: String::new(), layout: self.doc.layout.clone() };
+                self.keep_preset(crate::presets::Preset::Track(Box::new(starter)));
                 Ok(())
             }
             "file.export_pack" => {
@@ -848,7 +984,9 @@ impl TrackTab {
                 Ok(())
             }
             "edit.undo" => {
-                self.doc.undo();
+                if !self.undo_road_drawing() {
+                    self.doc.undo();
+                }
                 Ok(())
             }
             "edit.redo" => {
@@ -940,6 +1078,12 @@ impl TrackTab {
                 None => Err("Select a control point first".to_string()),
             },
             "road.close" => self.doc.close_road(RoadId::Lap),
+            "goal.window" => {
+                self.goals_open = true;
+                Ok(())
+            }
+            "goal.start_here" => self.start_here(),
+            "goal.here" => self.goal_here(),
             "road.connect" => self.connect_end(),
             "road.gap_node" => {
                 let k = self.gap_in_hand()?;
@@ -964,6 +1108,20 @@ impl TrackTab {
                 }
                 None => Err("Select a road beside the lap first".to_string()),
             },
+            "road.ground" => {
+                let now = |on: bool| if on { "solid ground (no rails; the game does not follow it)" } else { "a plain road again" };
+                match (self.road_in_hand(), self.branch_in_hand()) {
+                    (Some(r), _) => {
+                        let on = !self.doc.layout.roads.get(r).is_some_and(|road| road.ground);
+                        self.doc.set_road_ground(r, on).map(|()| self.status = format!("road {}: {}", r + 1, now(on)))
+                    }
+                    (None, Some(k)) => {
+                        let on = !self.doc.layout.branches[k].ground;
+                        self.doc.set_branch_ground(k, on).map(|()| self.status = format!("branch B{}: {}", k + 1, now(on)))
+                    }
+                    (None, None) => Err("Select a road beside the lap or a branch first".to_string()),
+                }
+            }
             "road.delete" => match self.road_in_hand() {
                 Some(r) => {
                     self.whole_road = None;
@@ -975,7 +1133,7 @@ impl TrackTab {
             // With the cursor on a branch's road, the gap is in that road.
             "road.gap" => match on_route {
                 Some((k, fork, _, at)) => {
-                    let (from, to) = self.timeline.route_state.2.unwrap_or((at, at + 250.0));
+                    let (from, to) = self.timeline.route_range.unwrap_or((at, at + 250.0));
                     self.open_route_gap(k, from - fork, to - fork)
                 }
                 None => {
@@ -987,6 +1145,7 @@ impl TrackTab {
                 Some(road) => self.splice_road(road),
                 None => Err("Select a road whole first".to_string()),
             },
+            "road.normal_points" => self.offer_normal_points(None),
             "road.jump_plates" => {
                 let on = !self.doc.layout.jump_at_ends;
                 self.status = format!("jump plates at road ends: {}", if on { "on" } else { "off" });
@@ -1021,8 +1180,7 @@ impl TrackTab {
                 self.notices_open = !self.notices_open;
                 Ok(())
             }
-            "object.turn_left" => self.doc.edit_objects(&objects, |_, yaw, _| *yaw -= 15.0),
-            "object.turn_right" => self.doc.edit_objects(&objects, |_, yaw, _| *yaw += 15.0),
+            "object.turn_left" | "object.turn_right" | "object.tip_away" | "object.tip_toward" | "object.lean_left" | "object.lean_right" => self.turn_nudge(id, 15.0),
             "object.bigger" => self.doc.edit_objects(&objects, |_, _, scale| *scale = (*scale * 1.25).min(1000.0)),
             "object.smaller" => self.doc.edit_objects(&objects, |_, _, scale| *scale = (*scale * 0.8).max(0.01)),
             "object.level" => {
@@ -1038,9 +1196,10 @@ impl TrackTab {
                 Ok(())
             }
             "decorate.eyedropper" => {
-                self.eyedropper = !self.eyedropper;
-                if self.eyedropper {
-                    self.stamp = None;
+                let on = !self.eyedropper;
+                self.put_tools_away();
+                self.eyedropper = on;
+                if on {
                     self.status = "Eyedropper: click any placed object in 3D to equip it as a Stamp (Esc cancels)".into();
                 }
                 Ok(())
@@ -1074,9 +1233,10 @@ impl TrackTab {
                 Ok(())
             }
             "texture.eyedropper" => {
-                self.eyedropper = !self.eyedropper;
-                if self.eyedropper {
-                    self.paint_brush = None;
+                let on = !self.eyedropper;
+                self.put_tools_away();
+                self.eyedropper = on;
+                if on {
                     self.status = "Eyedropper: click any road spot or painted area in 3D to sample its texture (Esc cancels)".into();
                 }
                 Ok(())
@@ -1093,10 +1253,16 @@ impl TrackTab {
             }
             "texture.flip_uv" => self.flip_selected_mesh_uv(),
             "texture.reset_adjust" => self.reset_selected_texture_adjust(),
-            "texture.capture_look" => self.capture_design(),
+            "texture.capture_look" => match self.designer.last_course {
+                Some((stage, at)) => {
+                    self.look_like_course(stage, Some(at));
+                    Ok(())
+                }
+                None => Err("Choose a course under \"Looks like\" first (Texture mode)".into()),
+            },
             "view.textured_road" => {
-                self.view3d.show_textures = !self.view3d.show_textures;
-                self.status = format!("Textured road preview: {}", if self.view3d.show_textures { "ON" } else { "OFF" });
+                self.view3d.show_textures = Some(!self.road_is_textured());
+                self.status = format!("Textured road preview: {}", if self.view3d.show_textures == Some(true) { "ON" } else { "OFF" });
                 Ok(())
             }
             "view.reset" => {
@@ -1105,6 +1271,10 @@ impl TrackTab {
             }
             "view.top" => {
                 self.toggle_top_view();
+                Ok(())
+            }
+            "view.fly" => {
+                self.toggle_fly();
                 Ok(())
             }
             "view.drive" => {
@@ -1154,7 +1324,7 @@ impl TrackTab {
                 };
                 self.status = format!(
                     "snapping: {}",
-                    if self.timeline.snap { "on (10 u grid + timeline)" } else { "off" }
+                    if self.timeline.snap { "on (10 u grid + lap strip)" } else { "off" }
                 );
                 Ok(())
             }
@@ -1200,6 +1370,11 @@ impl TrackTab {
                 }
                 Ok(())
             }
+            "help.first_lap" => {
+                self.first_lap.toggle = true;
+                self.show_tab(super::SideTab::Inspect);
+                Ok(())
+            }
             "help.shortcuts" => {
                 self.view3d.help_open = !self.view3d.help_open;
                 Ok(())
@@ -1226,17 +1401,31 @@ impl TrackTab {
         if ctx.input(|i| i.pointer.secondary_down()) {
             return;
         }
+        // (So do they while it flies by itself; the other keys stay the tools'.)
+        if self.view3d.flying && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt && i.keys_down.iter().any(|&key| super::view3d::flies_with(key) && i.key_pressed(key))) {
+            return;
+        }
         let function_keys = [egui::Key::F1, egui::Key::F2, egui::Key::F3, egui::Key::F4];
         if let Some(k) = function_keys.iter().position(|&key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.any())) {
-            self.studio_open = false;
+            self.set_studio(None);
             self.set_mode(Mode::ALL[k]);
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F6) && !i.modifiers.any()) {
-            self.studio_open = !self.studio_open;
+            self.toggle_studio();
             return;
         }
-        let held = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+        // (A quick press can begin and end within one frame: Shift is up
+        // again by now, but the key itself says it was held.)
+        let held = ctx.input(|i| {
+            let held = i.events.iter().fold(i.modifiers, |held, event| match event {
+                egui::Event::Key { pressed: true, repeat: false, modifiers, .. } => held | *modifiers,
+                _ => held,
+            });
+            (held.ctrl || held.command, held.shift, held.alt)
+        });
+        let studio = self.studio_open;
+        let allowed = |id: &str| !studio || works_in_studio(id);
         let drawing = self.draw.is_some() || self.road_draw.is_some();
         // The keys that mean the same everywhere (not while a road or
         // branch is drawn: there the plain keys draw), unless the owner
@@ -1247,10 +1436,11 @@ impl TrackTab {
                 b.key.is_some_and(|key| ctx.input(|i| i.key_pressed(key)))
                     && (b.ctrl, b.shift.unwrap_or(held.1), b.alt) == held
                     && !(b.view && self.pointer.is_none())
-                    && !(drawing && !b.ctrl)
+                    && !(drawing && !b.ctrl && b.id != "view.fly")
                     // A key held to fly is not a Ctrl shortcut (its repeats would run it again and again).
                     && !(b.ctrl && b.key.is_some_and(|key| !self.view3d.keys.shortcut_free(key)))
-                    && !self.user_keys.iter().any(|k| k.id == b.id)
+                    && allowed(b.id)
+                    && !self.has_user_key(b.id)
             })
             .map(|b| b.id);
         if drawing {
@@ -1265,34 +1455,37 @@ impl TrackTab {
         let own = || {
             mode_keys(self.mode)
                 .iter()
-                .find(|b| b.key.is_some_and(|key| ctx.input(|i| i.key_pressed(key))) && !self.user_keys.iter().any(|k| k.id == b.id && (k.mode == Some(self.mode) || k.mode.is_none())))
+                .find(|b| b.key.is_some_and(|key| ctx.input(|i| i.key_pressed(key))) && !self.has_user_key(b.id))
                 .map(|b| b.id)
                 .filter(|_| held == (false, false, false))
         };
-        if let Some(id) = user.or_else(own).or(global) {
+        if let Some(id) = user.or_else(own).filter(|id| allowed(id)).or(global) {
             self.run_key(id);
         }
     }
 
     /// Run command `id` for its key.
     fn run_key(&mut self, id: &'static str) {
+        // "Add" keys act where the pointer is on the road.
+        if id.starts_with("add.")
+            && let Some(at) = self.pointer_lap
         {
-            // "Add" keys act where the pointer is on the road.
-            if id.starts_with("add.")
-                && let Some(at) = self.pointer_lap
-            {
-                self.timeline.cursor = Some(at);
-            }
-            let before = self.status.clone();
-            match self.run_command(id) {
-                // The command's own words win; otherwise say what ran.
-                Ok(()) => {
-                    if let Some(command) = find(id).filter(|_| self.status == before) {
-                        self.status = command.label.to_string();
-                    }
+            self.timeline.cursor = Some(at);
+        }
+        self.run_key_at_mark(id);
+    }
+
+    /// Run command `id` and say what it did.
+    fn run_key_at_mark(&mut self, id: &'static str) {
+        let before = self.status.clone();
+        match self.run_command(id) {
+            // The command's own words win; otherwise say what ran.
+            Ok(()) => {
+                if let Some(command) = find(id).filter(|_| self.status == before) {
+                    self.status = command.label.to_string();
                 }
-                Err(reason) => self.status = reason,
             }
+            Err(reason) => self.status = reason,
         }
     }
 
@@ -1326,11 +1519,20 @@ impl TrackTab {
     pub(super) fn open_route_gap(&mut self, k: usize, from: f32, to: f32) -> Result<(), String> {
         self.doc.add_route_gap(k, from, to)?;
         let plates = if self.doc.layout.jump_at_ends { "a jump plate goes before it" } else { "no jump plate (Jump plates at road ends turns them on)" };
-        self.status = format!("gap on branch {k}'s road, {from:.0} – {to:.0} from the fork: {plates}");
+        self.status = format!("gap on branch B{}, {from:.0} – {to:.0} from the fork: {plates}", k + 1);
         Ok(())
     }
 
+    /// The user chose `mode`: the road is worked on in it from now on.
     pub(super) fn set_mode(&mut self, mode: Mode) {
+        self.chosen = mode;
+        self.placing = None;
+        self.enter_mode(mode);
+    }
+
+    /// Show `mode` for now (a brush needs it); the chosen one comes back with
+    /// the next click on the road.
+    pub(super) fn enter_mode(&mut self, mode: Mode) {
         let changed = mode != self.mode;
         let entered = mode == Mode::Texture && changed;
         self.mode = mode;
@@ -1382,11 +1584,16 @@ impl TrackTab {
         }
     }
 
-    /// The mode that suits `focus`: open and closed roads alike belong to Track mode.
+    /// The mode for `focus`. A click on the road never leaves the mode the
+    /// user chose: in Surface mode all of the road is there to put things on, in
+    /// Decorate mode its body is. Only what the chosen mode has no tools for
+    /// brings up another.
     fn mode_for(&self, focus: Focus) -> Option<Mode> {
-        match focus {
-            Focus::WholeRoad(_) => Some(Mode::Track),
-            focus => focus.mode(),
+        match (self.chosen, focus) {
+            (_, Focus::Nothing | Focus::Object | Focus::Pad) => focus.mode(),
+            (Mode::Surface, _) => Some(Mode::Surface),
+            (Mode::Decorate, Focus::Spot(_) | Focus::Stretch(..)) => Some(Mode::Decorate),
+            _ => focus.mode(),
         }
     }
 
@@ -1422,9 +1629,17 @@ impl TrackTab {
         })
     }
 
-    /// The mode follows the selection: when what is selected changes, the
-    /// mode that suits it is chosen. A mode picked by hand (F1…F5, the
-    /// badge) stays until the selection changes again.
+    /// The branch that is selected.
+    fn branch_in_hand(&self) -> Option<usize> {
+        match self.doc.effect() {
+            Some(crate::layout_doc::EffectRef::Branch(k)) if k < self.doc.layout.branches.len() => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The mode follows the selection where the chosen one does not suit it
+    /// (see [`Self::mode_for`]). A mode picked by hand stays at least until the
+    /// selection changes.
     pub(super) fn follow_focus(&mut self) {
         self.lap_was_open = self.doc.layout.open;
         let focus = self.focus();
@@ -1434,11 +1649,18 @@ impl TrackTab {
             if let Some(mode) = self.mode_for(focus).filter(|_| self.mode != Mode::Texture) {
                 self.mode = mode;
             }
+            // Pads go where the cursor is: on the point just selected.
+            if self.mode == Mode::Surface
+                && let Some((RoadId::Lap, i)) = self.doc.picked()
+                && let Some(at) = self.doc.lap_distance_of(i)
+            {
+                (self.timeline.cursor, self.timeline.range, self.cursor_across) = (Some(at), None, None);
+            }
             // In Texture mode a spot or a stretch brings up the design drawn there.
             if self.mode == Mode::Texture {
                 self.design_under_selection();
             }
-            // A stretch brings up the Filter tab with what lies on it open
+            // A stretch brings up the Outliner with what lies on it open
             // (not in Texture mode: the designer stays).
             if matches!(focus, Focus::Stretch(..)) && self.mode != Mode::Texture {
                 let inside = self.stretch_items();
@@ -1461,19 +1683,14 @@ impl TrackTab {
     /// A button for command `id` (labelled `text`, else its name) with its
     /// key in the current mode; when it cannot run it is greyed and says
     /// why when hovered.
-    fn command_button(&mut self, ui: &mut egui::Ui, id: &'static str, text: Option<egui::WidgetText>, look: Look) {
+    fn command_button(&mut self, ui: &mut egui::Ui, id: &'static str, text: Option<egui::WidgetText>) {
         let Some(command) = find(id) else { return };
         let state = self.command_state(id);
         let key = self.key_of(self.mode, id);
         // An icon or a short name needs the command's full name in its tip.
         let name = if text.is_some() { format!("{} — ", command.label) } else { String::new() };
         let hint = if key.is_empty() { format!("{name}{}", command.about) } else { format!("{name}{}  ({key})", command.about) };
-        let button = egui::Button::new(text.unwrap_or_else(|| command.label.into()));
-        let button = match look {
-            Look::Small => button.small(),
-            // Like the menu bar's entries: no outline until the pointer is on it.
-            Look::Flat => button.frame_when_inactive(false),
-        };
+        let button = egui::Button::new(text.unwrap_or_else(|| command.label.into())).small();
         let button = ui.add_enabled(state.is_ok(), button).on_hover_text(hint);
         let button = match &state {
             Err(reason) => button.on_disabled_hover_text(format!("{name}{} — {reason}", command.about)),
@@ -1492,7 +1709,13 @@ impl TrackTab {
     pub(super) fn command_buttons(&mut self, ui: &mut egui::Ui, ids: &[&'static str]) {
         ui.horizontal_wrapped(|ui| {
             for &id in ids {
-                self.command_button(ui, id, None, Look::Small);
+                // (These two do another thing to objects.)
+                let text = match id {
+                    "track.level" => Some("Level points".into()),
+                    "track.reset_bank" => Some("Reset bank".into()),
+                    _ => None,
+                };
+                self.command_button(ui, id, text);
             }
         });
     }
@@ -1580,6 +1803,7 @@ impl TrackTab {
     /// Whether a toolbar command represents a currently armed/toggled tool.
     fn is_tool_active(&self, id: &str) -> bool {
         match id {
+            id if self.placing == Some(id) => true,
             "road.draw" => self.road_draw.is_some(),
             "road.draw_branch" => self.draw.is_some(),
             "decorate.stamp" => self.stamp.is_some(),
@@ -1654,16 +1878,9 @@ impl TrackTab {
                 .response
                 .on_hover_text("Click to jump back multiple undo steps at once");
             }
-            let save_accent = self.doc.dirty.then_some(crate::theme::ACCENT_AMBER);
+            let save_accent = self.doc.dirty.then_some(crate::theme::palette(ui.ctx()).amber);
             let save_tip = if self.doc.dirty { "Save layout.json (Ctrl+S) — unsaved changes" } else { "Save layout.json (Ctrl+S)" };
-            let mut save_btn = egui::Button::new("💾")
-                .min_size(egui::vec2(24.0, 22.0))
-                .corner_radius(egui::CornerRadius::ZERO)
-                .stroke(egui::Stroke::NONE);
-            if let Some(ac) = save_accent {
-                save_btn = save_btn.fill(egui::Color32::from_rgba_unmultiplied(ac.r(), ac.g(), ac.b(), 40));
-            }
-            if ui.add(save_btn).on_hover_text(save_tip).clicked() {
+            if crate::theme::icon_button(ui, crate::theme::Icon::Save, true, save_accent, save_tip).clicked() {
                 let r = self.run_command("file.save");
                 self.edited(r);
             }
@@ -1674,7 +1891,7 @@ impl TrackTab {
             {
                 let pal = crate::theme::palette(ui.ctx());
                 let editorial = crate::theme::current(ui.ctx()) == crate::theme::AppTheme::EditorialBlack;
-                let resolved = self.doc.layout.atmosphere.resolve(self.slot);
+                let resolved = self.doc.layout.atmosphere.resolve(self.sky_slot());
                 let (pill_rect, pill_resp) = ui.allocate_exact_size(egui::vec2(102.0, 22.0), egui::Sense::click());
                 let p = ui.painter();
                 if pill_resp.hovered() {
@@ -1757,17 +1974,17 @@ impl TrackTab {
                     }
                 };
                 if ui.add(btn).on_hover_text(mode.about()).clicked() {
-                    self.studio_open = false;
+                    self.set_studio(None);
                     self.set_mode(mode);
                 }
             }
             crate::theme::bar_divider(ui);
             {
-                let sc = egui::Color32::from_rgb(175, 120, 255);
+                let sc = super::studio::COLOUR;
                 let mut studio_btn = egui::Button::new(if self.studio_open {
-                    egui::RichText::new("F6 🎬 Studio").font(btn_font.clone()).color(egui::Color32::WHITE)
+                    egui::RichText::new("F6 Studio").font(btn_font.clone()).color(egui::Color32::WHITE)
                 } else {
-                    egui::RichText::new("F6 🎬 Studio").font(btn_font.clone())
+                    egui::RichText::new("F6 Studio").font(btn_font.clone())
                 })
                 .min_size(egui::vec2(0.0, 22.0))
                 .corner_radius(egui::CornerRadius::ZERO)
@@ -1779,17 +1996,18 @@ impl TrackTab {
                 }
                 if ui
                     .add(studio_btn)
-                    .on_hover_text("Stage Studio (F6): Animation Studio, World & Atmosphere, Zones & Hazards, Walls & Lights")
+                    .on_hover_text(super::studio::ABOUT)
                     .clicked()
                 {
-                    self.studio_open = !self.studio_open;
+                    self.toggle_studio();
                 }
             }
 
             // Zone 3: Active Mode's Core Tools.
             let toggles = egui::Id::new("gx_toolbar_toggles");
             let reserved: f32 = ui.ctx().data(|d| d.get_temp(toggles)).unwrap_or(250.0);
-            let groups = toolbar_groups(self.mode);
+            // (No tool of a mode works in the Studio.)
+            let groups = if self.studio_open { &[] } else { toolbar_groups(self.mode) };
             let (pad, gap) = (ui.spacing().button_padding.x * 2.0, 1.0);
             let tools: Vec<(usize, &'static str, egui::text::LayoutJob)> = groups
                 .iter()
@@ -1834,9 +2052,9 @@ impl TrackTab {
                     } else {
                         format!("{} {}", short_name(id), short_key(&key))
                     };
-                    self.command_button(ui, id, Some(plain.into()), Look::Small);
+                    self.command_button(ui, id, Some(plain.into()));
                 } else {
-                    self.command_button(ui, id, Some(job.clone().into()), Look::Small);
+                    self.command_button(ui, id, Some(job.clone().into()));
                 }
             }
             if shown < tools.len() {
@@ -1860,7 +2078,7 @@ impl TrackTab {
     }
 
     /// The inspector: what is selected, and the current mode's tools for
-    /// it. Another mode (F1…F5) shows other tools for the same thing; the
+    /// it. Another mode (F1…F4) shows other tools for the same thing; the
     /// mode itself is named in the status bar only.
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
         let focus = self.focus();
@@ -1891,54 +2109,133 @@ impl TrackTab {
             },
             Focus::Spot(_) => format!("Road · at {:.0}", self.timeline.cursor.unwrap_or(0.0)),
         };
-        ui.horizontal(|ui| {
-            ui.strong(what);
-        });
+        ui.add(egui::Label::new(egui::RichText::new(&what).strong()).truncate()).on_hover_text(what);
         let tools: &[&'static str] = match (focus, self.mode) {
-            (_, Mode::Texture) => &["track.build"],
+            (_, Mode::Texture) => &[],
             (Focus::Object, Mode::Decorate | Mode::Track | Mode::Surface) => &["object.duplicate", "object.turn_left", "object.turn_right", "object.bigger", "object.smaller", "object.level", "edit.delete"],
             (Focus::Spot(_) | Focus::Stretch(..), Mode::Surface) => &["add.boost", "add.recover", "add.jump", "add.ice", "add.dirt", "add.damage"],
-            (Focus::Spot(_) | Focus::Stretch(..), Mode::Track) => &["road.cut", "road.gap", "add.pipe", "add.rails", "add.profile", "add.branch", "road.draw_branch"],
+            (Focus::Spot(_) | Focus::Stretch(..), Mode::Track) => &["road.cut", "road.gap", "add.pipe", "add.rails", "add.profile", "add.branch", "road.draw_branch", "goal.start_here", "goal.here"],
             (Focus::Spot(_) | Focus::Stretch(..), Mode::Decorate) => &[],
-            (Focus::WholeRoad(_), _) => &["road.splice", "road.hide", "road.delete"],
+            (Focus::WholeRoad(_), _) => &["road.splice", "goal.here", "road.ground", "road.hide", "road.delete"],
             (Focus::Point, Mode::Track) => &["road.add_node", "road.cut", "road.connect", "road.close", "track.smooth", "track.level", "track.reset_bank", "edit.delete"],
+            (Focus::Point, Mode::Surface) => &["add.boost", "add.recover", "add.jump", "add.ice", "add.dirt", "add.damage", "edit.delete"],
             (Focus::Point, _) => &["edit.delete"],
             // A node of a branch's route B.
             (Focus::Shape, Mode::Track) if self.doc.route_point().is_some() => &["road.add_node", "edit.duplicate", "edit.hide", "edit.delete"],
+            // A click on a branch's road.
+            (Focus::Shape, Mode::Surface) if self.route_cursor().is_some() => &["add.boost", "add.recover", "add.jump", "add.ice", "add.dirt", "add.damage", "edit.duplicate", "edit.hide", "edit.delete"],
             (Focus::Shape | Focus::Pad, _) => &["edit.duplicate", "edit.hide", "edit.delete"],
-            (Focus::Nothing, Mode::Track) => &["road.draw", "road.draw_branch", "file.import_road", "road.next_end", "road.close", "road.jump_plates"],
+            (Focus::Nothing, Mode::Track) => &["road.draw", "road.draw_branch", "file.import_road", "goal.window", "road.next_end", "road.close"],
             (Focus::Nothing, Mode::Surface) => &["edit.select_all"],
-            (Focus::Nothing, Mode::Decorate) => &["file.import_road"],
+            (Focus::Nothing, Mode::Decorate) => &[],
         };
+        let course_road = self.doc.layout.is_course_road();
         self.command_buttons(ui, tools);
         match (focus, self.mode) {
-            // Decorate a road: what it is drawn with.
+            (Focus::Nothing | Focus::Spot(_) | Focus::Stretch(..), _) if course_road => {
+                ui.weak("The course as it is in the game. Click a point of the road to move, bank or widen it there. To put more on the road it is changed to normal points first; you are asked.");
+            }
             (Focus::Spot(_) | Focus::Stretch(..) | Focus::Nothing, Mode::Decorate) => {
-                ui.weak("Road and barrier look (the whole track):");
-                self.texture_fields(ui);
+                ui.weak("Drag a model from Assets onto the track, or take one in hand there and click where copies go. What the road is drawn with is in Texture mode (F4).");
             }
             (Focus::Spot(_), Mode::Surface) => {
                 ui.weak("Pads go where the cursor is. Shift+click the road marks a stretch.");
             }
             (Focus::Stretch(..), Mode::Surface) => {
-                ui.weak("The Filter tab lists what lies on this stretch.");
+                ui.weak("The Outliner lists what lies on this stretch.");
             }
             (Focus::Spot(_), Mode::Track) => {
-                ui.weak("Shift+click the road marks a stretch: its pads, rails and shapes open in the Filter tab.");
+                ui.weak("Shift+click the road marks a stretch: its pads, rails and shapes open in the Outliner.");
             }
             (Focus::Nothing, Mode::Surface) => {
-                ui.weak("Click the road to place pads and surfaces there.");
+                ui.weak("Take a tool from the bar above and click the road: one goes there with each click.");
             }
             (Focus::WholeRoad(_), _) => {
                 ui.weak("Drag the road to move it; an arrow moves it one way; the ring turns it (Shift: 15° steps).");
-                ui.weak("Green lines show where it would join the lap, red rings the lap points it would replace: Insert road into the lap (I) does it. Or drag one of its ends onto another road's end to join them.");
+                let key = self.key_of(self.mode, "road.splice");
+                ui.weak(format!("Green lines show where it would join the lap, red rings the lap points it would replace: Insert road into the lap ({key}) does it. Or drag one of its ends onto another road's end to join them."));
             }
             _ => {}
         }
     }
 
-    /// The command bar: `;` opens it; type to find a command, ↑/↓ to pick,
-    /// Enter to run, Esc to close.
+    pub(super) fn open_prefs(&mut self, page: super::prefs::Page) {
+        (self.prefs.open, self.prefs.page) = (true, page);
+    }
+
+    /// Inspect with the track's own settings.
+    fn show_course_settings(&mut self) {
+        self.set_studio(None);
+        if self.mode == Mode::Texture {
+            self.set_mode(Mode::Track);
+        }
+        self.select_nothing();
+        self.show_tab(super::SideTab::Inspect);
+    }
+
+    /// What the command bar lists for `query`: commands; after `@` what is on
+    /// the track; after `#` settings.
+    fn found(&self, query: &str) -> Vec<Found> {
+        let query = query.trim();
+        let holds = |text: &str, words: &str| {
+            let text = text.to_lowercase();
+            words.to_lowercase().split_whitespace().all(|word| text.contains(word))
+        };
+        if let Some(words) = query.strip_prefix('#') {
+            return SETTINGS.iter().filter(|(name, about, _)| holds(&format!("{name} {about}"), words)).map(|&(name, about, go)| Found { name: name.into(), about: about.into(), go: Go::Set(go) }).collect();
+        }
+        if let Some(words) = query.strip_prefix('@') {
+            let layout = &self.doc.layout;
+            let items = crate::items::all(layout).into_iter().filter_map(|id| {
+                let clip = crate::items::clip(layout, id)?;
+                let (from, to) = clip.span();
+                let road = id.branch().map_or("lap road".to_string(), |k| format!("branch B{}", k + 1));
+                Some(Found { name: clip.kind_name().into(), about: format!("{from:.0} – {to:.0} · {road}"), go: Go::Item(id) })
+            });
+            let objects = crate::objects::object_ids(layout).into_iter().filter_map(|id| {
+                let (asset, at, ..) = crate::objects::object_asset(layout, id)?;
+                Some(Found { name: asset.label(), about: format!("model at x {:.0}  y {:.0}  z {:.0}", at[0], at[1], at[2]), go: Go::Object(id) })
+            });
+            let roads = (0..layout.roads.len()).map(|r| Found { name: format!("Road {}", r + 1), about: format!("{} points, beside the lap{}", layout.roads[r].points.len(), if layout.roads[r].ground { ", solid ground" } else { "" }), go: Go::Road(r) });
+            let points = (0..layout.points.len()).map(|i| Found { name: format!("Point {i}"), about: "control point of the lap road".into(), go: Go::Point(i) });
+            return items.chain(objects).chain(roads).chain(points).filter(|f| holds(&format!("{} {}", f.name, f.about), words)).collect();
+        }
+        search(query).into_iter().map(|c| Found { name: c.label.into(), about: c.about.into(), go: Go::Run(c.id) }).collect()
+    }
+
+    /// Do what a line of the command bar says.
+    fn go(&mut self, go: Go) -> Result<(), String> {
+        let mut show = true;
+        match go {
+            Go::Run(id) => return self.run_command(id),
+            Go::Item(id) => {
+                self.select_nothing();
+                self.doc.select_effect(Some(id));
+                self.reveal_in_timeline(id);
+            }
+            Go::Object(id) => self.select_objects(vec![id]),
+            Go::Point(i) => {
+                self.select_nothing();
+                self.doc.select_point(Some(i));
+            }
+            Go::Road(r) => {
+                self.select_nothing();
+                self.select_whole_road(r);
+            }
+            Go::Set(open) => {
+                show = false;
+                open(self);
+            }
+        }
+        if show {
+            let _ = self.run_command("view.frame");
+        }
+        self.status.clear();
+        Ok(())
+    }
+
+    /// The command bar: `;` opens it; type to find a command (`@`: something
+    /// on the track, `#`: a setting), ↑/↓ to pick, Enter to run, Esc to close.
     pub(super) fn command_bar(&mut self, ctx: &egui::Context) {
         if self.bar.is_none() {
             if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Semicolon)) {
@@ -1972,7 +2269,7 @@ impl TrackTab {
             release(ctx);
             return;
         }
-        let matches = search(&bar.query);
+        let matches = self.found(&bar.query);
         if down {
             bar.picked += 1;
         }
@@ -1980,32 +2277,36 @@ impl TrackTab {
             bar.picked = bar.picked.saturating_sub(1);
         }
         bar.picked = bar.picked.min(matches.len().saturating_sub(1));
-        let mut run: Option<&'static str> = if enter { matches.get(bar.picked).map(|c| c.id) } else { None };
+        let mut run: Option<Go> = if enter { matches.get(bar.picked).map(|f| f.go) } else { None };
         let before = bar.query.clone();
         egui::Area::new(egui::Id::new("command_bar")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0)).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(560.0);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                let field = ui.add(egui::TextEdit::singleline(&mut bar.query).id(field_id).hint_text("Search commands…").desired_width(f32::INFINITY));
+                let field = ui.add(egui::TextEdit::singleline(&mut bar.query).id(field_id).hint_text("Find a command… @ something on the track, # a setting").desired_width(f32::INFINITY));
                 field.request_focus();
                 ui.separator();
                 if matches.is_empty() {
-                    ui.weak("No command matches.");
+                    ui.weak("Nothing matches.");
                 }
                 let weak = ui.visuals().weak_text_color();
                 // A window of rows around the picked one.
                 let first = bar.picked.saturating_sub(9);
-                for (row, command) in matches.iter().enumerate().skip(first).take(12) {
-                    let state = self.command_state(command.id);
+                for (row, found) in matches.iter().enumerate().skip(first).take(12) {
+                    let command = match found.go {
+                        Go::Run(id) => id,
+                        _ => "",
+                    };
+                    let state = if command.is_empty() { Ok(()) } else { self.command_state(command) };
                     ui.horizontal(|ui| {
                         // The name with its key right after it, in a column of their own.
                         ui.allocate_ui_with_layout(egui::vec2(250.0, ui.spacing().interact_size.y), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let name = egui::RichText::new(command.label);
+                            let name = egui::RichText::new(&found.name);
                             if ui.selectable_label(row == bar.picked, if state.is_ok() { name } else { name.color(weak) }).clicked() {
-                                run = Some(command.id);
+                                run = Some(found.go);
                             }
                             // Lit: the key works in this mode. Dull: it is another mode's key.
-                            match self.key_of_anywhere(command.id) {
+                            match self.key_of_anywhere(command) {
                                 Some((key, mode)) if mode == self.mode => {
                                     ui.label(egui::RichText::new(short_key(&key)).color(mode.colour()));
                                 }
@@ -2019,7 +2320,7 @@ impl TrackTab {
                         });
                         // What it does; or why it cannot run now.
                         ui.label(egui::RichText::new(match &state {
-                            Ok(()) => brief(command.about),
+                            Ok(()) => brief(&found.about),
                             Err(reason) => format!("✖ {}", brief(reason)),
                         })
                         .color(weak));
@@ -2032,10 +2333,11 @@ impl TrackTab {
         if bar.query != before {
             bar.picked = 0;
         }
-        match run.map(|id| (id, self.run_command(id))) {
+        match run.map(|go| (go, self.go(go))) {
             // Done: the bar closes.
-            Some((id, Ok(()))) => {
+            Some((go, Ok(()))) => {
                 release(ctx);
+                let Go::Run(id) = go else { return };
                 if self.status.is_empty() || !matches!(id, "view.save" | "road.jump_plates" | "track.stop" | "file.save" | "road.splice") {
                     self.status = find(id).map_or(String::new(), |c| c.label.to_string());
                 }
@@ -2051,7 +2353,7 @@ impl TrackTab {
 }
 
 /// `docs/wiki/commands.md`: every command with its key in every mode, and
-/// the key lists of the 3D view, the timeline and the test controller.
+/// the key lists of the 3D view, the lap strip and the test controller.
 /// Written from the tables the editor itself runs on, so the page cannot
 /// drift from them (`the_wiki_lists_every_command_and_key`).
 #[cfg(test)]
@@ -2101,7 +2403,7 @@ and wins over the first. To give a command your own key, see [Customizing](custo
             false => page.push_str(&format!("| `{}` | {} |\n", cell(keys), cell(what))),
         }
     }
-    page.push_str("\n## The timeline\n\n");
+    page.push_str("\n## The lap strip\n\n");
     for line in super::timeline_ui::SHORTCUTS.lines() {
         for part in line.split(" · ") {
             page.push_str(&format!("- {}\n", part.trim()));

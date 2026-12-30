@@ -190,3 +190,18 @@ fn a_stretch_of_every_retail_course_goes_into_a_lap() {
     println!("{went} stretches went into the lap; {} refused: {refused:#?}", refused.len());
     assert!(went >= 60, "{went} went in; refused: {refused:#?}");
 }
+
+#[test]
+fn an_untouched_course_layout_bends_nothing_even_when_read_back() {
+    let Some(courses) = courses() else { return };
+    for (name, coli) in courses {
+        let stage: u8 = name.trim_start_matches("COLI_COURSE").trim_end_matches(".lz").parse().unwrap();
+        let graph = read_track_graph(&coli).unwrap();
+        let layout = gx_track::layout::Layout::from_course(stage, &graph).unwrap();
+        layout.check().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let read: gx_track::layout::Layout = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
+        let lens = read.course_lens().unwrap();
+        let baseline = gx_track::refit::baseline(&graph, &lens).unwrap();
+        assert_eq!(apply(&graph, &baseline, &lens).unwrap().graph, graph, "{name}");
+    }
+}

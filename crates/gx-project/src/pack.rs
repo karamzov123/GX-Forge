@@ -261,9 +261,19 @@ fn corpus(
     if let Some(layout) = layout {
         collect_layout_stages(layout, &mut stages);
     }
+    // The sky's course and its venue's archive ([`crate::sky`]): named by the
+    // layout, or the slot's own.
+    let atmosphere: gx_track::atmosphere::VenueAtmosphere =
+        layout.and_then(|l| l.get("atmosphere")).and_then(|a| serde_json::from_value(a.clone()).ok()).unwrap_or_default();
+    let skies: std::collections::BTreeSet<u8> = atmosphere.layers(course.get()).iter().filter_map(|l| l.retail_course()).collect();
+    // (A placed model may be the venue's too.)
+    let placed = layout.and_then(|l| l.get("retail_scenery")).and_then(|s| s.as_array()).into_iter().flatten().filter_map(|m| m.get("stage")?.as_u64()?.try_into().ok());
+    let venues: std::collections::BTreeSet<u8> = placed.chain(skies.iter().copied()).collect();
+    let archives: Vec<String> = venues.iter().filter_map(|&c| gx_track::atmosphere::bg_archive_for_slot(c)).map(|stem| format!("bg/{stem}.")).collect();
+    stages.extend(&skies);
     let mut out = Vec::new();
     for entry in disc.files() {
-        if !entry.path.starts_with("stage/") {
+        if !entry.path.starts_with("stage/") && !archives.iter().any(|a| entry.path.starts_with(a.as_str())) {
             continue;
         }
         if let Some(stage) = stage_number_of(&entry.path)
@@ -533,8 +543,11 @@ impl CoursePack {
 }
 
 /// The track's outline and size for [`TrackInfo`].
-pub fn track_info(track: &gx_track::generate::GeneratedTrack, width: f32) -> TrackInfo {
-    let samples = track.road_samples();
+pub fn track_info(track: &gx_track::generate::GeneratedTrack, width: f32, raced: &gx_track::layout::Layout) -> TrackInfo {
+    let mut samples = track.road_samples();
+    if let Some(way) = &raced.way {
+        samples.retain(|s| s.distance <= way.lap);
+    }
     let lap = samples.last().map_or(0.0, |s| s.distance);
     let mut outline = Vec::new();
     let mut next = 0.0;

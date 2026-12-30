@@ -32,15 +32,22 @@ pub mod capabilities;
 pub use capabilities::{CapabilityGauge, CapabilityLevel, GcCapabilities};
 
 pub mod follow;
+mod goal;
+mod lanes;
 pub use follow::SceneryReport;
 
+pub mod course;
 mod lens;
 pub use lens::{LENS_ASSET, LensReport};
 
 pub mod designs;
 pub mod looks;
+pub mod road_art;
 pub mod scenery;
+pub mod sky;
+mod own_sky;
 pub mod pack;
+pub mod replace;
 pub use scenery::{PlacedModel, SCENERY_ASSET};
 
 /// What [`ProjectFolder::edit_track_graph`] did: the track-graph edit and
@@ -77,6 +84,8 @@ pub enum ProjectError {
     InvalidAssetName(String),
     #[error("project contains unlisted or missing files: {0}")]
     UnlistedProjectEntry(String),
+    #[error("{} already exists: choose another name", .0.display())]
+    Exists(PathBuf),
     #[error("project verification failed: {0}")]
     Verification(String),
     #[error("project path is a symlink: {0}")]
@@ -166,6 +175,14 @@ pub struct ProjectVerification {
     pub coli: FileVerification,
     pub assets: Vec<FileVerification>,
     pub coli_provenance_matches: bool,
+}
+
+/// The game's own code (`main.rel`), packed and encrypted.
+const MODULE: &str = "enemy_line/line__.bin";
+
+/// The stage model of moving part `i`.
+fn moving_model(i: usize) -> String {
+    format!("GXF_MOVE{}", i + 1)
 }
 
 impl ProjectFolder {
@@ -352,15 +369,45 @@ impl ProjectFolder {
         track: &gx_track::generate::GeneratedTrack,
         effects: &gx_track::generate::Effects,
     ) -> Result<usize, ProjectError> {
-        let polygons = track
+        self.generate_surfaces_beside(track, effects, &[], false)
+    }
+
+    /// [`Self::generate_surfaces`], with `kept` staying as they are, and with
+    /// `own_boards` the course's boost boards too.
+    pub(crate) fn generate_surfaces_beside(
+        &mut self,
+        track: &gx_track::generate::GeneratedTrack,
+        effects: &gx_track::generate::Effects,
+        kept: &[gx_formats::coli_layout::SurfacePolygon],
+        own_boards: bool,
+    ) -> Result<usize, ProjectError> {
+        let mut polygons = track
             .surface_polygons(effects)
             .map_err(|error| ProjectError::Verification(error.to_string()))?;
+        polygons.extend_from_slice(kept);
         let mut bytes = gx_formats::coli_layout::replace_static_surfaces(self.coli.bytes(), &polygons)?;
-        bytes = place_dash_boards(bytes, track, effects, self.dash_board().is_some())?;
+        if !own_boards {
+            bytes = place_dash_boards(bytes, track, effects, self.dash_board().is_some())?;
+        }
         let coli = gx_formats::coli::ColiFile::from_bytes(&bytes)?;
         coli.validate_bounds()?;
         self.coli = coli;
         Ok(polygons.len())
+    }
+
+    /// Give the course the moving parts of `track`, which are drawn with the
+    /// models [`Self::generate_visuals`] made for them. Returns how many.
+    fn add_moving_parts(&mut self, track: &gx_track::generate::GeneratedTrack) -> Result<usize, ProjectError> {
+        let cells: Vec<_> = track
+            .moving_parts()
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| gx_formats::coli_layout::MovingCell { pivot: part.pivot, keys: part.movement.keys(part.pivot), once: part.movement.once(), polygons: part.polygons, model: moving_model(i) })
+            .collect();
+        if !cells.is_empty() {
+            self.coli = gx_formats::coli::ColiFile::from_bytes(&gx_formats::coli_layout::append_moving_cells(self.coli.bytes(), &cells)?)?;
+        }
+        Ok(cells.len())
     }
 
     /// Rung 3m: redraw the in-race minimap for `track` as seen by the
@@ -374,6 +421,15 @@ impl ProjectFolder {
         destination: CourseSlot,
     ) -> Result<[f32; 4], ProjectError> {
         let camera = self.minimap_camera(destination)?;
+        self.draw_minimap(track, &camera)
+    }
+
+    /// The same through `camera`.
+    fn draw_minimap(
+        &mut self,
+        track: &gx_track::generate::GeneratedTrack,
+        camera: &gx_formats::minimap::MinimapCamera,
+    ) -> Result<[f32; 4], ProjectError> {
         let prefix = format!("{:02}", self.target_slot.get());
         let (gma_name, tpl_name) = (format!("stage/st{prefix}.gma.lz"), format!("stage/st{prefix}.tpl.lz"));
         let asset = |name: &str| {
@@ -390,7 +446,7 @@ impl ProjectFolder {
             .ok_or_else(|| ProjectError::Verification(format!("{gma_name} has no C??_MAP model")))?;
         let model = &gma[start..end];
         let configs = model.get(0x18..0x1a).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize);
-        let images = gx_track::minimap::render(track, &camera);
+        let images = gx_track::minimap::render(track, camera);
         let mut tpl = lz::decompress(&asset(&tpl_name)?.bytes)?;
         for config in 0..configs {
             let at = 0x40 + 0x20 * config + 4;
@@ -425,6 +481,32 @@ impl ProjectFolder {
         Ok(gx_formats::minimap::camera(&self.main_rel()?, u16::from(slot.get()))?)
     }
 
+    /// Take the game's module (`enemy_line/line__.bin`) from `disc`, with
+    /// `camera` for `slot` when it has another: it keeps what other courses
+    /// were given there. Its length on the disc stays.
+    fn set_map_camera(&mut self, disc: &Disc, slot: CourseSlot, camera: Option<gx_formats::minimap::MinimapCamera>) -> Result<(), ProjectError> {
+        use gx_formats::{line, minimap};
+        let id = u16::from(slot.get());
+        let Some(asset) = self.assets.iter_mut().find(|asset| asset.name == MODULE) else { return Ok(()) };
+        let mut bytes = disc.read(MODULE)?;
+        if let Some(camera) = camera.filter(|_| minimap::has_own_camera(id)) {
+            let mut rel = line::decode_main_rel(&bytes, line::Region::Int)?;
+            if minimap::camera(&rel, id).ok() != Some(camera) {
+                minimap::set_camera(&mut rel, id, &camera)?;
+                // The game reads the length of the stream from its header:
+                // what is left of the file's place is never looked at.
+                let mut packed = line::encode_main_rel(&rel, line::Region::Int);
+                if packed.len() > bytes.len() {
+                    return Err(ProjectError::Verification("the game's module with this track's map camera is larger than its place on the disc".into()));
+                }
+                packed.resize(bytes.len(), 0);
+                bytes = packed;
+            }
+        }
+        asset.bytes = bytes;
+        Ok(())
+    }
+
     /// Every retail slot with a usable minimap camera, decoding main.rel once.
     pub fn minimap_cameras(&self) -> Result<Vec<(CourseSlot, gx_formats::minimap::MinimapCamera)>, ProjectError> {
         let rel = self.main_rel()?;
@@ -441,8 +523,8 @@ impl ProjectFolder {
         let line = self
             .assets
             .iter()
-            .find(|asset| asset.name == "enemy_line/line__.bin")
-            .ok_or_else(|| ProjectError::MissingProjectColiAsset("enemy_line/line__.bin".into()))?;
+            .find(|asset| asset.name == MODULE)
+            .ok_or_else(|| ProjectError::MissingProjectColiAsset(MODULE.into()))?;
         Ok(gx_formats::line::decode_main_rel(&line.bytes, gx_formats::line::Region::Int)?)
     }
 
@@ -476,7 +558,7 @@ impl ProjectFolder {
         // Road runs and tube walls share the road material; the walls are a
         // second, unlit submesh, as retail Long Pipe draws its pipes (the
         // lit walls rendered black in rungs 4c and 4d).
-        let (mut lit, tube) = (track.road_strips_without(visuals.sections, &visuals.undrawn), track.tube_strips(visuals.sections));
+        let (mut lit, tube) = (track.road_strips_without(visuals.sections, &visuals.undrawn), track.tube_strips_without(visuals.sections, &visuals.tube_undrawn));
         let mut unlit = Vec::new();
         if visuals.road_unlit {
             unlit.append(&mut lit);
@@ -490,8 +572,23 @@ impl ProjectFolder {
             gx_track::generate::retile_road_strips(&mut lit, texture.across, texture.along);
             gx_track::generate::retile_road_strips(&mut unlit, texture.across, texture.along);
         }
-        let road = gx_formats::gcmf::strip_model_with_unlit(&road_template, *road_submesh, &lit, &unlit)?;
+        // (Retail looks may cover the whole road.)
+        let road = if lit.is_empty() && unlit.is_empty() {
+            gx_formats::gcmf::empty_model(&road_template)?
+        } else {
+            gx_formats::gcmf::strip_model_with_unlit(&road_template, *road_submesh, &lit, &unlit)?
+        };
         gma = gx_formats::gma::resize_model(&gma, road_model, &road)?;
+        // What moves is drawn as road, each part a model of its own.
+        for (i, part) in track.moving_parts().iter().enumerate() {
+            let mut strips = part.strips.clone();
+            if let Some(texture) = &visuals.custom.road_texture {
+                gx_track::generate::retile_road_strips(&mut strips, texture.across, texture.along);
+            }
+            let (lit, unlit) = if visuals.road_unlit { (Vec::new(), strips) } else { (strips, Vec::new()) };
+            let model = gx_formats::gcmf::strip_model_with_unlit(&road_template, *road_submesh, &lit, &unlit)?;
+            gma = gx_formats::gma::append_models(&gma, &[(moving_model(i).as_str(), model.as_slice())])?;
+        }
         if let Some((barrier_model, barrier_submesh)) = &visuals.barrier {
             // Barriers line road runs only; a whole-lap tube has none, and the
             // model is emptied so the retail one does not show either.
@@ -574,15 +671,16 @@ impl ProjectFolder {
     /// (imported before it was, or slots 49/50) are left alone.
     pub fn generate_course_preview(&mut self, track: &gx_track::generate::GeneratedTrack) -> Result<(), ProjectError> {
         let prefix = format!("{:02}", self.target_slot.get());
-        let (name, model) = (format!("stage/selst{prefix}.gma.lz"), format!("SEL{prefix}_COURSE"));
+        // (Course 21 names it the other way round.)
+        let (name, names) = (format!("stage/selst{prefix}.gma.lz"), [format!("SEL{prefix}_COURSE"), format!("SEL_COURSE{prefix}")]);
         let Some(asset) = self.assets.iter_mut().find(|asset| asset.name == name) else {
             return Ok(());
         };
         let original = lz::decompress(&asset.bytes)?;
-        let (_, start, end) = gx_formats::gma::named_models(&original)?
+        let (model, start, end) = gx_formats::gma::named_models(&original)?
             .into_iter()
-            .find(|entry| entry.0 == model)
-            .ok_or_else(|| ProjectError::Verification(format!("{name} has no model {model}")))?;
+            .find(|entry| names.contains(&entry.0))
+            .ok_or_else(|| ProjectError::Verification(format!("{name} has no model {}", names[0])))?;
         let template = &original[start..end];
         // 0x60 header, 0x60 submesh header, a NOP, then 4 vertices of 32
         // bytes per section (both sides) plus 3 bytes per strip.
@@ -996,7 +1094,7 @@ impl ProjectFolder {
             let _ = fs::remove_dir_all(&temporary);
             return Err(io_err(destination, source));
         }
-        Ok(())
+        gx_formats::disc_writer::settle(destination).map_err(|source| io_err(destination, source))
     }
 
     fn write_directory(&self, directory: &Path) -> Result<(), ProjectError> {
@@ -1531,7 +1629,8 @@ fn place_dash_boards(
     type Rot = [[f32; 3]; 3];
     let objects = dynamic_objects(&bytes)?;
     let is_dash = |o: &gx_formats::coli_layout::DynamicObjectInfo| o.models.iter().any(|m| m.starts_with("DASH"));
-    let boards: Vec<_> = objects.iter().filter(|o| o.models.iter().any(|m| m == "DASH01_BOARD")).collect();
+    let shown = |o: &gx_formats::coli_layout::DynamicObjectInfo| o.flags & gx_formats::coli::flags::OBJECT_HIDDEN == 0;
+    let boards: Vec<_> = objects.iter().filter(|o| shown(o) && o.models.iter().any(|m| m == "DASH01_BOARD")).collect();
     let rotation_of = |bytes: &[u8], index: usize| -> Result<Rot, ProjectError> {
         Ok(gx_formats::coli_layout::dynamic_object_rotation(bytes, index)?)
     };
@@ -1605,6 +1704,7 @@ fn place_dash_boards(
                 scale,
                 block_34,
                 anim: None,
+                raw_anim: None,
             })
             .collect();
         bytes = gx_formats::coli_layout::append_objects(&bytes, &added)?;
@@ -1614,7 +1714,7 @@ fn place_dash_boards(
 
 /// The most boost boards a build adds (one object each; this many added
 /// objects is what has been tried, not a known limit).
-pub const MAX_ADDED_BOARDS: usize = 240;
+pub const MAX_ADDED_BOARDS: usize = 1000;
 
 /// A board object's angles on a plate: local y along the road's up, local
 /// z against the direction of travel (as the retail boards lie).
@@ -1676,6 +1776,8 @@ pub struct LoopVisuals {
     /// (a retail road's look is, see [`crate::looks`]).
     pub undrawn: Vec<(f32, f32)>,
     /// Stretches where the generated energy barriers are not drawn (a
+    /// Like `undrawn`, for the walls of tubes.
+    pub tube_undrawn: Vec<(f32, f32)>,
     /// design with barrier meshes draws them).
     pub barrier_undrawn: Vec<(f32, f32)>,
     /// Custom textures and scenery (already imported into the stage TPL).

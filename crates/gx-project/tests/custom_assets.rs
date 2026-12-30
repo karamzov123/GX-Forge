@@ -165,6 +165,7 @@ fn road_barrier_textures_and_scenery_land_in_the_stage_files() -> TestResult {
         paint: Vec::new(),
         route_paint: Vec::new(),
         looks: Vec::new(),
+        ground_looks: Vec::new(),
         designs: Vec::new(),
         design_uses: Vec::new(),
         design_textures: Vec::new(),
@@ -352,7 +353,7 @@ fn bad_or_oversized_custom_assets_are_refused_with_a_reason() -> TestResult {
 
     // Over budget: a soup of 30,000 unconnected triangles, placed twice,
     // overruns the retail GMA maximum and is refused with a clear message.
-    let soup: Vec<[[f32; 3]; 3]> = (0..glb::MAX_TRIANGLES)
+    let soup: Vec<[[f32; 3]; 3]> = (0..30_000)
         .map(|i| {
             let (x, z) = ((i % 200) as f32, (i / 200) as f32);
             [[x, 0.0, z], [x, 0.0, z + 0.5], [x + 0.5, 0.0, z]]
@@ -398,8 +399,19 @@ fn a_workspace_build_resolves_the_layouts_assets_and_patches_them_into_another_s
     // takes them too: they move into unused space of the disc.
     let small = gx_track::CourseSlot::new(42)?;
     let other = workspace.build(&layout, small, &iso, &visuals, "small")?;
+    let sky = other.report.sky.clone().expect("slot 42's own sky");
     let other = gx_formats::disc::Disc::open(&other.iso)?;
-    assert_eq!(lz::decompress(&other.read("stage/st42.gma.lz")?)?, gma_bytes);
+    // The same models, byte for byte; only the sky is each slot's own.
+    let small_gma = lz::decompress(&other.read("stage/st42.gma.lz")?)?;
+    let own = |bytes: &[u8]| -> Result<Vec<(String, Vec<u8>)>, gx_formats::Error> {
+        Ok(gma::named_models(bytes)?.into_iter().filter(|m| !m.0.starts_with("GXF_SKY")).map(|(name, start, end)| (name, bytes[start..end].to_vec())).collect())
+    };
+    let (there, here) = (own(&small_gma)?, own(&gma_bytes)?);
+    let names = |models: &[(String, Vec<u8>)]| models.iter().map(|m| m.0.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&there), names(&here));
+    assert!(there == here, "a model differs between the two slots");
+    let skies = gma::named_models(&small_gma)?.len() - there.len();
+    assert!(skies > 0 && skies <= sky.objects, "{skies} sky models for {sky:?}");
     assert!(lz::decompress(&other.read("stage/st42.tpl.lz")?)?.len() > 165_248);
     // A layout with a missing file fails before any output is written.
     layout.road_texture = Some(gx_track::layout::TextureRef::Png("nope.png".into()));
@@ -445,6 +457,35 @@ fn a_workspace_build_places_retail_models_from_other_stages() -> TestResult {
     let custom = CustomAssets { retail_scenery: vec![gate.clone()], ..Default::default() };
     let error = project.build_generated_track(&track, &layout.effects, &TrackVisuals { custom, ..TrackVisuals::course01_default() }, None).unwrap_err().to_string();
     assert!(error.contains("--retail-iso"), "{error}");
+    Ok(())
+}
+
+/// The light of a dark venue makes a model from another one black or red:
+/// there it is drawn in its own colours, as the road is.
+#[test]
+fn a_model_from_another_venue_keeps_its_colours_in_the_dark() -> TestResult {
+    use gx_track::layout::PlacedModel;
+    let Some(iso) = retail_iso() else { return Ok(()) };
+    let dir = tempfile::tempdir()?;
+    let mut layout: gx_track::layout::Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json"))?;
+    let workspace = gx_project::TrackWorkspace::create(&iso, &dir.path().join("track"), &layout)?;
+    let placed = |stage: u8, model: &str| PlacedModel { stage, model: model.into(), position: [200.0, 0.0, -400.0], yaw: 0.0, pitch: 0.0, roll: 0.0, scale: 1.0, scale_xyz: None, behavior: Default::default(), hidden: false };
+    layout.retail_scenery = vec![placed(11, "FOR_TREE01_A_LOD"), placed(9, "LIG_AP01_A_LOD")];
+    let disc = gx_formats::disc::Disc::open(&iso)?;
+    let flags = |bytes: &[u8]| -> Vec<u32> { gcmf::submesh_ranges(bytes).unwrap().iter().map(|r| u32::from_be_bytes(bytes[r.start..r.start + 4].try_into().unwrap())).collect() };
+    for (slot, unlit) in [(9, true), (1, false)] {
+        let mods = dir.path().join(format!("mods{slot}"));
+        let slot = gx_track::CourseSlot::new(slot)?;
+        workspace.write_slot_to_fzgx_mod_dir(&layout, slot, &iso, &TrackVisuals::course01_default(), &mods)?;
+        let built = lz::decompress(&std::fs::read(mods.join(format!("stage/st{:02}.gma.lz", slot.get())))?)?;
+        for (stage, name, changed) in [(11, "FOR_TREE01_A_LOD", unlit), (9, "LIG_AP01_A_LOD", false)] {
+            let own = lz::decompress(&disc.read(&format!("stage/st{stage:02}.gma.lz"))?)?;
+            let own = flags(&model(&own, name));
+            assert!(own.iter().any(|f| f & gcmf::SUBMESH_UNLIT == 0), "{name} is lit where it comes from");
+            let expected: Vec<u32> = own.iter().map(|f| if changed { f | gcmf::SUBMESH_UNLIT } else { *f }).collect();
+            assert_eq!(flags(&model(&built, name)), expected, "{name} in slot {}", slot.get());
+        }
+    }
     Ok(())
 }
 
@@ -612,7 +653,7 @@ fn a_workspace_build_draws_a_stretch_of_the_lap_as_a_retail_road() -> TestResult
     let slot = gx_track::CourseSlot::new(1)?;
     let plain = workspace.build(&layout, slot, &iso, &TrackVisuals::course01_default(), "plain")?;
     // Sand Ocean's road from 300 to 900 of its lap, laid from 1000 along this one.
-    let look = RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 1000.0, reversed: false, hidden: false };
+    let look = RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 1000.0, reversed: false, hidden: false, laid: None, marks: Vec::new() };
     layout.looks = vec![look.clone(), RoadLook { at: 2500.0, hidden: true, ..look.clone() }];
     assert!(layout.asset_problems().is_empty(), "{:?}", layout.asset_problems());
     let built = workspace.build(&layout, slot, &iso, &TrackVisuals::course01_default(), "look")?;

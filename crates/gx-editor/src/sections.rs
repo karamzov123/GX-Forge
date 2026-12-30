@@ -1,13 +1,13 @@
-//! The Sections module: everything that textures the road, in one list —
-//! painted areas (on the lap road and on branches' roads), the stretches
-//! drawn with a design, and retail road looks. A section is picked in the
-//! list or by a click on it in the 3D view (Texture mode); the picked one
-//! is outlined, and is moved, resized, recoloured, given another texture or
-//! design, duplicated, hidden and deleted here.
+//! The pieces the road is drawn with, in one list — painted areas (on the
+//! lap road and on branches' roads), stretches with a look, and imported
+//! roads. One is picked in the list or by a click on it in the 3D view
+//! (Texture mode); the picked one is outlined, and is moved, resized,
+//! recoloured, duplicated, hidden and deleted here (part of the Road look
+//! panel, `designer.rs`).
 
 use super::area::Area;
 use super::designer::adjust_rows;
-use super::{SideTab, TrackTab, fields, group};
+use super::{TrackTab, fields, group};
 use crate::scene::Line;
 use eframe::egui;
 use gx_track::layout::{Adjust, Paint, TextureRef};
@@ -96,12 +96,12 @@ impl TrackTab {
     }
 
     /// What kind of section `piece` is and what it is drawn with.
-    fn piece_words(&self, piece: Piece) -> Option<(&'static str, String)> {
+    pub(super) fn piece_words(&self, piece: Piece) -> Option<(&'static str, String)> {
         let layout = &self.doc.layout;
         Some(match piece {
             Piece::Paint(route, i) => ("Painted area", texture_name(&self.paint_of(route, i)?.texture)),
-            Piece::Use(i) => ("Design", layout.design_uses.get(i)?.design.clone()),
-            Piece::Look(i) => ("Road look", format!("{}'s own road", crate::asset_browser::stage_label(layout.looks.get(i)?.stage))),
+            Piece::Use(i) => ("Look", layout.design_uses.get(i)?.design.clone()),
+            Piece::Look(i) => ("Imported road", format!("{}'s own road", crate::asset_browser::stage_label(layout.looks.get(i)?.stage))),
         })
     }
 
@@ -110,18 +110,20 @@ impl TrackTab {
         let Some(area) = self.piece_area(piece) else { return String::new() };
         let road = match area.route {
             None => String::new(),
-            Some(k) => format!("branch {} · ", k + 1),
+            Some(k) => format!("branch B{} · ", k + 1),
         };
         let across = if area.left <= -0.999 && area.right >= 0.999 { String::new() } else { format!(" · {:.0}% – {:.0}% across", (area.left + 1.0) * 50.0, (area.right + 1.0) * 50.0) };
         format!("{road}{:.0} – {:.0}{across}", area.from, area.to)
     }
 
     /// Pick `piece` from the list (`None`: let go): the camera frames it,
-    /// and the cursor goes to a lap section's start so the Inspect preview
-    /// shows it — when that does not cover this list.
+    /// and the cursor goes to a lap piece's start so the preview shows it.
     pub(super) fn select_piece(&mut self, piece: Option<Piece>) {
         self.designer.piece = piece;
         let Some(area) = piece.and_then(|piece| self.piece_area(piece)) else { return };
+        // What was marked before is let go: a dropped texture goes on this piece.
+        self.areas.clear();
+        self.timeline.route_range = None;
         // The camera goes to it (with some road round it).
         let corners: Vec<[f32; 3]> = self.outline(&area, [0; 3]).iter().flat_map(|line| [line.a, line.b]).collect();
         if let Some(first) = corners.first() {
@@ -129,8 +131,7 @@ impl TrackTab {
             self.camera = crate::camera::Camera::framing(lo.map(|v| v - 60.0), hi.map(|v| v + 60.0));
             self.free_camera = false;
         }
-        let layout = self.dock.of(self.mode);
-        if area.route.is_none() && layout.place(SideTab::Sections) != layout.place(SideTab::Inspect) {
+        if area.route.is_none() {
             self.timeline.cursor = Some(area.from + 0.5);
             self.timeline.range = None;
             self.cursor_across = Some((None, (area.left + area.right) / 2.0));
@@ -181,7 +182,7 @@ impl TrackTab {
                     return Err("there is no room for a copy after it: the lap ends".into());
                 }
                 (copy.from, copy.to) = (copy.to, copy.to + long);
-                self.doc.add_design_use(copy).map_err(|_| "there is no room for a copy after it: another design is drawn there".to_string())?;
+                self.doc.add_design_use(copy).map_err(|_| "there is no room for a copy after it: another look is drawn there".to_string())?;
                 self.designer.piece = Some(Piece::Use(self.doc.layout.design_uses.len() - 1));
                 Ok(())
             }
@@ -252,7 +253,7 @@ impl TrackTab {
             return;
         };
         let mut result: Option<Result<(), String>> = None;
-        egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+        egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(6.0).corner_radius(crate::theme::palette(ui.ctx()).corners()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong(kind);
                 ui.label(&what);
@@ -260,7 +261,7 @@ impl TrackTab {
             });
             let mut held = false;
             let drag = |ui: &mut egui::Ui, held: &mut bool, value: &mut f32, speed: f64, range: std::ops::RangeInclusive<f32>, suffix: &str| {
-                *held |= crate::fields::resettable(ui, &mut *value, |v| egui::DragValue::new(v).speed(speed).range(range).suffix(suffix)).dragged();
+                *held |= crate::fields::resettable(ui, &mut *value, |v| egui::DragValue::new(v).max_decimals(2).speed(speed).range(range).suffix(suffix)).dragged();
             };
             match piece {
                 Piece::Paint(route, i) => {
@@ -313,26 +314,18 @@ impl TrackTab {
                 Piece::Use(i) => {
                     let Some(was) = self.doc.layout.design_uses.get(i).cloned() else { return };
                     let mut now = was.clone();
-                    let names: Vec<String> = self.doc.layout.designs.iter().map(|d| d.name.clone()).collect();
                     fields(ui, ("piece_use", i), |ui| {
-                        ui.label("Along").on_hover_text("Where the design starts and ends along the lap road");
+                        ui.label("Along").on_hover_text("Where the look starts and ends along the lap road");
                         ui.horizontal(|ui| {
                             drag(ui, &mut held, &mut now.from, 1.0, 0.0..=now.to - 4.0, "");
                             ui.label("–");
                             drag(ui, &mut held, &mut now.to, 1.0, now.from + 4.0..=1.0e6, "");
                         });
                         ui.end_row();
-                        ui.label("Design").on_hover_text("Draw this stretch with another of the track's designs");
-                        egui::ComboBox::from_id_salt(("piece_use_design", i)).selected_text(&now.design).show_ui(ui, |ui| {
-                            for name in &names {
-                                ui.selectable_value(&mut now.design, name.clone(), name);
-                            }
-                        });
-                        ui.end_row();
                     });
                     let mut colours = now.adjust.unwrap_or_default();
                     ui.horizontal(|ui| {
-                        ui.strong("Colours on this stretch").on_hover_text("Recolours every texture of the design on this stretch only: the design itself, and its other stretches, stay as they are");
+                        ui.strong("Colours on this stretch").on_hover_text("Recolours every texture of the look on this stretch only: the look itself, and its other stretches, stay as they are");
                         if ui.add_enabled(!colours.is_identity(), egui::Button::new("Reset").small()).clicked() {
                             colours = Adjust::default();
                         }
@@ -341,19 +334,19 @@ impl TrackTab {
                     now.adjust = (!colours.is_identity()).then_some(colours);
                     let changed = now != was;
                     result = self.adjusted("section", held, changed.then_some(move |doc: &mut crate::layout_doc::LayoutDoc| doc.edit_design_use(i, |u| *u = now)));
-                    if let Some(at) = self.doc.layout.designs.iter().position(|d| d.name == was.design)
-                        && ui.small_button("Edit the design's meshes").on_hover_text("Its meshes, their places and textures (in the Inspect module); a change there shows on every stretch drawn with it").clicked()
-                    {
-                        self.designer.selected = Some(at);
-                        self.designer.looking = false;
-                        self.show_tab(SideTab::Inspect);
+                }
+                Piece::Look(i) => {
+                    ui.weak("An exact copy of that course's road, with its own models and textures.");
+                    let Some(look) = self.doc.layout.looks.get(i) else { return };
+                    let (stage, middle) = (look.stage, (look.source_from + look.source_to) / 2.0);
+                    if ui.button("Make it editable").on_hover_text("Draws this stretch with a look taken from the middle of that road instead: its colours, meshes and textures can then be changed. What changes along the original is lost").clicked() {
+                        (self.timeline.range, self.timeline.cursor) = (None, None);
+                        self.areas.clear();
+                        self.look_like_course(stage, Some(middle));
                     }
                 }
-                Piece::Look(_) => {
-                    ui.weak("An exact copy of that course's road (its own models and textures). It can be deleted; to change its meshes or colours, add that course's road as a design instead and draw this stretch with it.");
-                }
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if !matches!(piece, Piece::Look(_)) {
                     if ui.button("Duplicate").on_hover_text("A copy right after it along the road").clicked() {
                         result = Some(self.duplicate_piece(piece));
@@ -376,38 +369,10 @@ impl TrackTab {
         }
     }
 
-    /// The Sections module.
-    pub(super) fn sections_tab(&mut self, ui: &mut egui::Ui) {
-        if self.mode != super::commands::Mode::Texture {
-            ui.weak("What the road is drawn with, section by section. Sections are picked and marked in the 3D view in Texture mode.");
-            if ui.button("Texture mode (F4)").clicked() {
-                self.set_mode(super::commands::Mode::Texture);
-            }
-            ui.add_space(4.0);
-        }
+    /// Everything the road is drawn with, in the order it lies along it.
+    pub(super) fn pieces_list(&mut self, ui: &mut egui::Ui) {
         let pieces = self.pieces();
-        let layout = &self.doc.layout;
-        let plain = match (&layout.road_texture, &layout.barrier_texture) {
-            (None, None) => "the template's own road and barriers".to_string(),
-            (road, barrier) => format!("road: {} · barriers: {}", road.as_ref().map_or("the template's".into(), texture_name), barrier.as_ref().map_or("the template's".into(), texture_name)),
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Everywhere else");
-            ui.weak(format!("the plain road — {plain}"));
-        });
-        ui.separator();
-        // A marked part of plain road becomes a section of its own.
-        let marked = self.paint_targets();
-        if !marked.is_empty() {
-            let what = if self.areas.is_empty() { "the marked stretch".to_string() } else { format!("the {} marked area(s)", marked.len()) };
-            if ui.button(format!("Make {what} a section")).on_hover_text("Paints it with the road's present texture, as a section of its own: its colours (hue, saturation, …) can then be changed without touching the rest of the road. A texture dragged onto the road does the same with another texture").clicked() {
-                let result = self.paint_marked_as_it_is();
-                self.edited(result);
-            }
-        } else if pieces.is_empty() {
-            ui.weak("No sections yet. Mark part of the road (Ctrl+drag an area, or click then Shift+click for a stretch), then drag a texture onto it or press the button that appears here.");
-        }
-        group(ui, &format!("Sections · {}", pieces.len()), true, |ui| {
+        group(ui, &format!("On the road · {}", pieces.len()), true, |ui| {
             let mut pick = None;
             let mut act: Option<Result<(), String>> = None;
             for piece in &pieces {
@@ -444,6 +409,7 @@ impl TrackTab {
                     ui.weak(self.piece_place(*piece));
                 });
             }
+            ui.weak(if pieces.is_empty() { "The plain road all the way." } else { "The plain road everywhere else." });
             if let Some(piece) = pick {
                 self.select_piece(piece);
             }
@@ -451,11 +417,5 @@ impl TrackTab {
                 self.edited(result);
             }
         });
-        if self.designer.piece.is_some() {
-            ui.add_space(4.0);
-            self.piece_editor(ui);
-        } else if !pieces.is_empty() {
-            ui.weak("Pick a section (here, or click it on the road in Texture mode) to move it, recolour it, give it another texture or design, duplicate or delete it.");
-        }
     }
 }

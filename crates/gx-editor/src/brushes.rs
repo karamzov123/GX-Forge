@@ -1,8 +1,9 @@
 //! Interactive authoring brushes, eyedropper, OS drag-and-drop asset import,
 //! and Array Along Road for Decorate (`F3`) and Texture (`F4`) modes.
 
+use crate::kit::Choices as _;
 use super::TrackTab;
-use crate::assets_tab::{AssetLibrary, LibraryAction, Shelf, TextureDrag};
+use crate::library::{AssetLibrary, LibraryAction, Shelf, TextureDrag};
 use crate::objects::{Asset, ObjectId, object_asset};
 use eframe::egui;
 use gx_track::layout::{Adjust, Paint, PlacedModel, Scenery, TextureRef};
@@ -152,11 +153,7 @@ impl TrackTab {
     /// Open a native file picker on a background thread to import `.png` textures
     /// into `track/textures/` or `.glb` models into `track/models/`.
     pub(super) fn import_asset_dialog(&mut self, shelf: Shelf) {
-        if self.file_dialog_rx.is_some() {
-            return;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        self.ask_for_file(move || {
             let picked = match shelf {
                 Shelf::Textures => rfd::FileDialog::new()
                     .set_title("Import PNG texture(s) into track/textures/")
@@ -167,9 +164,8 @@ impl TrackTab {
                     .add_filter("glTF Binary", &["glb", "GLB"])
                     .pick_files(),
             };
-            let _ = tx.send(picked.map(super::TrackDialogResult::ImportFiles));
+            picked.map(super::TrackDialogResult::ImportFiles)
         });
-        self.file_dialog_rx = Some(rx);
     }
 
     /// Handle OS files dragged and dropped onto the editor window.
@@ -207,13 +203,11 @@ impl TrackTab {
             }
         }
         if !imported_pngs.is_empty() || !imported_glbs.is_empty() {
-            let library = self
-                .library
-                .get_or_insert_with(|| AssetLibrary::new(self.workspace.root().to_path_buf(), self.retail_iso.clone()));
+            let library = self.library.get_or_insert_with(|| AssetLibrary::new(self.workspace.root().to_path_buf(), self.retail_iso.clone()));
             library.refresh();
             if let Some(last_png) = imported_pngs.last() {
                 let tex = TextureDrag::Png(last_png.clone());
-                library.select_texture_preview(tex.clone(), None);
+                library.select_texture_preview(tex.clone());
                 self.paint_brush = Some(PaintBrush::new(tex, self.paint_full_width_default));
                 self.stamp = None;
                 self.eyedropper = false;
@@ -221,7 +215,7 @@ impl TrackTab {
             if let Some(last_glb) = imported_glbs.last() {
                 let rel = last_glb
                     .strip_prefix(self.workspace.root())
-                    .map_or_else(|_| last_glb.display().to_string(), |p| p.display().to_string());
+                    .map_or_else(|_| last_glb.display().to_string(), |p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"));
                 let asset = Asset::Glb(rel);
                 library.select_model_preview(asset.clone());
                 self.stamp = Some(StampBrush::new(asset, self.stamp_align_default, self.stamp_rand_default));
@@ -235,7 +229,7 @@ impl TrackTab {
                 imported_glbs.len()
             );
         } else if !errors.is_empty() {
-            self.status = errors.join(" · ");
+            self.fail(errors.join(" · "));
         }
     }
 
@@ -252,7 +246,7 @@ impl TrackTab {
                     self.paint_brush = None;
                     self.eyedropper = false;
                     if self.mode != super::commands::Mode::Decorate {
-                        self.set_mode(super::commands::Mode::Decorate);
+                        self.enter_mode(super::commands::Mode::Decorate);
                     }
                     self.status = format!("Stamp brush: {} · click in 3D to place ([ ] rotate, - = scale, A align, R random, Esc exit)", asset.label());
                 }
@@ -277,22 +271,20 @@ impl TrackTab {
                         self.last_edit = std::time::Instant::now();
                         self.status = format!("Swapped {} object(s) to {}", ids.len(), asset.label());
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => self.fail(e),
                 }
             }
             LibraryAction::ApplyRoadTexture(tex) => {
                 let r = self.texture_ref_of(&tex);
                 let res = self.doc.set_road_texture_ref(Some(r));
-                self.edited(res);
+                self.edited_as(res, "Applied texture to road");
                 self.forget_textures();
-                self.status = "Applied texture to road".into();
             }
             LibraryAction::ApplyBarrierTexture(tex) => {
                 let r = self.texture_ref_of(&tex);
                 let res = self.doc.set_barrier_texture_ref(Some(r));
-                self.edited(res);
+                self.edited_as(res, "Applied texture to barriers");
                 self.forget_textures();
-                self.status = "Applied texture to barriers".into();
             }
             LibraryAction::ApplySelectedMeshTexture(tex) => {
                 if let Some((design, part)) = self.designer.mesh {
@@ -304,11 +296,10 @@ impl TrackTab {
                             p.textures[0] = Some(r);
                         }
                     });
-                    self.edited(res);
+                    self.edited_as(res, "Applied the texture to the picked mesh");
                     self.forget_textures();
-                    self.status = "Applied texture to selected design mesh".into();
                 } else {
-                    self.status = "Pick a design mesh in the left panel first".into();
+                    self.status = "Pick a mesh in the look preview first".into();
                 }
             }
             LibraryAction::PaintMarkedStretch(tex) => {
@@ -325,9 +316,8 @@ impl TrackTab {
                         hidden: false,
                     };
                     let res = self.doc.add_paint(vec![(self.timeline.route, paint)]);
-                    self.edited(res);
+                    self.edited_as(res, format!("Painted stretch {from:.0} – {to:.0}"));
                     self.forget_textures();
-                    self.status = format!("Painted stretch {from:.0} – {to:.0}");
                 } else {
                     self.status = "Mark a stretch first (Shift+click along the road)".into();
                 }
@@ -346,35 +336,7 @@ impl TrackTab {
                     self.status = "Texture Paint Brush armed · click on the road in 3D to paint (A full/half width, [ ] length, Esc exit)".into();
                 }
             }
-            LibraryAction::ApplyFullRoadDesign(stage) => {
-                let name = gx_track::courses::course_name(stage)
-                    .map_or_else(|| format!("Stage {stage:02} Road"), |(_, c)| format!("{c} Road"));
-                match gx_project::designs::capture(&self.retail_iso, stage, 200.0, &name) {
-                    Ok((design, _)) => {
-                        let lap = self.lap_length().max(100.0);
-                        let (from, to) = self.timeline.range.unwrap_or((0.0, lap));
-                        let design_name = design.name.clone();
-                        let res = if !self.doc.layout.designs.iter().any(|d| d.name == design_name) {
-                            self.doc.add_design(design)
-                        } else {
-                            Ok(())
-                        }
-                        .and_then(|()| {
-                            self.doc.add_design_use(gx_track::layout::DesignUse {
-                                design: design_name.clone(),
-                                from,
-                                to,
-                                adjust: None,
-                                hidden: false,
-                            })
-                        });
-                        self.edited(res);
-                        self.forget_textures();
-                        self.status = format!("Applied full multi-layer road shader '{design_name}' ({from:.0}..{to:.0})");
-                    }
-                    Err(e) => self.status = format!("Could not capture road shader from st{stage:02}: {e}"),
-                }
-            }
+            LibraryAction::ApplyFullRoadDesign(stage) => self.look_like_course(stage, None),
         }
     }
 
@@ -427,8 +389,8 @@ impl TrackTab {
             .and_then(|&id| object_asset(&self.doc.layout, id).map(|o| o.0))
             .or_else(|| self.placed_assets().into_iter().next());
         if let Some(asset) = asset {
+            self.put_tools_away();
             self.stamp = Some(StampBrush::new(asset.clone(), self.stamp_align_default, self.stamp_rand_default));
-            self.eyedropper = false;
             self.status = format!("Stamp brush: {} · click in 3D to place (Esc exits)", asset.label());
         } else {
             self.status = "Pick a model in the Assets panel (right) first to equip Stamp Brush".into();
@@ -442,8 +404,8 @@ impl TrackTab {
             return;
         }
         if let Some(tex) = self.used_textures().into_iter().next() {
+            self.put_tools_away();
             self.paint_brush = Some(PaintBrush::new(tex, self.paint_full_width_default));
-            self.eyedropper = false;
             self.status = "Texture Paint Brush armed · click on the road in 3D to paint (Esc exits)".into();
         } else {
             self.status = "Click a texture swatch in the Textures panel (right) to equip Paint Brush".into();
@@ -496,9 +458,8 @@ impl TrackTab {
             hidden: false,
         };
         let res = self.doc.add_paint(vec![(route, paint)]);
-        self.edited(res);
+        self.edited_as(res, format!("Painted {from:.0} – {to:.0}"));
         self.forget_textures();
-        self.status = format!("Painted {from:.0} – {to:.0}");
     }
 
     pub(super) fn eyedropper_pick_object(&mut self, id: ObjectId) {
@@ -532,7 +493,7 @@ impl TrackTab {
         if let Some(tex_ref) = sampled {
             let drag = self.texture_drag_of(&tex_ref);
             if let Some(lib) = &mut self.library {
-                lib.select_texture_preview(drag.clone(), None);
+                lib.select_texture_preview(drag.clone());
             }
             self.paint_brush = Some(PaintBrush::new(drag, self.paint_full_width_default));
             self.status = format!("Eyedropper sampled {} → Paint Brush armed", super::sections::texture_name(&tex_ref));
@@ -543,7 +504,7 @@ impl TrackTab {
 
     pub(super) fn flip_selected_mesh_uv(&mut self) -> Result<(), String> {
         let Some((design, part)) = self.designer.mesh else {
-            return Err("Pick a design mesh in the left panel first".into());
+            return Err("Pick a mesh in the look preview first".into());
         };
         let res = self.doc.edit_design_part(design, part, |p| {
             if let Some(reps) = p.repeats_across() {
@@ -562,7 +523,7 @@ impl TrackTab {
             self.status = "Reset texture adjustments on selected mesh".into();
             return res;
         }
-        Err("Pick a design mesh first to reset its adjustments".into())
+        Err("Pick a mesh in the look preview first to reset its adjustments".into())
     }
 
     pub(super) fn open_array_dialog(&mut self) {
@@ -594,8 +555,7 @@ impl TrackTab {
         let mut cancel = false;
         let mut apply = false;
         let stretch = self.timeline.range;
-        egui::Window::new("Array Along Road")
-            .open(&mut open)
+        crate::kit::dialog(ctx, "Array Along Road", &mut open)
             .resizable(false)
             .default_width(320.0)
             .show(ctx, |ui| {
@@ -621,8 +581,8 @@ impl TrackTab {
                     ui.add(egui::DragValue::new(&mut dlg.yaw_offset).range(-180.0..=180.0).speed(1.0).suffix("°"));
                     ui.end_row();
                 });
-                ui.checkbox(&mut dlg.both_sides, "Place on both sides of the road");
-                ui.checkbox(&mut dlg.align_road, "Align yaw to road heading");
+                ui.check(&mut dlg.both_sides, "Place on both sides of the road");
+                ui.check(&mut dlg.align_road, "Align yaw to road heading");
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button(egui::RichText::new("Place Array").strong()).clicked() {
@@ -694,8 +654,11 @@ impl TrackTab {
     }
 
     /// Sleek bottom-center HUD pill whenever Stamp Brush, Paint Brush, or Eyedropper is active.
-    pub(super) fn draw_active_brush_hud(&self, ctx: &egui::Context, rect: egui::Rect) {
-        let text = if self.eyedropper {
+    pub(super) fn draw_active_brush_hud(&self, painter: &egui::Painter, rect: egui::Rect) {
+        let ctx = painter.ctx();
+        let text = if self.view3d.flying {
+            Some("FLYING · W A S D move · E / Q up, down · Shift fast, Ctrl slow · Z or Esc stops".to_string())
+        } else if self.eyedropper {
             if self.mode == super::commands::Mode::Texture {
                 Some("💧 EYEDROPPER · Click road or painted area to sample texture · Esc to cancel".to_string())
             } else {
@@ -721,23 +684,24 @@ impl TrackTab {
                 brush.length,
             ))
         } else {
-            None
+            self.placing.map(|id| format!("{} · Click the road to put one there · Esc to stop", super::commands::short_name(id).to_uppercase()))
         };
-        let Some(text) = text else { return };
-        egui::Area::new(egui::Id::new("gx_active_brush_hud"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(rect.center().x, rect.max.y - 34.0))
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(18, 28, 42, 232))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(80, 175, 245)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(text).strong().color(egui::Color32::from_rgb(225, 242, 255)));
-                    });
-            });
+        let busy = self.draw.is_some() || self.road_draw.is_some() || self.view3d.play.is_some() || self.view3d.sim.is_some();
+        let hint = text.is_none() && !busy && !super::view3d::camera_was_moved(ctx);
+        let text = match text {
+            Some(text) => text,
+            None if hint => "Move about: right-drag looks round · the wheel zooms · Z flies with W A S D\nTwo fingers on a trackpad look round · with Shift slide · with Ctrl zoom".into(),
+            None => return,
+        };
+        // Painted, not an `Area`: that would take the clicks meant for the road.
+        let pal = crate::theme::palette(ctx);
+        let (color, edge) = if hint { (pal.muted, pal.border) } else { (pal.text, pal.lit) };
+        let mut job = egui::text::LayoutJob::simple(text, crate::theme::words(ctx), color, (rect.width() - 40.0).max(120.0));
+        job.halign = egui::Align::Center;
+        let words = painter.layout_job(job);
+        let size = words.size() + egui::vec2(24.0, 12.0);
+        let frame = egui::Rect::from_min_size(egui::pos2(rect.center().x - size.x / 2.0, rect.max.y - 34.0 - size.y), size);
+        painter.rect(frame, pal.corners(), pal.shade, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+        painter.galley(egui::pos2(frame.center().x, frame.top() + 6.0), words, color);
     }
 }

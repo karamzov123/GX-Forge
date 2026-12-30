@@ -18,7 +18,7 @@ those race in Dolphin.
 
 ## Making one
 
-- **Editor:** File → **Export course pack…**. Give the course a name (at
+- **Editor:** File → **Export…** → *Course pack to share*. Give the course a name (at
   most 31 characters the game's font writes: letters, digits, space and
   `- ' . &`), an author and a line about it. The pack replaces the course
   slot Build & Test uses. The track is built on a worker (a few seconds)
@@ -27,7 +27,7 @@ those race in Dolphin.
 
   ```bash
   gx course-pack export TRACK_FOLDER --iso game.iso --slot 9 \
-      --name "Neon Spiral" --author Armando --out neon-spiral.fzcourse
+      --name "Neon Spiral" --author "Your name" --out neon-spiral.fzcourse
   gx course-pack info neon-spiral.fzcourse
   ```
 

@@ -10,7 +10,7 @@ how it works underneath, and how to change it to suit you.
 | Page | What is in it |
 |---|---|
 | [Getting started](getting-started.md) | Build, the retail ISO, your first track, what is in a track folder |
-| [The editor window](editor.md) | Menu bar, toolbar, 3D view and its guides (grid, heights, distances, coordinates), timeline, side modules, status bar, the `;` command bar, selection |
+| [The editor window](editor.md) | Menu bar, toolbar, 3D view and its guides (grid, heights, distances, coordinates), lap strip, side modules, status bar, the `;` command bar, selection |
 | [Modes](modes.md) | Track, Surface, Decorate, Test, Open, Texture: what each is for and how the mode is chosen |
 | [Roads](roads.md) | Points, banks, width, tubes, rails, profiles, branches, open roads, gaps, importing a retail road |
 | [Pads and surfaces](surfaces.md) | Boost pads, recover strips, jump, ice, dirt, damage; areas of road |
@@ -25,7 +25,7 @@ how it works underneath, and how to change it to suit you.
 | Page | What is in it |
 |---|---|
 | [Customizing](customizing.md) | Keys, panel arrangement per mode, view options, the settings file, environment variables, what is remembered where |
-| [Commands and keys](commands.md) | Every command with its id and its key in every mode; 3D view, timeline and controller keys (generated from the code) |
+| [Commands and keys](commands.md) | Every command with its id and its key in every mode; 3D view, lap strip and controller keys (generated from the code) |
 
 ## Reference
 

@@ -4,6 +4,7 @@
 //! kept: the user's settings file (`"keys"`, `"layouts"`) and the app's
 //! own remembered choices.
 
+use crate::kit::Choices as _;
 use super::commands::{self, COMMANDS, Mode, UserKey};
 use super::{SideTab, TrackTab, dock};
 use eframe::egui;
@@ -107,11 +108,12 @@ impl TrackTab {
         }
         chord.push_str(key.name());
         let scope = self.prefs.scope;
-        // The same key on another command of this scope: say so (the newest wins when pressed).
-        let clash = self.user_keys.iter().find(|k| k.mode == scope && k.id != id && k.chord == chord).map(|k| k.id);
+        // The same key on another command, built in or chosen: say so (the
+        // owner's wins over a built-in one).
+        let clash = self.key_taken(scope, id, &chord);
         self.status = match self.set_user_key(scope, id, &chord) {
-            Ok(()) => match clash.and_then(commands::find) {
-                Some(other) => format!("{chord}: also set for \"{}\" in {} — change one of them", other.label, scope_name(scope)),
+            Ok(()) => match clash {
+                Some(other) => format!("{chord}: also the key of \"{}\" in {} — change one of them", other.label, scope_name(scope)),
                 None => format!("{chord} · {}", commands::find(id).map_or(id, |c| c.label)),
             },
             Err(problem) => problem,
@@ -125,7 +127,7 @@ impl TrackTab {
             return;
         }
         let mut open = true;
-        egui::Window::new("Preferences").open(&mut open).collapsible(false).default_size([640.0, 520.0]).min_width(520.0).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
+        crate::kit::dialog(ctx, "Preferences", &mut open).default_size([640.0, 520.0]).min_width(520.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for page in Page::ALL {
                     ui.selectable_value(&mut self.prefs.page, page, egui::RichText::new(page.name()).strong());
@@ -142,6 +144,10 @@ impl TrackTab {
             let file = self.settings.as_ref().map_or("no settings file".to_string(), |path| path.display().to_string());
             ui.weak(format!("Keys and panels are kept in {file}")).on_hover_text("One JSON file: \"keys\" and \"layouts\". It can be edited by hand; it is read when the editor starts.");
         });
+        // (Esc then leaves the key as it is.)
+        if self.prefs.capture.is_some() {
+            crate::kit::keeps_escape(ctx, "Preferences");
+        }
         if !open {
             self.prefs.open = false;
         }
@@ -213,7 +219,7 @@ impl TrackTab {
         if let Some(id) = clear
             && let Err(problem) = self.clear_user_key(scope, id)
         {
-            self.status = problem;
+            self.fail(problem);
         }
         ui.horizontal(|ui| {
             let mine = self.user_keys.len();
@@ -221,7 +227,7 @@ impl TrackTab {
             if ui.add_enabled(mine > 0, egui::Button::new("Reset all keys")).on_hover_text("Every command back to its own key, in every mode").clicked() {
                 self.user_keys.clear();
                 if let Err(problem) = self.save_user_keys() {
-                    self.status = problem;
+                    self.fail(problem);
                 }
             }
         });
@@ -270,10 +276,6 @@ impl TrackTab {
     }
 
     fn prefs_view(&mut self, ui: &mut egui::Ui) {
-        const PREF_GRID: crate::settings::Pref = crate::settings::Pref { name: "point_grid", legacy: "" };
-        const PREF_NODES: crate::settings::Pref = crate::settings::Pref { name: "show_nodes", legacy: "" };
-        const PREF_SPEED: crate::settings::Pref = crate::settings::Pref { name: "fly_speed", legacy: "" };
-        let (old_grid, old_nodes, old_speed) = (self.view3d.point_grid, self.view3d.show_nodes, self.view3d.fly_speed);
         super::view3d::view_options(ui);
         ui.separator();
         egui::Grid::new("prefs_view").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -287,24 +289,25 @@ impl TrackTab {
                 }
             });
             ui.end_row();
-            ui.label("Snap dragged points to").on_hover_text("Round dragged control points and roads to this grid (world units)");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.view3d.point_grid, None, "off");
-                for g in [5.0, 10.0, 25.0, 50.0, 100.0] {
-                    ui.selectable_value(&mut self.view3d.point_grid, Some(g), format!("{g:.0}"));
-                }
-            });
-            ui.end_row();
-            ui.label("Checkpoint nodes");
-            ui.checkbox(&mut self.view3d.show_nodes, "Draw the game's checkpoint nodes across the road");
-            ui.end_row();
             ui.label("Free camera speed").on_hover_text("Also the mouse wheel while holding right-click");
             ui.add(egui::Slider::new(&mut self.view3d.fly_speed, 0.1..=20.0).logarithmic(true).prefix("×"));
+            ui.end_row();
+            let before = super::view3d::TwoFingers::get(ui.ctx());
+            let mut fingers = before;
+            ui.label("Scrolling comes from").on_hover_text("On a trackpad two fingers orbit, Shift slides and Ctrl zooms; a mouse wheel zooms. Choose one if the editor takes yours for the other");
+            ui.horizontal(|ui| {
+                for choice in super::view3d::TwoFingers::ALL {
+                    ui.selectable_value(&mut fingers, choice, choice.label());
+                }
+            });
+            if fingers != before {
+                super::view3d::TwoFingers::set(ui.ctx(), fingers);
+            }
             ui.end_row();
             let mut always_wasd = super::view3d::always_wasd_fly(ui.ctx());
             ui.label("Camera fly");
             if ui
-                .checkbox(&mut always_wasd, "Always-on WASD / E / Q (default: hold Right-Click)")
+                .check(&mut always_wasd, "Always-on WASD / E / Q (default: hold Right-Click)")
                 .on_hover_text("Off keeps bare W/A/S/D/E/Q free for tools until you hold right-click")
                 .changed()
             {
@@ -312,14 +315,5 @@ impl TrackTab {
             }
             ui.end_row();
         });
-        if self.view3d.point_grid != old_grid {
-            let _ = crate::settings::set(ui.ctx(), PREF_GRID, self.view3d.point_grid);
-        }
-        if self.view3d.show_nodes != old_nodes {
-            let _ = crate::settings::set(ui.ctx(), PREF_NODES, self.view3d.show_nodes);
-        }
-        if (self.view3d.fly_speed - old_speed).abs() > 1e-6 {
-            let _ = crate::settings::set(ui.ctx(), PREF_SPEED, self.view3d.fly_speed);
-        }
     }
 }

@@ -334,7 +334,7 @@ pub struct GeneratedGraph {
     /// path for part of the lap.
     pub extra_chains: Vec<Vec<GeneratedSegment>>,
     /// Each node's chain; empty means every node uses chain 0.
-    pub node_chains: Vec<u8>,
+    pub node_chains: Vec<u16>,
     /// Per chain (index as `node_chains`), route chains hung as children
     /// under its last segment: a junction's `0x04000000` routes. Empty (or
     /// an empty entry) means none.
@@ -343,9 +343,6 @@ pub struct GeneratedGraph {
     /// junction). Empty means none.
     pub extra_checkpoints: Vec<Vec<[u8; 0x50]>>,
 }
-
-/// Most chains one generated graph may carry.
-pub const MAX_GENERATED_CHAINS: usize = 32;
 
 /// Largest node count a signed-u16, `0xffff`-terminated grid list can index.
 pub const MAX_GENERATED_NODES: usize = 0x7fff;
@@ -393,9 +390,6 @@ pub fn append_generated_track(bytes: &[u8], graph: &GeneratedGraph) -> Result<Ve
         return Err(Error::Coli(format!("generated node count {nodes} is not 1..={MAX_GENERATED_NODES:#x}")));
     }
     let chains: Vec<&Vec<GeneratedSegment>> = std::iter::once(&graph.segments).chain(&graph.extra_chains).collect();
-    if chains.len() > MAX_GENERATED_CHAINS {
-        return Err(Error::Coli(format!("a generated graph holds at most {MAX_GENERATED_CHAINS} chains")));
-    }
     if chains.iter().any(|chain| chain.is_empty() || chain.len() > 16) {
         return Err(Error::Coli("generated chain must have 1..=16 segments".into()));
     }
@@ -471,8 +465,8 @@ pub struct TrackSegment {
     /// Stored as one contiguous array, in this order.
     pub children: Vec<TrackSegment>,
     /// The block `+0x08` points at, kept opaque: 64 retail segments, all
-    /// with rail bits `0x1000`/`0x2000`, point at 0x34 bytes (a 3×4 matrix and
-    /// an f32 of 90–180) that the loader relocates the pointer to.
+    /// with rail bits `0x1000`/`0x2000`, point at 0x34 bytes (`CourseWallFrame`:
+    /// a 3×4 matrix and the width between the walls, 90–180) that the loader relocates the pointer to.
     pub extra: Option<[u8; TRACK_SEGMENT_EXTRA]>,
 }
 
@@ -995,29 +989,43 @@ fn c_string(bytes: &[u8], at: usize) -> Result<String> {
 
 /// List the dynamic objects with their translation and model names.
 pub fn dynamic_objects(bytes: &[u8]) -> Result<Vec<DynamicObjectInfo>> {
+    let (base, count) = object_array(bytes)?;
+    (0..count).map(|index| object_at(bytes, base, index)).collect()
+}
+
+/// Where the dynamic objects are, and how many.
+fn object_array(bytes: &[u8]) -> Result<(usize, usize)> {
     let count = word(bytes, 0x48)? as usize;
     let base = word(bytes, 0x54)? as usize;
     in_file(bytes, base, count.checked_mul(0x40).ok_or_else(|| Error::Coli("object count overflows".into()))?, "dynamic objects")?;
-    let mut objects = Vec::new();
-    for index in 0..count {
-        let offset = base + 0x40 * index;
-        let flags = word(bytes, offset)?;
-        let float = |k: usize| word(bytes, offset + 0xc + 4 * k).map(f32::from_bits);
-        let translation = [float(0)?, float(1)?, float(2)?];
-        let record = word(bytes, offset + 8)? as usize;
-        let mut models = Vec::new();
-        if record != 0 {
-            let entries = word(bytes, record + 8)? as usize;
-            let names = (word(bytes, record + 4)? as usize).min(64);
-            for entry in 0..names {
-                let name = word(bytes, entries + 16 * entry + 4)? as usize;
-                models.push(if name == 0 { String::new() } else { c_string(bytes, name)? });
-            }
-        }
-        let field_04 = word(bytes, offset + 4)?;
-        objects.push(DynamicObjectInfo { index, offset, flags, field_04, translation, models });
+    Ok((base, count))
+}
+
+/// Dynamic object `index` alone: courses have up to thousands.
+fn dynamic_object(bytes: &[u8], index: usize) -> Result<DynamicObjectInfo> {
+    let (base, count) = object_array(bytes)?;
+    if index >= count {
+        return Err(Error::Coli(format!("no dynamic object {index}")));
     }
-    Ok(objects)
+    object_at(bytes, base, index)
+}
+
+fn object_at(bytes: &[u8], base: usize, index: usize) -> Result<DynamicObjectInfo> {
+    let offset = base + 0x40 * index;
+    let flags = word(bytes, offset)?;
+    let float = |k: usize| word(bytes, offset + 0xc + 4 * k).map(f32::from_bits);
+    let translation = [float(0)?, float(1)?, float(2)?];
+    let record = word(bytes, offset + 8)? as usize;
+    let mut models = Vec::new();
+    if record != 0 {
+        let entries = word(bytes, record + 8)? as usize;
+        let names = (word(bytes, record + 4)? as usize).min(64);
+        for entry in 0..names {
+            let name = word(bytes, entries + 16 * entry + 4)? as usize;
+            models.push(if name == 0 { String::new() } else { c_string(bytes, name)? });
+        }
+    }
+    Ok(DynamicObjectInfo { index, offset, flags, field_04: word(bytes, offset + 4)?, translation, models })
 }
 
 /// A dynamic object to add with [`append_objects`]: drawn with the stage
@@ -1034,6 +1042,10 @@ pub struct ObjectAnimKey {
 }
 
 /// Keyframed animation block emitted as `CourseObjectAnim` (`0x124` bytes) at object `+0x30`.
+/// Times here are 60 Hz frames, as the block's own start and end are; its
+/// keys are in seconds. The object is written without a matrix record
+/// (`+0x3c`): the game draws with that instead of what the keys say, and none
+/// of the retail courses' animated objects has one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ObjectAnimBlock {
     pub start: f32,
@@ -1059,6 +1071,109 @@ pub struct NewObject {
     pub block_34: Option<Block34>,
     /// Optional `+0x30` `CourseObjectAnim` keyframed animation block.
     pub anim: Option<ObjectAnimBlock>,
+    /// A block copied from a retail object as it is, in place of `anim`.
+    pub raw_anim: Option<RawObjectAnim>,
+}
+
+/// A retail object's `+0x30` block and its curves, bytes as they are: the
+/// 0x1c-byte head, then per channel (scale, turn and place on x, y and z,
+/// visible, see-through) its 0x10 bytes before the key count, and its keys.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawObjectAnim {
+    pub head: [u8; 0x1c],
+    pub channels: [([u8; 0x10], Vec<[u8; 20]>); 11],
+    /// The object's `+0x1e` halfword (1 plays once).
+    pub once: u16,
+}
+
+impl RawObjectAnim {
+    /// The keys of `channel` with every value `v` made `v * times + plus`.
+    pub fn map(&mut self, channel: usize, times: f32, plus: f32) {
+        for key in self.channels.get_mut(channel).into_iter().flat_map(|c| &mut c.1) {
+            for (at, add) in [(8, plus), (12, 0.0), (16, 0.0)] {
+                let value = f32::from_be_bytes([key[at], key[at + 1], key[at + 2], key[at + 3]]);
+                key[at..at + 4].copy_from_slice(&(value * times + add).to_be_bytes());
+            }
+        }
+    }
+}
+
+/// The `+0x30` block of dynamic object `index`.
+pub fn object_raw_anim(bytes: &[u8], index: usize) -> Result<Option<RawObjectAnim>> {
+    let object = dynamic_object(bytes, index)?;
+    let block = word(bytes, object.offset + 0x30)? as usize;
+    if block == 0 {
+        return Ok(None);
+    }
+    let whole = &bytes[in_file(bytes, block, 0x124, "object animation")?];
+    let mut anim = RawObjectAnim { head: [0; 0x1c], channels: Default::default(), once: (word(bytes, object.offset + 0x1c)? & 0xffff) as u16 };
+    anim.head.copy_from_slice(&whole[..0x1c]);
+    for (k, (before, keys)) in anim.channels.iter_mut().enumerate() {
+        let at = 0x1c + 0x18 * k;
+        before.copy_from_slice(&whole[at..at + 0x10]);
+        let (count, first) = (word(whole, at + 0x10)? as usize, word(whole, at + 0x14)? as usize);
+        if count > 0 && first > 0 {
+            let size = count.checked_mul(20).ok_or_else(|| Error::Coli("animation key count overflows".into()))?;
+            *keys = bytes[in_file(bytes, first, size, "animation keys")?].as_chunks::<20>().0.to_vec();
+        }
+    }
+    Ok(Some(anim))
+}
+
+/// Carry the motion of dynamic object `index` along with the object: every
+/// key of its place moved by `delta`, of its size made `grow` times as big.
+/// (In the retail courses the keys hold places in the world, not steps from
+/// the object's own, and no two objects share keys.) Same length; an object
+/// that stands still is left alone.
+pub fn carry_object_anim(bytes: &[u8], index: usize, delta: [f32; 3], grow: [f32; 3]) -> Result<Vec<u8>> {
+    if delta.iter().chain(&grow).any(|v| !v.is_finite()) {
+        return Err(Error::Coli("the motion must stay finite".into()));
+    }
+    let mut out = bytes.to_vec();
+    let object = dynamic_object(bytes, index)?;
+    let Some(mut anim) = object_raw_anim(bytes, index)? else { return Ok(out) };
+    for k in 0..3 {
+        anim.map(k, grow[k], 0.0);
+        anim.map(6 + k, 1.0, delta[k]);
+    }
+    let block = word(bytes, object.offset + 0x30)? as usize;
+    for (k, (_, keys)) in anim.channels.iter().enumerate().filter(|(_, c)| !c.1.is_empty()) {
+        let first = word(bytes, block + 0x1c + 0x18 * k + 0x14)? as usize;
+        // (Reading the keys has checked that they are in the file.)
+        out[first..first + 20 * keys.len()].copy_from_slice(keys.as_flattened());
+    }
+    Ok(out)
+}
+
+/// Object `index` as one to append elsewhere, all its fields kept but for
+/// blocks that only its own course can have (`+0x38`, a skeleton).
+pub fn object_as_new(bytes: &[u8], index: usize) -> Result<NewObject> {
+    let object = dynamic_object(bytes, index)?;
+    let turns = [word(bytes, object.offset + 0x18)?, word(bytes, object.offset + 0x1c)?];
+    let scale = [0x20, 0x24, 0x28].map(|at| word(bytes, object.offset + at).map(f32::from_bits));
+    let [sx, sy, sz] = scale;
+    Ok(NewObject {
+        flags: object.flags,
+        field_04: object.field_04,
+        model: object.models.first().cloned().unwrap_or_default(),
+        translation: object.translation,
+        angles: [(turns[0] >> 16) as i16, turns[0] as i16, (turns[1] >> 16) as i16],
+        scale: [sx?, sy?, sz?],
+        block_34: object_block_34(bytes, index)?,
+        anim: None,
+        raw_anim: object_raw_anim(bytes, index)?,
+    })
+}
+
+impl NewObject {
+    /// Where the object puts point `p` of its model.
+    pub fn point(&self, p: [f32; 3]) -> [f32; 3] {
+        let rotation = rotation_of(self.angles);
+        std::array::from_fn(|row| {
+            let turned: f64 = (0..3).map(|k| rotation[row][k] * f64::from(self.scale[k]) * f64::from(p[k])).sum();
+            turned as f32 + self.translation[row]
+        })
+    }
 }
 
 /// An object's `+0x34` block: up to four 8-byte records, each reached by one
@@ -1072,7 +1187,7 @@ pub type Block34 = [Option<[u8; 8]>; 4];
 /// The `+0x34` block of dynamic object `index`, to give a new object of the
 /// same kind.
 pub fn object_block_34(bytes: &[u8], index: usize) -> Result<Option<Block34>> {
-    let object = dynamic_objects(bytes)?.into_iter().nth(index).ok_or_else(|| Error::Coli(format!("no dynamic object {index}")))?;
+    let object = dynamic_object(bytes, index)?;
     let block = word(bytes, object.offset + 0x34)? as usize;
     if block == 0 {
         return Ok(None);
@@ -1091,6 +1206,20 @@ pub fn object_block_34(bytes: &[u8], index: usize) -> Result<Option<Block34>> {
         }
     }
     Ok(Some(records))
+}
+
+/// How fast the textures of an object with block `block` move, by texture
+/// matrix: across and down, in textures a second (`background.c`: the speed
+/// times the frame over 60). `flags` are the object's.
+pub fn uv_speeds(flags: u32, block: Option<&Block34>) -> [[f32; 2]; 4] {
+    /// Any of the bits says so for all four.
+    const OBJECT_UV_SCROLL: u32 = 0x1E000;
+    let Some(block) = block.filter(|_| flags & OBJECT_UV_SCROLL != 0) else { return [[0.0; 2]; 4] };
+    block.map(|record| {
+        let bytes = record.unwrap_or_default();
+        let speed = |k: usize| f32::from_be_bytes([bytes[k], bytes[k + 1], bytes[k + 2], bytes[k + 3]]);
+        [speed(0), speed(4)].map(|v| if v.is_finite() { v } else { 0.0 })
+    })
 }
 
 /// Rows of `Rz·Ry·Rx` for s16 angles (retail object convention).
@@ -1192,7 +1321,8 @@ pub fn append_objects(bytes: &[u8], objects: &[NewObject]) -> Result<Vec<u8>> {
         for (c, value) in object.scale.iter().enumerate() {
             put(&mut out, at + 0x20 + 4 * c, value.to_bits());
         }
-        put(&mut out, at + 0x3c, offset(matrix)?);
+        let animated = object.raw_anim.is_some() || object.anim.as_ref().is_some_and(|a| !a.keyframes.is_empty());
+        put(&mut out, at + 0x3c, if animated { 0 } else { offset(matrix)? });
         if let Some(records) = &object.block_34 {
             // Records first, the block after them (retail's order).
             let first = out.len();
@@ -1210,7 +1340,27 @@ pub fn append_objects(bytes: &[u8], objects: &[NewObject]) -> Result<Vec<u8>> {
             }
             put(&mut out, at + 0x34, offset(block)?);
         }
-        if let Some(anim) = &object.anim
+        if let Some(anim) = &object.raw_anim {
+            out[at + 0x1e..at + 0x20].copy_from_slice(&anim.once.to_be_bytes());
+            align(&mut out, 4);
+            let first: Vec<usize> = anim.channels.iter().map(|(_, keys)| {
+                let start = out.len();
+                keys.iter().for_each(|key| out.extend_from_slice(key));
+                start
+            }).collect();
+            let block = out.len();
+            out.resize(block + 0x124, 0);
+            out[block..block + 0x1c].copy_from_slice(&anim.head);
+            for (c, ((before, keys), first)) in anim.channels.iter().zip(first).enumerate() {
+                let channel = block + 0x1c + 0x18 * c;
+                out[channel..channel + 0x10].copy_from_slice(before);
+                if !keys.is_empty() {
+                    put(&mut out, channel + 0x10, offset(keys.len())?);
+                    put(&mut out, channel + 0x14, offset(first)?);
+                }
+            }
+            put(&mut out, at + 0x30, offset(block)?);
+        } else if let Some(anim) = &object.anim
             && !anim.keyframes.is_empty()
         {
             if anim.no_repeat {
@@ -1219,7 +1369,9 @@ pub fn append_objects(bytes: &[u8], objects: &[NewObject]) -> Result<Vec<u8>> {
             let mut sorted = anim.keyframes.clone();
             sorted.sort_by(|a, b| a.frame.total_cmp(&b.frame));
             let key_count = sorted.len() as u32;
-            // Write 10 channels of 20-byte BackgroundCurveKey (interp=1 linear, time, value, tan_in=0, tan_out=0)
+            // 20-byte BackgroundCurveKeys: type 2 (a curve through the keys; with
+            // flat tangents it eases as the editor's preview does), the time in
+            // seconds, the value, both tangents.
             // Track order in CourseObjectAnim (0x1C + k*0x18):
             // 0..3: scale[0..3], 3..6: rot[0..3], 6..9: pos[0..3], 9: visible (null), 10: transparency
             let mut channel_ptrs = [0u32; 11];
@@ -1227,8 +1379,8 @@ pub fn append_objects(bytes: &[u8], objects: &[NewObject]) -> Result<Vec<u8>> {
                 out.resize(out.len().next_multiple_of(4), 0);
                 let start = out.len();
                 for (t, v) in vals {
-                    out.extend_from_slice(&1u32.to_be_bytes()); // linear interp
-                    out.extend_from_slice(&t.to_bits().to_be_bytes());
+                    out.extend_from_slice(&2u32.to_be_bytes());
+                    out.extend_from_slice(&(t / 60.0).to_bits().to_be_bytes());
                     out.extend_from_slice(&v.to_bits().to_be_bytes());
                     out.extend_from_slice(&0f32.to_bits().to_be_bytes());
                     out.extend_from_slice(&0f32.to_bits().to_be_bytes());
@@ -1240,7 +1392,10 @@ pub fn append_objects(bytes: &[u8], objects: &[NewObject]) -> Result<Vec<u8>> {
                 channel_ptrs[3 + axis] = emit_channel(&mut out, sorted.iter().map(|k| (k.frame, k.rot_deg[axis])).collect())?;
                 channel_ptrs[6 + axis] = emit_channel(&mut out, sorted.iter().map(|k| (k.frame, k.pos[axis])).collect())?;
             }
-            channel_ptrs[10] = emit_channel(&mut out, sorted.iter().map(|k| (k.frame, k.opacity)).collect())?;
+            // (The game's channel is how see-through it is: 1 is not drawn.)
+            if sorted.iter().any(|k| k.opacity < 1.0) {
+                channel_ptrs[10] = emit_channel(&mut out, sorted.iter().map(|k| (k.frame, (1.0 - k.opacity).clamp(0.0, 1.0))).collect())?;
+            }
             align(&mut out, 4);
             let anim_at = out.len();
             out.resize(anim_at + 0x124, 0);
@@ -1284,10 +1439,7 @@ pub fn append_objects(bytes: &[u8], objects: &[NewObject]) -> Result<Vec<u8>> {
 /// Dynamic object `index`'s rotation (rows) from its s16 angles `+0x18`:
 /// `Rz·Ry·Rx`, which equals every retail matrix record divided by the scale.
 pub fn dynamic_object_rotation(bytes: &[u8], index: usize) -> Result<[[f32; 3]; 3]> {
-    let object = dynamic_objects(bytes)?
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| Error::Coli(format!("no dynamic object {index}")))?;
+    let object = dynamic_object(bytes, index)?;
     let at = object.offset + 0x18;
     let angle = |k: usize| f64::from(i16::from_be_bytes([bytes[at + 2 * k], bytes[at + 2 * k + 1]])) / 65536.0 * std::f64::consts::TAU;
     let (sx, cx) = angle(0).sin_cos();
@@ -1304,10 +1456,7 @@ pub fn dynamic_object_rotation(bytes: &[u8], index: usize) -> Result<[[f32; 3]; 
 /// Dynamic object `index`'s transform as rows of a 3x4 matrix, read from
 /// its matrix record (`+0x3c`), or `None` when it has none.
 pub fn dynamic_object_matrix(bytes: &[u8], index: usize) -> Result<Option<[[f32; 4]; 3]>> {
-    let object = dynamic_objects(bytes)?
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| Error::Coli(format!("no dynamic object {index}")))?;
+    let object = dynamic_object(bytes, index)?;
     let matrix = word(bytes, object.offset + 0x3c)? as usize;
     if matrix == 0 {
         return Ok(None);
@@ -1335,10 +1484,7 @@ pub fn set_dynamic_object_transform(
     if translation.iter().chain(rotation.as_flattened()).any(|v| !v.is_finite()) {
         return Err(Error::Coli("transform must be finite".into()));
     }
-    let object = dynamic_objects(bytes)?
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| Error::Coli(format!("no dynamic object {index}")))?;
+    let object = dynamic_object(bytes, index)?;
     let matrix = word(bytes, object.offset + 0x3c)? as usize;
     if matrix != 0 {
         in_file(bytes, matrix, 0x30, "dynamic object matrix")?;
@@ -1392,10 +1538,7 @@ pub fn set_dynamic_object_translation(bytes: &[u8], index: usize, translation: [
     if translation.iter().any(|v| !v.is_finite()) {
         return Err(Error::Coli("translation must be finite".into()));
     }
-    let object = dynamic_objects(bytes)?
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| Error::Coli(format!("no dynamic object {index}")))?;
+    let object = dynamic_object(bytes, index)?;
     let mut output = bytes.to_vec();
     for (k, value) in translation.iter().enumerate() {
         let at = object.offset + 0xc + 4 * k;
@@ -1412,6 +1555,9 @@ pub fn set_dynamic_object_translation(bytes: &[u8], index: usize, translation: [
 /// (recover); layer 3 sets `+0x218 |= 0x10000000` and flags `0x600000`
 /// (dash; it also lies exactly on every COURSE01 `DASH01_BOARD` object and
 /// was raced). Layer 10 is not a recover surface (raced: no energy change).
+/// Layer 0 is solid road (retail courses 3, 5, 17 and 41): the road query
+/// (flag bit 0) tests it beside the course's own segments.
+pub const SURFACE_GROUND: usize = 0;
 pub const SURFACE_RECOVER: usize = 1;
 pub const SURFACE_DASH: usize = 3;
 /// Layers 4–7, each raced in the surface lab
@@ -1448,13 +1594,20 @@ pub struct SurfacePolygon {
 /// cell its position falls in (`fn_1_15578`), so a polygon is listed in every
 /// cell its padded footprint touches.
 pub fn replace_static_surfaces(bytes: &[u8], polygons: &[SurfacePolygon]) -> Result<Vec<u8>> {
+    replace_cell_surfaces(bytes, 0, polygons)
+}
+
+/// The same for static record `cell`: 0 is the course, any further one a
+/// moving part ([`append_moving_cells`]).
+fn replace_cell_surfaces(bytes: &[u8], cell: usize, polygons: &[SurfacePolygon]) -> Result<Vec<u8>> {
     use crate::collision::{BoundingSphere, QuadPolygonRecord, TrianglePolygonRecord};
     const CELLS: usize = 16;
     const MARGIN: f32 = 16.0;
-    if word(bytes, 0x18)? != 1 {
-        return Err(Error::Coli("expected exactly one static collision record".into()));
+    let count = word(bytes, 0x18)? as usize;
+    if cell >= count.min(MAX_STATIC_CELLS) {
+        return Err(Error::Coli(format!("the course has no static collision record {cell} ({count} records)")));
     }
-    let record = word(bytes, 0x1c)? as usize;
+    let record = word(bytes, 0x1c)? as usize + cell * STATIC_CELL;
     if record.checked_add(0x4b0).is_none_or(|end| end > bytes.len()) {
         return Err(Error::Coli("static collision record is outside the file".into()));
     }
@@ -1606,6 +1759,143 @@ pub fn replace_static_surfaces(bytes: &[u8], polygons: &[SurfacePolygon]) -> Res
     Ok(out.output)
 }
 
+/// Bytes of a static collision record (`CourseCell`).
+const STATIC_CELL: usize = 0x4b0;
+
+/// Most static records written: the course and its moving parts. The game
+/// tests a machine against every one, each frame.
+pub const MAX_STATIC_CELLS: usize = 33;
+
+/// A place on the way of a [`MovingCell`]: where it is and how it is turned
+/// then (`Rz·Ry·Rx`), and how fast both change there, a second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CellKey {
+    pub seconds: f32,
+    pub position: [f32; 3],
+    pub angles_deg: [f32; 3],
+    pub speed: [f32; 3],
+    pub spin_deg: [f32; 3],
+}
+
+/// Ground that moves, with the model that is drawn with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MovingCell {
+    /// The point it turns round; `polygons` and the model are where they are
+    /// while it is here.
+    pub pivot: [f32; 3],
+    pub polygons: Vec<SurfacePolygon>,
+    /// A model of the stage's GMA.
+    pub model: String,
+    /// Rising in time from 0. The way begins again at the last one.
+    pub keys: Vec<CellKey>,
+    /// Stay at the last key instead.
+    pub once: bool,
+}
+
+/// Add moving parts to a course: static records after the course's own
+/// (`stcoli.c`, `CourseCell`), each with collision, one model and six curves.
+/// The game moves and draws them (`stage_update_object_anims`, `StageDisp`)
+/// and takes a machine's step in the part's own space
+/// (`coli_world_to_object`), though none of the retail courses has one. The
+/// static records, the model records (`+0x64/+0x68`) and the list of models
+/// drawn by records (`+0x6c/+0x70`) are copied to the end of the file with
+/// the new ones after them; the old copies stay, unreferenced.
+pub fn append_moving_cells(bytes: &[u8], cells: &[MovingCell]) -> Result<Vec<u8>> {
+    if cells.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    let old = word(bytes, 0x18)? as usize;
+    if old == 0 || old + cells.len() > MAX_STATIC_CELLS {
+        return Err(Error::Coli(format!("a course can have {} moving parts, not {}", MAX_STATIC_CELLS - 1, (old + cells.len()).saturating_sub(1))));
+    }
+    for cell in cells {
+        let finite = |key: &CellKey| key.position.iter().chain(&key.angles_deg).chain(&key.speed).chain(&key.spin_deg).all(|v| v.is_finite());
+        let rising = cell.keys.windows(2).all(|pair| pair[0].seconds < pair[1].seconds);
+        let timed = cell.keys.len() >= 2 && cell.keys[0].seconds == 0.0 && cell.keys.iter().all(|key| key.seconds.is_finite());
+        if !timed || !rising || !cell.keys.iter().all(finite) || !cell.pivot.iter().all(|v| v.is_finite()) {
+            return Err(Error::Coli(format!("moving part {:?} needs two keys or more, finite and rising from 0", cell.model)));
+        }
+        if cell.model.is_empty() || cell.model.contains('\0') || !cell.model.is_ascii() || cell.polygons.is_empty() {
+            return Err(Error::Coli(format!("moving part {:?} needs ground and an ASCII model name", cell.model)));
+        }
+    }
+    // The three arrays that grow: count, pointer, bytes of an entry.
+    let grown = [(0x18usize, 0x1cusize, STATIC_CELL), (0x64, 0x68, 16), (0x6c, 0x70, 4)];
+    let mut out = bytes.to_vec();
+    let mut moves = Vec::new();
+    let mut at_end = [(0usize, 0usize); 3];
+    for (slot, (count_at, pointer_at, size)) in at_end.iter_mut().zip(grown) {
+        let (count, start) = (word(bytes, count_at)? as usize, word(bytes, pointer_at)? as usize);
+        let range = in_file(bytes, start, count.checked_mul(size).ok_or_else(|| Error::Coli("array size overflows".into()))?, "array of the course")?;
+        out.resize(out.len().next_multiple_of(32), 0);
+        let new = out.len();
+        out.extend_from_slice(&bytes[range.clone()]);
+        out.resize(new + (count + cells.len()) * size, 0);
+        *slot = (new, count);
+        moves.push((range, new));
+    }
+    let moved = |at: usize| moves.iter().find(|(range, _)| range.contains(&at)).map_or(at, |(range, new)| new + (at - range.start));
+    let offset = |v: usize| u32::try_from(v).map_err(|_| Error::Coli("COLI grows past 4 GiB".into()));
+    let put = |out: &mut Vec<u8>, at: usize, value: u32| out[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    for site in relocation_sites(bytes)? {
+        let (at, target) = (moved(site.offset), moved(site.target as usize));
+        put(&mut out, at, offset(target)?);
+    }
+    for ((new, count), (count_at, pointer_at, _)) in at_end.into_iter().zip(grown) {
+        put(&mut out, count_at, offset(count + cells.len())?);
+        put(&mut out, pointer_at, offset(new)?);
+    }
+    let [(records, _), (models, model_count), (drawn, drawn_count)] = at_end;
+    for (i, cell) in cells.iter().enumerate() {
+        // Its model: name, level of detail, model record, the list's entry.
+        let name = out.len();
+        out.extend_from_slice(cell.model.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(16), 0);
+        let level = out.len();
+        out.resize(level + 16, 0);
+        put(&mut out, level + 4, offset(name)?);
+        let model = models + 16 * (model_count + i);
+        put(&mut out, model + 4, 1);
+        put(&mut out, model + 8, offset(level)?);
+        put(&mut out, drawn + 4 * (drawn_count + i), offset(model)?);
+        // Its curves: turns, then positions, as Hermite keys.
+        let mut curves = Vec::new();
+        for channel in 0..6 {
+            curves.push(out.len());
+            for key in &cell.keys {
+                let k = channel % 3;
+                let (value, slope) = if channel < 3 { (key.angles_deg[k], key.spin_deg[k]) } else { (key.position[k], key.speed[k]) };
+                out.extend_from_slice(&2u32.to_be_bytes());
+                for v in [key.seconds, value, slope, slope] {
+                    out.extend_from_slice(&v.to_bits().to_be_bytes());
+                }
+            }
+        }
+        let anim = out.len();
+        out.resize(anim + 0x30, 0);
+        for (channel, keys) in curves.into_iter().enumerate() {
+            put(&mut out, anim + 8 * channel, offset(cell.keys.len())?);
+            put(&mut out, anim + 8 * channel + 4, offset(keys)?);
+        }
+        let record = records + STATIC_CELL * (old + i);
+        for (k, v) in cell.pivot.iter().enumerate() {
+            put(&mut out, record + 4 * k, v.to_bits());
+        }
+        out[record + 0x12..record + 0x14].copy_from_slice(&u16::from(cell.once).to_be_bytes());
+        put(&mut out, record + 0x14, offset(anim)?);
+        put(&mut out, record + 0xdc, 1);
+        put(&mut out, record + 0xe0, offset(drawn + 4 * (drawn_count + i))?);
+        // (Both 0 would stand for the course's own length.)
+        put(&mut out, record + 0x10c, (cell.keys[cell.keys.len() - 1].seconds * 60.0).to_bits());
+    }
+    for (i, cell) in cells.iter().enumerate() {
+        out = replace_cell_surfaces(&out, old + i, &cell.polygons)?;
+    }
+    ColiFile::parse(&out)?;
+    Ok(out)
+}
+
 /// A retail static-collision polygon: its record (triangle `0x58` or quad
 /// `0x70` bytes at `offset`), vertices, and the surface layers whose grid
 /// tables list it (with the cells, `z * width + x`, that list it per layer).
@@ -1618,7 +1908,7 @@ pub struct StaticPolygon {
     pub layers: Vec<(usize, Vec<usize>)>,
 }
 
-/// The static-collision grid of the course's single record: origin (x, z),
+/// The static-collision grid of the course's own record: origin (x, z),
 /// cell step (x, z) and width by height cells.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StaticGrid {
@@ -1651,8 +1941,8 @@ impl StaticGrid {
 }
 
 fn static_record(bytes: &[u8]) -> Result<(usize, StaticGrid)> {
-    if word(bytes, 0x18)? != 1 {
-        return Err(Error::Coli("expected exactly one static collision record".into()));
+    if !(1..=MAX_STATIC_CELLS as u32).contains(&word(bytes, 0x18)?) {
+        return Err(Error::Coli("expected a static collision record".into()));
     }
     let record = word(bytes, 0x1c)? as usize;
     in_file(bytes, record, 0x4b0, "static collision record")?;
@@ -1805,6 +2095,60 @@ pub fn read_min_y(bytes: &[u8]) -> Result<Option<f32>> {
     Ok(Some(f32::from_bits(word(bytes, ptr)?)))
 }
 
+/// Which scenery is drawn from which road (a root segment's `+0x38`, matched
+/// with an object's mask at `+0x04`): `areas` for each track node. Nodes that
+/// share a segment tree see all that any of them does.
+pub fn set_draw_areas(bytes: &[u8], areas: &[u32]) -> Result<Vec<u8>> {
+    let nodes = array(bytes, word(bytes, 0x0c)?, word(bytes, 0x08)?, 12, "track node array")?;
+    if nodes.len() != areas.len() * 12 {
+        return Err(Error::Coli(format!("{} draw areas for {} track nodes", areas.len(), nodes.len() / 12)));
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    for (node, area) in nodes.step_by(12).zip(areas) {
+        *seen.entry(word(bytes, node + 8)? as usize).or_insert(0) |= area;
+    }
+    let mut out = bytes.to_vec();
+    for (root, area) in seen {
+        let at = in_file(bytes, root, 0x50, "track segment")?.start + 0x38;
+        out[at..at + 4].copy_from_slice(&u32::to_be_bytes(area));
+    }
+    Ok(out)
+}
+
+/// The course's zones for the computer's racers, without the record that ends
+/// the list.
+pub fn cpu_zones(bytes: &[u8]) -> Result<Vec<[u8; 20]>> {
+    let (count, at) = (word(bytes, 0x10)?, word(bytes, 0x14)?);
+    if at == 0 || count == 0 {
+        return Ok(Vec::new());
+    }
+    let block = array(bytes, at, count, 20, "zones of the computer's racers")?;
+    let zones = block.step_by(20).map(|at| <[u8; 20]>::try_from(&bytes[at..at + 20]).expect("in the checked array"));
+    Ok(zones.take_while(|z| f32::from_be_bytes([z[4], z[5], z[6], z[7]]) > -1.0).collect())
+}
+
+/// Give the course other zones for the computer's racers (header `+0x10`):
+/// 20-byte records, of which the last ends the list (its end is -1).
+pub fn set_cpu_zones(bytes: &[u8], zones: &[[u8; 20]]) -> Result<Vec<u8>> {
+    let end = |zone: &[u8; 20]| f32::from_be_bytes([zone[4], zone[5], zone[6], zone[7]]);
+    if zones.last().is_none_or(|zone| end(zone) > -1.0) {
+        return Err(Error::Coli("the list of zones for the computer's racers has no end".into()));
+    }
+    if bytes.len() < HEADER_SIZE {
+        return Err(Error::Coli("the file ends inside its header".into()));
+    }
+    let mut out = bytes.to_vec();
+    out.resize(out.len().next_multiple_of(4), 0);
+    let at = u32::try_from(out.len()).map_err(|_| Error::Coli("COLI grows past 4 GiB".into()))?;
+    out.extend(zones.iter().flatten());
+    out.resize(out.len().next_multiple_of(32), 0);
+    out[0x10..0x14].copy_from_slice(&(zones.len() as u32).to_be_bytes());
+    out[0x14..0x18].copy_from_slice(&at.to_be_bytes());
+    relocation_sites(&out)?;
+    ColiFile::parse(&out)?;
+    Ok(out)
+}
+
 /// Update the course fall-off floor (`*min_y` at header `+0x24`).
 pub fn set_min_y(bytes: &[u8], min_y: f32) -> Result<Vec<u8>> {
     if !min_y.is_finite() {
@@ -1830,7 +2174,9 @@ pub fn set_min_y(bytes: &[u8], min_y: f32) -> Result<Vec<u8>> {
 
 /// Set `CourseFile.is_open` (byte `0x7D`, `1` = open point-to-point stretch, `0` = closed circuit).
 pub fn set_is_open(bytes: &[u8], open: bool) -> Result<Vec<u8>> {
-    in_file(bytes, 0x7c, 4, "circuit_type")?;
+    if bytes.len() < HEADER_SIZE {
+        return Err(Error::Coli("the file ends inside its header".into()));
+    }
     let mut out = bytes.to_vec();
     out[0x7d] = u8::from(open);
     ColiFile::parse(&out)?;
@@ -1842,7 +2188,9 @@ pub fn set_course_anim_range(bytes: &[u8], start: f32, end: f32) -> Result<Vec<u
     if !start.is_finite() || !end.is_finite() {
         return Err(Error::Coli("course animation range must be finite".into()));
     }
-    in_file(bytes, 0x00, 8, "course_anim_range")?;
+    if bytes.len() < HEADER_SIZE {
+        return Err(Error::Coli("the file ends inside its header".into()));
+    }
     let mut out = bytes.to_vec();
     out[0x00..0x04].copy_from_slice(&start.to_bits().to_be_bytes());
     out[0x04..0x08].copy_from_slice(&end.to_bits().to_be_bytes());
@@ -1998,13 +2346,17 @@ pub struct FogCurveKey {
 
 /// Write a 6-channel animated fog curve (`CourseFile.fog_curves` at `+0x80`,
 /// `fog_type` at `+0x84`) into a COLI file. Each channel is an 8-byte
-/// `BackgroundCurve { count, keys* }` pointing to 20-byte linear keys.
+/// `BackgroundCurve { count, keys* }` pointing to 20-byte linear keys, their
+/// times in seconds (`frame` is at 60 Hz) and colours from 0 to 1, as in the
+/// retail courses; the sixth is 0 in all of them.
 pub fn set_fog_curves(bytes: &[u8], fog_type: u8, keys: &[FogCurveKey]) -> Result<Vec<u8>> {
     if keys.is_empty() {
         return Ok(bytes.to_vec());
     }
     let mut sorted = keys.to_vec();
     sorted.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+    // Two keys at one time would leave the game a stretch of no length to divide by.
+    sorted.dedup_by_key(|k| k.frame);
     let mut out = bytes.to_vec();
     let offset = |v: usize| u32::try_from(v).map_err(|_| Error::Coli("COLI grows past 4 GiB".into()));
     let emit_ch = |out: &mut Vec<u8>, vals: Vec<(f32, f32)>| -> Result<u32> {
@@ -2012,7 +2364,7 @@ pub fn set_fog_curves(bytes: &[u8], fog_type: u8, keys: &[FogCurveKey]) -> Resul
         let at = out.len();
         for (t, v) in vals {
             out.extend_from_slice(&1u32.to_be_bytes());
-            out.extend_from_slice(&t.to_bits().to_be_bytes());
+            out.extend_from_slice(&(t / 60.0).to_bits().to_be_bytes());
             out.extend_from_slice(&v.to_bits().to_be_bytes());
             out.extend_from_slice(&0f32.to_bits().to_be_bytes());
             out.extend_from_slice(&0f32.to_bits().to_be_bytes());
@@ -2023,10 +2375,10 @@ pub fn set_fog_curves(bytes: &[u8], fog_type: u8, keys: &[FogCurveKey]) -> Resul
     let ch_ptrs = [
         emit_ch(&mut out, sorted.iter().map(|k| (k.frame, k.start)).collect())?,
         emit_ch(&mut out, sorted.iter().map(|k| (k.frame, k.end)).collect())?,
-        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, f32::from(k.color[0]))).collect())?,
-        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, f32::from(k.color[1]))).collect())?,
-        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, f32::from(k.color[2]))).collect())?,
-        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, 255.0)).collect())?,
+        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, f32::from(k.color[0]) / 255.0)).collect())?,
+        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, f32::from(k.color[1]) / 255.0)).collect())?,
+        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, f32::from(k.color[2]) / 255.0)).collect())?,
+        emit_ch(&mut out, sorted.iter().map(|k| (k.frame, 0.0)).collect())?,
     ];
     out.resize(out.len().next_multiple_of(4), 0);
     let block_at = out.len();
@@ -2047,6 +2399,34 @@ pub fn set_fog_curves(bytes: &[u8], fog_type: u8, keys: &[FogCurveKey]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_and_the_animation_range_go_into_the_header() {
+        let Some(files) = std::env::var_os("GX_RETAIL_FILES").map(std::path::PathBuf::from) else { return };
+        let bytes = crate::lz::decompress(&std::fs::read(files.join("stage/COLI_COURSE01.lz")).unwrap()).unwrap();
+        assert!(set_is_open(&bytes[..0x40], true).is_err());
+        let open = set_is_open(&bytes, true).unwrap();
+        assert_eq!((bytes[0x7d], open[0x7d], open.len()), (0, 1, bytes.len()));
+        assert_eq!(set_is_open(&open, false).unwrap(), bytes);
+        let ranged = set_course_anim_range(&bytes, 1.0, 2.5).unwrap();
+        assert_eq!((&ranged[..4], &ranged[4..8], &ranged[8..]), (&1.0f32.to_be_bytes()[..], &2.5f32.to_be_bytes()[..], &bytes[8..]));
+        assert!(set_course_anim_range(&bytes, f32::NAN, 1.0).is_err());
+    }
+
+    #[test]
+    fn draw_areas_and_cpu_zones_refuse_what_is_no_course() {
+        let mut end = [0u8; 20];
+        end[4..8].copy_from_slice(&(-1.0f32).to_be_bytes());
+        for len in [0, 4, HEADER_SIZE, 0x200] {
+            for fill in [0u8, 0xff] {
+                let bytes = vec![fill; len];
+                assert!(set_draw_areas(&bytes, &[1]).is_err());
+                let _ = set_cpu_zones(&bytes, &[end]);
+            }
+        }
+        assert!(set_cpu_zones(&[0; 0x200], &[]).is_err());
+        assert!(set_cpu_zones(&[0; 0x200], &[[0; 20]]).unwrap_err().to_string().contains("no end"));
+    }
 
     #[test]
     fn rejects_bad_gap_sizes_and_offsets_before_parsing() {
@@ -2091,7 +2471,6 @@ mod tests {
         let three = GeneratedGraph { checkpoints: vec![[0; 0x50]; 3], ..two.clone() };
         assert!(error(&GeneratedGraph { node_chains: vec![0, 1, 0], ..three }).contains("contiguous"));
         assert!(error(&GeneratedGraph { extra_chains: vec![vec![]], node_chains: vec![0, 1], ..two.clone() }).contains("1..=16"));
-        assert!(error(&GeneratedGraph { extra_chains: vec![graph.segments.clone(); MAX_GENERATED_CHAINS], ..two.clone() }).contains("chains"));
         assert!(error(&GeneratedGraph { node_chains: vec![0, 0], ..two.clone() }).contains("used"));
         assert!(error(&GeneratedGraph { node_chains: vec![], ..two.clone() }).contains("used"));
         for len in [0, 4, HEADER_SIZE, 0x200] {

@@ -31,6 +31,15 @@ pub struct TrackVisuals {
     /// When true, allow builds that exceed retail GameCube stage memory limits
     /// (used by PC port builds and GameCube map sets built past advisory indicators).
     pub allow_over_budget: bool,
+    /// A track the slot's minimap camera does not show whole gets one that
+    /// does. Only for a disc image: the camera is in the game's own code
+    /// ([`ProjectFolder::set_map_camera`]).
+    pub own_map_camera: bool,
+    /// Surfaces that stay beside the track's own: an in-game course's walls.
+    pub kept_surfaces: Vec<gx_formats::coli_layout::SurfacePolygon>,
+    /// Curve times of the road between which nothing is drawn: an in-game
+    /// course's own road is there.
+    pub kept_road: Vec<(f32, f32)>,
 }
 
 /// Retail artwork for one surface layer: a submesh of a model on another
@@ -107,7 +116,22 @@ impl TrackVisuals {
             surface_art: None,
             custom: Default::default(),
             allow_over_budget: false,
+            own_map_camera: false,
+            kept_surfaces: Vec::new(),
+            kept_road: Vec::new(),
         }
+    }
+}
+
+impl TrackVisuals {
+    /// Draw through models of other names, beside the course's own road,
+    /// which is there between the curve times `kept`.
+    pub(crate) fn draw_beside_own_road(&mut self, kept: Vec<(f32, f32)>) {
+        for name in [&mut self.road_model, &mut self.barrier_model, &mut self.pit_model, &mut self.pit_template, &mut self.surface_model].into_iter().flatten() {
+            *name = crate::course::carrier(name);
+        }
+        self.hide_prefix = vec![crate::course::carrier("C01_POWER_UP")];
+        self.kept_road = kept;
     }
 }
 
@@ -126,9 +150,14 @@ pub struct GmaReport {
 pub struct BuildReport {
     pub minimap_slot: u8,
     pub minimap_extent: [f32; 4],
+    /// The camera the minimap was drawn through; `None`: the course's own
+    /// picture is kept.
+    pub minimap_camera: Option<gx_formats::minimap::MinimapCamera>,
     pub dash: usize,
     pub recover: usize,
     pub surface_polygons: usize,
+    /// Roads and platforms that move.
+    pub moving: usize,
     pub gma: Option<GmaReport>,
     pub coli_before: usize,
     pub coli_after: usize,
@@ -139,6 +168,11 @@ pub struct BuildReport {
     pub custom: Option<crate::CustomReport>,
     /// Present when the build placed retail models from other stages.
     pub scenery: Option<crate::scenery::SceneryBake>,
+    /// Present when the build put a sky round the track.
+    pub sky: Option<crate::sky::SkyReport>,
+    /// Why the slot's own sky was left out, when it was (one the user picked
+    /// is never left out: the build is refused instead).
+    pub sky_left_out: Option<String>,
 }
 
 impl ProjectFolder {
@@ -244,12 +278,21 @@ impl ProjectFolder {
         } else {
             self.assets.push(crate::OpaqueAsset { name: ai_name, bytes: ai_bytes });
         }
+        // The pads and recover lanes they steer for: this track's, not those
+        // of the course the files come from.
+        let zones = gx_track::ai_line::generate_surface_attribute_areas_with_sampler(Some(&track.surface_sampler()), effects, track.lap_length());
+        self.coli = gx_formats::coli::ColiFile::from_bytes(&gx_formats::coli_layout::set_cpu_zones(self.coli.bytes(), &zones)?)?;
         let minimap_slot = minimap_slot.unwrap_or(self.target_slot);
-        let minimap_extent = self.generate_minimap(track, minimap_slot)?;
-        let surface_polygons = self.generate_surfaces(track, effects)?;
+        let mut map_camera = self.minimap_camera(minimap_slot)?;
+        if visuals.own_map_camera && gx_formats::minimap::has_own_camera(minimap_slot.get().into()) {
+            map_camera = gx_track::minimap::camera_for(&gx_track::minimap::centreline(track), &map_camera);
+        }
+        let minimap_extent = self.draw_minimap(track, &map_camera)?;
+        let surface_polygons = self.generate_surfaces_beside(track, effects, &visuals.kept_surfaces, !visuals.kept_road.is_empty())?;
         let (_, lap) = track.checkpoints();
         let mut gma_report = None;
         let mut custom_report = None;
+        let mut moving = 0;
         if visuals.custom.replaces_art() && visuals.road_model.is_none() {
             return Err(ProjectError::Verification(
                 "custom textures and scenery replace the generated stage models; the build needs a road model".into(),
@@ -279,6 +322,7 @@ impl ProjectFolder {
                 .collect();
             let sections = visuals.road_sections.unwrap_or(((lap / 16.0).round() as usize).max(16));
             let (custom, mut custom_summary) = self.import_custom(track, &visuals.custom)?;
+            let kept: Vec<(f32, f32)> = visuals.kept_road.iter().map(|&(a, b)| (track.distance_in(sections, a), track.distance_in(sections, b))).collect();
             let spec = LoopVisuals {
                 road: (model.clone(), visuals.road_submesh),
                 barrier: visuals.barrier_model.clone().map(|name| (name, visuals.barrier_submesh)),
@@ -288,7 +332,7 @@ impl ProjectFolder {
                     template: visuals.pit_template.clone().unwrap_or_else(|| pit.clone()),
                     model: pit,
                     submesh: visuals.pit_submesh,
-                    strips: track.pit_strips(effects, 0.5),
+                    strips: track.pit_strips(effects, crate::lanes::LANE_LIFT, if visuals.custom.looks.is_empty() && visuals.custom.ground_looks.is_empty() { 1 } else { crate::lanes::COLUMNS }),
                 }),
                 surface: match &visuals.surface_model {
                     Some(model) => {
@@ -300,13 +344,18 @@ impl ProjectFolder {
                     None => None,
                 },
                 road_unlit: crate::road_unlit(minimap_slot),
-                undrawn: visuals.custom.looks.iter().map(gx_track::layout::RoadLook::span).chain(visuals.custom.design_uses.iter().map(|used| (used.from, used.to))).collect(),
-                barrier_undrawn: visuals.custom.design_uses.iter().filter(|used| visuals.custom.designs.iter().any(|d| d.name == used.design && d.has_barriers())).map(|used| (used.from, used.to)).collect(),
+                undrawn: visuals.custom.looks.iter().map(gx_track::layout::RoadLook::span).chain(visuals.custom.design_uses.iter().map(|used| (used.from, used.to))).chain(kept.iter().copied()).collect(),
+                tube_undrawn: kept.clone(),
+                barrier_undrawn: visuals.custom.design_uses.iter().filter(|used| visuals.custom.designs.iter().any(|d| d.name == used.design && d.has_barriers())).map(|used| (used.from, used.to)).chain(kept).collect(),
                 custom,
             };
             let size = self.generate_visuals(track, &spec)?;
+            moving = self.add_moving_parts(track)?;
             // Retail road looks over the stretches left undrawn.
-            self.append_looks_with_budget(track, &visuals.custom.looks, crate::road_unlit(minimap_slot), !visuals.allow_over_budget)?;
+            self.append_looks_with_budget(track, &visuals.custom.looks, &visuals.custom.ground_looks, crate::road_unlit(minimap_slot), !visuals.allow_over_budget)?;
+            if let Some(pit) = &visuals.pit_model {
+                self.lay_lanes(pit, model)?;
+            }
             if visuals.custom.replaces_art() {
                 let (gma_bytes, tpl_bytes) = self.stage_budget_sizes(!visuals.allow_over_budget)?;
                 custom_summary.gma_bytes = gma_bytes;
@@ -334,7 +383,7 @@ impl ProjectFolder {
             None
         } else {
             self.set_scenery(&retail)?;
-            Some(self.append_scenery_with_budget(!visuals.allow_over_budget)?)
+            Some(self.append_scenery_with_budget(minimap_slot, !visuals.allow_over_budget)?)
         };
         // Strip dead pixel payloads from template TPL slots that no active GMA
         // model references anymore (preserves all descriptor indices).
@@ -342,9 +391,11 @@ impl ProjectFolder {
         Ok(BuildReport {
             minimap_slot: minimap_slot.get(),
             minimap_extent,
+            minimap_camera: Some(map_camera),
             dash: effects.dash.len() + track.branch_sections().iter().map(|b| b.effects.dash.len()).sum::<usize>(),
             recover: effects.recover.len() + track.branch_sections().iter().map(|b| b.effects.recover.len()).sum::<usize>(),
             surface_polygons,
+            moving,
             gma: gma_report,
             coli_before,
             coli_after: self.coli.bytes().len(),
@@ -353,6 +404,8 @@ impl ProjectFolder {
             lap,
             custom: custom_report,
             scenery,
+            sky: None,
+            sky_left_out: None,
         })
     }
 

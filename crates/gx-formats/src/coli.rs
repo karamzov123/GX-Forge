@@ -87,6 +87,8 @@ pub mod flags {
     pub const ROAD_RIGHT_WALL_FRAME: u32 = 0x2000;
 
     // CourseObject.flags (exact bitmasks from fzgx/include/game/course_data.h)
+    /// Bit `n - 1`: drawn when the screen has `n` views (1 to 4 players).
+    pub const OBJECT_VIEWS: u32 = 0xF;
     pub const OBJECT_LAPS_SHIFT: u32 = 5;
     pub const OBJECT_LAPS_MASK: u32 = 0xE0;
     pub const OBJECT_BILLBOARD: u32 = 0x300;

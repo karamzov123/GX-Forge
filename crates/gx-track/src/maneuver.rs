@@ -162,7 +162,7 @@ impl Maneuver {
     /// and the pose it ends in. The last point is the end.
     pub fn lay(&self, from: Pose) -> Result<(Vec<LayoutPoint>, Pose), String> {
         self.check()?;
-        let point = |p: Pose, bank: f32| LayoutPoint { x: p.at[0], y: p.at[1], z: p.at[2], bank };
+        let point = |p: Pose, bank: f32| LayoutPoint { x: p.at[0], y: p.at[1], z: p.at[2], bank, width: None, pitch: None, turn: None };
         let mut out = Vec::new();
         let end = match *self {
             Maneuver::Straight { length } => {
@@ -234,7 +234,7 @@ fn arc(from: Pose, angle: f32, radius: f32, rise: f32, bank: f32, out: &mut Vec<
         // Bank eases in over the first point and out over the last.
         let lean = if k == n { 0.0 } else { bank };
         let p = pose_at(t);
-        out.push(LayoutPoint { x: p.at[0], y: p.at[1], z: p.at[2], bank: lean });
+        out.push(LayoutPoint { x: p.at[0], y: p.at[1], z: p.at[2], bank: lean, width: None, pitch: None, turn: None });
     }
     pose_at(1.0)
 }
@@ -304,7 +304,7 @@ impl Template {
         let (mut points, _) = lay_all(&pieces, start).expect("templates are valid pieces");
         // The last point lands on the start line: the lap closes there.
         points.pop();
-        points.insert(0, LayoutPoint { x: 0.0, y, z: 0.0, bank: 0.0 });
+        points.insert(0, LayoutPoint { x: 0.0, y, z: 0.0, bank: 0.0, width: None, pitch: None, turn: None });
         points
     }
 }
@@ -331,7 +331,7 @@ pub fn pose_of(points: &[LayoutPoint], closed: bool, i: usize) -> Option<Pose> {
 pub fn turned(q: LayoutPoint, pivot: [f32; 3], degrees: f32, shift: [f32; 3]) -> LayoutPoint {
     let (s, c) = degrees.to_radians().sin_cos();
     let (x, z) = (q.x - pivot[0], q.z - pivot[2]);
-    LayoutPoint { x: pivot[0] + x * c - z * s + shift[0], y: q.y + shift[1], z: pivot[2] + x * s + z * c + shift[2], bank: q.bank }
+    LayoutPoint { x: pivot[0] + x * c - z * s + shift[0], y: q.y + shift[1], z: pivot[2] + x * s + z * c + shift[2], bank: q.bank, width: q.width, pitch: None, turn: None }
 }
 
 impl crate::layout::Layout {
@@ -432,16 +432,12 @@ impl crate::layout::Layout {
     /// the points `resume..` rigidly from pose `from` to pose `to`. Items
     /// keep their places on the kept points.
     fn splice_points(&mut self, road: crate::roads::RoadId, a: usize, resume: usize, new: &[LayoutPoint], moved: Option<(Pose, Pose)>) -> Result<usize, String> {
-        use crate::layout::{MAX_COORDINATE, MAX_POINTS, point_distances};
+        use crate::layout::{MAX_COORDINATE, point_distances};
         use crate::roads::RoadId;
         let (points, closed) = self.road_points(road)?;
         let n = points.len();
         if a >= n || resume <= a || resume > n {
             return Err(format!("no point {a}"));
-        }
-        let removed = resume - a - 1;
-        if n - removed + new.len() > MAX_POINTS {
-            return Err(format!("a road holds at most {MAX_POINTS} points"));
         }
         if road == RoadId::Lap {
             let start = self.start;

@@ -1,6 +1,6 @@
 //! The track view's triangles on the GPU, depth-tested (eframe's glow
 //! backend, through an egui paint callback). Optionally renders an atmospheric
-//! sky dome (venue gradient or custom panoramic PNG skybox) and applies
+//! sky dome (the venue's gradient) and applies
 //! distance fog + ambient lighting tint. Road and barriers are drawn first;
 //! pads and patches ([`Tri::decal`]) follow with a polygon offset so they lie
 //! on the road instead of fighting it. Lines, points and the gizmo stay on
@@ -37,10 +37,12 @@ pub struct AtmosphereGl {
     pub game_lighting: bool,
     /// True for night/indoor venues whose retail roads draw unlit/emissive.
     pub unlit_roads: bool,
+    /// What the game lights the course's models with.
+    pub light: gx_track::atmosphere::CourseLight,
 }
 
 impl AtmosphereGl {
-    pub fn from_resolved(atmo: &gx_track::atmosphere::ResolvedAtmosphere) -> Self {
+    pub fn from_resolved(atmo: &gx_track::atmosphere::ResolvedAtmosphere, slot: u8) -> Self {
         let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
         Self {
             sky_zenith: rgb(atmo.sky_zenith),
@@ -54,6 +56,7 @@ impl AtmosphereGl {
             ambient_tint: rgb(atmo.ambient_tint),
             game_lighting: false,
             unlit_roads: atmo.unlit_roads,
+            light: gx_track::atmosphere::light_for_slot(slot),
         }
     }
 
@@ -71,8 +74,6 @@ struct Gpu {
     sky_program: glow::Program,
     sky_vao: glow::VertexArray,
     _sky_vbo: glow::Buffer,
-    sky_tex: Option<glow::Texture>,
-    sky_tex_key: Option<u64>,
 }
 
 #[derive(Default)]
@@ -85,16 +86,12 @@ struct State {
 
 /// Vertices waiting for the GPU: key, floats, solid and decal vertex counts.
 type Upload = (u64, Vec<f32>, i32, i32);
-/// Optional panoramic skybox texture waiting for the GPU: `(key, Option<(w, h, rgba)>)`.
-type SkyUpload = (u64, Option<(u32, u32, Vec<u8>)>);
-
 /// Shared between the UI thread (which hands over new triangles) and the
 /// paint callback (which uploads and draws them).
 #[derive(Clone, Default)]
 pub struct GlView {
     state: Arc<Mutex<State>>,
     pending: Arc<Mutex<Option<Upload>>>,
-    pending_sky: Arc<Mutex<Option<SkyUpload>>>,
 }
 
 /// Flat shading from a fixed light, two-sided (as the painter view).
@@ -137,20 +134,6 @@ impl GlView {
         }
     }
 
-    /// Queue (or clear) a panoramic RGBA8 skybox texture under `key`.
-    pub fn set_skybox(&self, key: u64, image: Option<(u32, u32, Vec<u8>)>) {
-        let current = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|s| s.gpu.as_ref().and_then(|g| g.sky_tex_key));
-        let queued = self.pending_sky.lock().ok().and_then(|p| p.as_ref().map(|p| p.0));
-        if current != Some(key) && queued != Some(key)
-            && let Ok(mut pending) = self.pending_sky.lock() {
-                *pending = Some((key, image));
-            }
-    }
-
     /// Whether GL setup failed (the caller falls back to the painter).
     pub fn failed(&self) -> bool {
         self.state.lock().map(|s| s.failed).unwrap_or(true)
@@ -169,10 +152,9 @@ impl GlView {
         camera: &Camera,
         atmo: Option<AtmosphereGl>,
     ) -> egui::PaintCallback {
-        let (state, pending, pending_sky, camera) = (
+        let (state, pending, camera) = (
             self.state.clone(),
             self.pending.clone(),
-            self.pending_sky.clone(),
             *camera,
         );
         let size = [rect.width(), rect.height()];
@@ -180,8 +162,8 @@ impl GlView {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
                 let gl = painter.gl();
-                let (Ok(mut state), Ok(mut pending), Ok(mut pending_sky)) =
-                    (state.lock(), pending.lock(), pending_sky.lock())
+                let (Ok(mut state), Ok(mut pending)) =
+                    (state.lock(), pending.lock())
                 else {
                     return;
                 };
@@ -191,7 +173,6 @@ impl GlView {
                         gl,
                         &mut state,
                         pending.take(),
-                        pending_sky.take(),
                         &camera,
                         size,
                         atmo,
@@ -206,7 +187,6 @@ unsafe fn paint(
     gl: &glow::Context,
     state: &mut State,
     upload: Option<Upload>,
-    sky_upload: Option<SkyUpload>,
     camera: &Camera,
     size: [f32; 2],
     atmo: Option<AtmosphereGl>,
@@ -226,37 +206,6 @@ unsafe fn paint(
     }
     let Some(gpu) = &mut state.gpu else { return };
     unsafe {
-        // Upload optional custom panoramic skybox texture.
-        if let Some((key, image)) = sky_upload {
-            if let Some(old) = gpu.sky_tex.take() {
-                gl.delete_texture(old);
-            }
-            if let Some((w, h, rgba)) = image
-                && w > 0 && h > 0 && rgba.len() == w as usize * h as usize * 4
-                    && let Ok(tex) = gl.create_texture() {
-                        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-                        gl.tex_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            glow::RGBA as i32,
-                            w as i32,
-                            h as i32,
-                            0,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&rgba)),
-                        );
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
-                        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                        gl.bind_texture(glow::TEXTURE_2D, None);
-                        gpu.sky_tex = Some(tex);
-                    }
-            gpu.sky_tex_key = Some(key);
-        }
-
         let (forward, right, up) = camera.basis();
         let eye = camera.eye();
         let t = (camera.fov_y / 2.0).tan();
@@ -277,19 +226,7 @@ unsafe fn paint(
             gl.uniform_3_f32_slice(su("u_zenith").as_ref(), &atmo.sky_zenith);
             gl.uniform_3_f32_slice(su("u_horizon").as_ref(), &atmo.sky_horizon);
             gl.uniform_3_f32_slice(su("u_ground").as_ref(), &atmo.sky_ground);
-            let has_tex = if let Some(tex) = gpu.sky_tex {
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                gl.uniform_1_i32(su("u_sky_tex").as_ref(), 0);
-                1
-            } else {
-                0
-            };
-            gl.uniform_1_i32(su("u_has_tex").as_ref(), has_tex);
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
-            if gpu.sky_tex.is_some() {
-                gl.bind_texture(glow::TEXTURE_2D, None);
-            }
             gl.bind_vertex_array(None);
         }
 
@@ -387,10 +324,10 @@ unsafe fn compile_program(
 unsafe fn setup(gl: &glow::Context) -> Result<Gpu, String> {
     let version = egui_glow::ShaderVersion::get(gl);
     let new = version.is_new_shader_interface();
-    let (attribute, varying_out, varying_in, frag_out, frag_decl, sample) = if new {
-        ("in", "out", "in", "out_color", "out vec4 out_color;", "texture")
+    let (attribute, varying_out, varying_in, frag_out, frag_decl) = if new {
+        ("in", "out", "in", "out_color", "out vec4 out_color;")
     } else {
-        ("attribute", "varying", "varying", "gl_FragColor", "", "texture2D")
+        ("attribute", "varying", "varying", "gl_FragColor", "")
     };
     let strip_prec = |s: String| {
         if version.version_declaration().contains("es") || new {
@@ -441,11 +378,12 @@ unsafe fn setup(gl: &glow::Context) -> Result<Gpu, String> {
                 float t = clamp((v_depth - u_fog_params.x) / span, 0.0, 1.0);
                 float f = t;
                 if (u_fog_params.z > 4.5) {{
-                    f = 1.0 - exp(-2.8 * t * t);
+                    f = 1.0 - exp(-mix(2.8, 5.545, u_lighting.x) * t * t);
                 }} else if (u_fog_params.z > 3.5) {{
-                    f = 1.0 - exp(-2.2 * t);
+                    f = 1.0 - exp(-mix(2.2, 5.545, u_lighting.x) * t);
                 }}
-                float max_fog = mix(0.85, 0.98, u_lighting.x);
+                // Game Lit is as thick as the game (1 - 2^-8t); else thinner, to work in.
+                float max_fog = mix(0.85, 1.0, u_lighting.x);
                 rgb = mix(rgb, u_fog_color * v_color.a, clamp(f * max_fog, 0.0, max_fog));
             }}
             {frag_out} = vec4(rgb, v_color.a);
@@ -453,7 +391,7 @@ unsafe fn setup(gl: &glow::Context) -> Result<Gpu, String> {
         version.version_declaration()
     ));
 
-    // Sky dome shader: equirectangular texture or procedural atmospheric gradient + sun halo.
+    // Sky dome shader: atmospheric gradient + sun halo.
     let sky_vert = format!(
         "{}
         {attribute} vec2 a_ndc;
@@ -471,31 +409,23 @@ unsafe fn setup(gl: &glow::Context) -> Result<Gpu, String> {
         uniform vec3 u_right; uniform vec3 u_up; uniform vec3 u_fwd;
         uniform vec2 u_inv_scale;
         uniform vec3 u_zenith; uniform vec3 u_horizon; uniform vec3 u_ground;
-        uniform sampler2D u_sky_tex;
-        uniform int u_has_tex;
         {frag_decl}
         void main() {{
             vec3 dir = normalize(u_fwd + u_right * (v_ndc.x * u_inv_scale.x) + u_up * (v_ndc.y * u_inv_scale.y));
             vec3 col;
-            if (u_has_tex != 0) {{
-                float u = atan(dir.z, dir.x) / 6.2831853 + 0.5;
-                float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.14159265;
-                col = {sample}(u_sky_tex, vec2(u, v)).rgb;
+            float y = dir.y;
+            if (y >= 0.0) {{
+                float k = pow(clamp(y, 0.0, 1.0), 0.55);
+                col = mix(u_horizon, u_zenith, k);
             }} else {{
-                float y = dir.y;
-                if (y >= 0.0) {{
-                    float k = pow(clamp(y, 0.0, 1.0), 0.55);
-                    col = mix(u_horizon, u_zenith, k);
-                }} else {{
-                    float k = pow(clamp(-y, 0.0, 1.0), 0.45);
-                    col = mix(u_horizon, u_ground, k);
-                }}
-                float band = exp(-abs(y) * 14.0) * 0.14;
-                col += u_horizon * band;
-                vec3 sun_dir = normalize(vec3(0.35, 0.32, -0.88));
-                float sun = pow(max(dot(dir, sun_dir), 0.0), 48.0);
-                col += vec3(0.28, 0.25, 0.20) * sun;
+                float k = pow(clamp(-y, 0.0, 1.0), 0.45);
+                col = mix(u_horizon, u_ground, k);
             }}
+            float band = exp(-abs(y) * 14.0) * 0.14;
+            col += u_horizon * band;
+            vec3 sun_dir = normalize(vec3(0.35, 0.32, -0.88));
+            float sun = pow(max(dot(dir, sun_dir), 0.0), 48.0);
+            col += vec3(0.28, 0.25, 0.20) * sun;
             {frag_out} = vec4(clamp(col, 0.0, 1.0), 1.0);
         }}",
         version.version_declaration()
@@ -533,8 +463,6 @@ unsafe fn setup(gl: &glow::Context) -> Result<Gpu, String> {
             sky_program,
             sky_vao,
             _sky_vbo: sky_vbo,
-            sky_tex: None,
-            sky_tex_key: None,
         })
     }
 }

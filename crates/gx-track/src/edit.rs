@@ -494,7 +494,7 @@ fn record_f32(record: &[u8; RECORD_SIZE], at: usize) -> f32 {
 /// Whether the curve compiler reproduces a stored record's geometry (the
 /// tolerances of the retail compiler tests: 0.05 position, 0.005 normal,
 /// 0.001 width).
-fn geometry_matches(record: &[u8; RECORD_SIZE], compiled: &CompiledCheckpoint) -> bool {
+pub(crate) fn geometry_matches(record: &[u8; RECORD_SIZE], compiled: &CompiledCheckpoint) -> bool {
     let close = |at: usize, values: [f32; 3], tolerance: f32| (0..3).all(|i| (record_f32(record, at + 4 * i) - values[i]).abs() < tolerance);
     close(0x18, compiled.start.position, 0.05)
         && close(0x34, compiled.end.position, 0.05)
@@ -739,6 +739,18 @@ pub fn write_edited(coli: &[u8], original: &TrackGraph, graph: &mut TrackGraph, 
     graph.grid = rebuild_grid(graph, [header(0xc0), header(0xc4), header(0xc8), header(0xcc)], [count(0xd0), count(0xd4)]);
     report.grid_rebuilt = true;
     Ok(write_graph(coli, graph, true)?)
+}
+
+/// Write `graph`, put together from the pieces of more than one, into
+/// `coli`: the header's bounds and the grid are made for it.
+pub fn write_joined(coli: &[u8], graph: &mut TrackGraph) -> Result<Vec<u8>, gx_formats::Error> {
+    let count = |at: usize| u32::from_be_bytes([coli[at], coli[at + 1], coli[at + 2], coli[at + 3]]) as usize;
+    let subdivisions = [count(0xd0), count(0xd4)];
+    graph.grid = vec![None; subdivisions[0] * subdivisions[1]];
+    let scratch = write_graph(coli, graph, true)?;
+    let header = |at: usize| f32::from_be_bytes([scratch[at], scratch[at + 1], scratch[at + 2], scratch[at + 3]]);
+    graph.grid = rebuild_grid(graph, [header(0xc0), header(0xc4), header(0xc8), header(0xcc)], subdivisions);
+    write_graph(coli, graph, true)
 }
 
 /// Edit the retail track graph of a decompressed COLI: decode it, apply

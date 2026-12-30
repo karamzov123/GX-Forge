@@ -75,6 +75,16 @@ impl TrackTab {
             ui.ctx().request_repaint();
         }
         painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(18, 20, 26));
+        if self.studio_open {
+            self.hover = None;
+            let f = ViewFrame { rect, size, points: Vec::new(), picked: None, lap_open: true, start: 0, whole: None, group_pivot: None, gizmo: None };
+            self.view_wheel_and_keys(ui, &response);
+            self.studio_view_input(ui, &response, rect, size);
+            self.view_dragging(ui, &response, &f);
+            self.view_release(&response, &f);
+            self.view_paint(ui, &response, &f, &painter);
+            return;
+        }
         let local = |p: egui::Pos2| [p.x - rect.min.x, p.y - rect.min.y];
         let points = self.points();
         let picked = self.doc.point();
@@ -152,7 +162,7 @@ impl TrackTab {
         if on_box.is_some() {
             self.hover = None;
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            response.clone().on_hover_text("click: go to this camera view · right-click: replace or delete it");
+            response.clone().on_hover_text_at_pointer("click: go to this camera view · right-click: replace or delete it");
         } else if matches!(self.drag, Some(Drag::Dash { .. } | Drag::Recover { .. } | Drag::Surface { .. } | Drag::OnPlane { .. } | Drag::Lift { .. } | Drag::WholeRoad { .. } | Drag::Group { .. })) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if matches!(self.hover, Some(Hover::Point(_))) {
@@ -162,41 +172,72 @@ impl TrackTab {
             } else {
                 "drag to move on the wall (Alt: in and out) · selected: arrows nudge on it, PgUp/PgDn in and out, [ ] bank"
             };
-            response.clone().on_hover_text(hint);
+            response.clone().on_hover_text_at_pointer(hint);
+        } else if let Some(Hover::ItemEnd(id, _)) = self.hover {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            let mut words = String::new();
+            self.where_items_are(|tab| words = tab.item_words(id));
+            response.clone().on_hover_text_at_pointer(format!("{words}\ndrag along the road to move this end"));
         } else if matches!(self.hover, Some(Hover::Effect(_))) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            response.clone().on_hover_text("drag to move · Delete removes");
+            response.clone().on_hover_text_at_pointer("drag to move · Delete removes");
         } else if self.hover.is_none() && response.hover_pos().is_some_and(|pos| on_whole(self, local(pos)).is_some()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            response.clone().on_hover_text("drag to move the whole road · arrows: one direction · ring: turn (Shift: 15° steps)");
+            response.clone().on_hover_text_at_pointer("drag to move the whole road · arrows: one direction · ring: turn (Shift: 15° steps)");
         } else if let Some(Hover::Object(id)) = self.hover {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             let name = object_asset(&self.doc.layout, id).map(|o| o.0.label()).unwrap_or_default();
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            response.clone().on_hover_text(format!("{name} · drag to move · Ctrl+drag: height · Shift+drag: turn · Alt+drag: copy · right-click: more"));
+            response.clone().on_hover_text_at_pointer(format!("{name} · drag to move · Alt+drag: height · Shift+drag: turn · Ctrl+drag: copy · right-click: more"));
         }
 
         on_box
     }
     /// The wheel (zoom, or the free camera's speed) and the keys over the view.
     pub(super) fn view_wheel_and_keys(&mut self, ui: &mut egui::Ui, response: &egui::Response) {
-        // Input: scroll zooms; right-drag orbits; middle-drag pans; primary
+        // Input: the wheel zooms; two fingers on a trackpad orbit, slide
+        // (Shift) or zoom (Ctrl); right-drag orbits; middle-drag pans; primary
         // drag on a handle or an effect edits, elsewhere orbits; click
         // selects a point or an effect.
-        let (scroll, rmb_down) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.secondary_down()));
-        if response.hovered() && scroll != 0.0 {
-            if self.free_camera || rmb_down {
-                self.view3d.fly_speed = (self.view3d.fly_speed * (scroll * 0.002).exp()).clamp(0.1, 20.0);
-                self.view3d.fly_speed_shown = Some(std::time::Instant::now());
-            } else {
-                self.camera.zoom((-scroll * 0.002).exp());
+        let rmb_down = ui.input(|i| i.pointer.secondary_down());
+        if response.hovered() {
+            let (fingers, scroll) = view3d::scrolling(ui.ctx(), &mut self.view3d.trackpad);
+            let mut faster = 1.0;
+            if scroll != 0.0 {
+                if self.free_camera || rmb_down {
+                    faster = (scroll * 0.002).exp();
+                } else {
+                    self.camera.zoom((-scroll * 0.002).exp());
+                }
             }
+            for finger in fingers {
+                if let view3d::Finger::Zoom(nearer) = finger
+                    && self.view3d.flying
+                {
+                    faster *= nearer;
+                    continue;
+                }
+                finger.apply(&mut self.camera, self.free_camera, [response.rect.width(), response.rect.height()]);
+                self.view3d.swing = None;
+                view3d::camera_moved(ui.ctx());
+            }
+            if faster != 1.0 {
+                self.view3d.fly_speed = (self.view3d.fly_speed * faster).clamp(0.1, 20.0);
+                self.view3d.fly_speed_shown = Some(std::time::Instant::now());
+            }
+        }
+        // A drawing's own keys work wherever the pointer is (a menu that is
+        // open takes them first).
+        if !rmb_down && !self.view3d.flying && !egui::Popup::is_any_open(ui.ctx()) {
+            self.draw_keys(ui.ctx());
+            self.road_draw_keys(ui.ctx(), response.hovered());
         }
         if response.hovered() {
             if !rmb_down {
-                self.sim_keys(ui.ctx());
-                self.draw_keys(ui.ctx());
-                self.road_draw_keys(ui.ctx());
+                if !self.view3d.flying {
+                    self.sim_keys(ui.ctx());
+                    self.draw_branch_key(ui.ctx());
+                }
                 self.view_keys(ui.ctx());
             }
             if self.view3d.play.is_none() {
@@ -258,7 +299,8 @@ impl TrackTab {
                         radius: 160.0,
                     });
                     let idx = ai_line.points.len() - 1;
-                    let _ = self.doc.set_ai_line_live(ai_line);
+                    let result = self.doc.set_ai_line(ai_line);
+                    self.edited(result);
                     if let Some(sim) = &mut self.view3d.sim {
                         sim.selected_ai_point = Some(idx);
                         sim.dragging_ai_point = Some(idx);
@@ -327,17 +369,17 @@ impl TrackTab {
                         let m = ui.input(|i| i.modifiers);
                         gizmo.clone().map(|g| {
                             self.doc.begin_gesture();
-                            if m.alt {
+                            if m.command {
                                 match self.doc.duplicate_objects(&self.objects.clone(), [0.0; 3]) {
                                     Ok(copies) => self.objects = copies,
-                                    Err(err) => self.status = err,
+                                    Err(err) => self.fail(err),
                                 }
                             }
-                            let eff_handle = if m.alt && m.command {
-                                // Alt+Ctrl+drag: duplicate and translate vertically (+Y) only.
+                            let eff_handle = if m.alt {
+                                // Alt+drag: up and down only (with Ctrl: a copy).
                                 Handle::Axis(1)
-                            } else if m.alt && m.shift {
-                                // Alt+Shift+drag: duplicate and rotate (preserving Pitch if grabbed on the vertical ring).
+                            } else if m.command && m.shift {
+                                // Ctrl+Shift+drag: duplicate and rotate (preserving Pitch if grabbed on the vertical ring).
                                 if handle == Handle::Pitch { Handle::Pitch } else { Handle::Bank }
                             } else {
                                 handle
@@ -364,11 +406,11 @@ impl TrackTab {
                             self.select_objects(vec![id]);
                         }
                         self.doc.begin_gesture();
-                        // Alt+drag leaves the originals and drags copies (consistent with Figma/Blender/Unreal).
-                        if m.alt {
+                        // Ctrl+drag leaves the originals and drags copies; Alt is height, as for points.
+                        if m.command {
                             match self.doc.duplicate_objects(&self.objects.clone(), [0.0; 3]) {
                                 Ok(copies) => self.objects = copies,
-                                Err(err) => self.status = err,
+                                Err(err) => self.fail(err),
                             }
                         }
                         let grabbed = self.objects.first().copied().unwrap_or(id);
@@ -376,7 +418,7 @@ impl TrackTab {
                         if m.shift {
                             Some(Drag::ObjectsTurn { last_x: mouse[0] })
                         } else {
-                            match self.plane_hit(size, mouse, at).filter(|_| !m.command) {
+                            match self.plane_hit(size, mouse, at).filter(|_| !m.alt) {
                                 Some(hit) => Some(Drag::Objects { through: at, last: hit }),
                                 None => self.camera.project(at, size).map(|(_, depth)| Drag::ObjectsHeight {
                                     press_y: mouse[1],
@@ -412,6 +454,14 @@ impl TrackTab {
                     (Some(Hover::GapEnd(k, far)), _) => {
                         self.doc.begin_gesture();
                         Some(Drag::GapEnd { k, far })
+                    }
+                    (Some(Hover::ItemEnd(id, grip)), _) => {
+                        let mut start = None;
+                        self.where_items_are(|tab| {
+                            tab.doc.begin_gesture();
+                            start = Some(Box::new(tab.doc.layout.clone()));
+                        });
+                        start.map(|start| Drag::ItemEnd { id, grip, start })
                     }
                     (Some(Hover::RouteGapEnd(k, i, far)), _) => {
                         self.doc.begin_gesture();
@@ -463,7 +513,8 @@ impl TrackTab {
                     if let Some(pt) = ai_line.points.get_mut(idx) {
                         pt.at = spot.distance;
                         pt.lateral = spot.lateral.clamp(-1.0, 1.0);
-                        let _ = self.doc.set_ai_line_live(ai_line);
+                        let result = self.doc.set_ai_line(ai_line);
+                        self.edited(result);
                     }
                 }
                 return;
@@ -507,6 +558,22 @@ impl TrackTab {
                     Err(reason) => reason,
                 };
             }
+            // An end of something selected slides along its road.
+            if let (Some(Drag::ItemEnd { id, grip, start }), Some(m)) = (&self.drag, mouse) {
+                let (id, grip, start) = (*id, *grip, start.clone());
+                self.where_items_are(|tab| {
+                    let near = id.branch().map_or_else(|| tab.lap_distance_near(m, size), |k| tab.route_distance_near(k, m, size));
+                    let (Some(near), Some((from, to))) = (near, crate::items::clip(&start, id).map(|c| c.span())) else { return };
+                    let grab = if grip == timeline::Grip::Start { from } else { to };
+                    let result = tab.drag_item_live(&start, id, grip, grab, snap_to(near, tab.view3d.point_grid), tab.lap_length());
+                    let words = tab.item_words(id);
+                    tab.edited_as(result, words);
+                });
+                // (On a cut lap: it cannot lie there, across a road's end or in a gap.)
+                if let Some(reason) = self.lens.as_ref().and_then(|view| view.refused.clone()) {
+                    self.status = reason;
+                }
+            }
             // An end of a branch road's gap slides along that road; brought
             // onto the gap's other end, releasing closes the gap.
             if let Some(&Drag::RouteGapEnd { k, i, far }) = self.drag.as_ref()
@@ -522,7 +589,7 @@ impl TrackTab {
                     let slid = self.doc.set_route_gap(k, i, from, to);
                     self.status = match slid {
                         _ if self.route_gap_closing.is_some() => "release to close the gap".to_string(),
-                        Ok(()) => format!("gap on branch {k}'s road {from:.0} – {to:.0} from the fork · {:.0} long", to - from),
+                        Ok(()) => format!("gap on branch B{} {from:.0} – {to:.0} from the fork · {:.0} long", k + 1, to - from),
                         Err(reason) => reason,
                     };
                 }
@@ -540,6 +607,7 @@ impl TrackTab {
             }).map(|(k, _)| k);
             let result = match &self.drag {
                 Some(Drag::Orbit) => {
+                    view3d::camera_moved(ui.ctx());
                     if self.free_camera {
                         self.camera.look(delta.x, delta.y);
                     } else {
@@ -581,7 +649,7 @@ impl TrackTab {
                 }),
                 Some(Drag::Objects { through, last }) => {
                     let (through, last) = (*through, *last);
-                    let snap_s = ui.input(|i| i.key_down(egui::Key::S) && !i.pointer.secondary_down());
+                    let snap_s = !self.view3d.flying && ui.input(|i| i.key_down(egui::Key::S) && !i.pointer.secondary_down());
                     mouse.and_then(|m| self.plane_hit(size, m, through)).map(|hit| {
                         let ids = self.objects.clone();
                         let result = self.doc.nudge_objects(&ids, [hit[0] - last[0], hit[1] - last[1], hit[2] - last[2]], 0.0);
@@ -601,11 +669,11 @@ impl TrackTab {
                                         Some((id, npos, nyaw))
                                     })
                                     .collect();
-                                let _ = self.doc.edit_objects_by_id(&snaps, |p, y, _, np, ny| {
+                                let result = self.doc.edit_objects_by_id(&snaps, |p, y, _, np, ny| {
                                     *p = np;
                                     *y = ny;
                                 });
-                                self.status = format!("{} object(s) snapped to road", ids.len());
+                                self.edited_as(result, format!("{} object(s) snapped to road", ids.len()));
                             } else {
                                 self.status = format!("{} object(s): {}", ids.len(), guides::xyz(hit));
                             }
@@ -617,7 +685,7 @@ impl TrackTab {
                 Some(Drag::ObjectGizmo { gizmo: g, handle, start_mouse, start_states, pivot }) => {
                     let (g, handle, start_mouse, start_states, pivot) =
                         (g.clone(), *handle, *start_mouse, start_states.clone(), *pivot);
-                    let snap_s = ui.input(|i| i.key_down(egui::Key::S) && !i.pointer.secondary_down());
+                    let snap_s = !self.view3d.flying && ui.input(|i| i.key_down(egui::Key::S) && !i.pointer.secondary_down());
                     mouse.map(|m| {
                         let road_samples = snap_s.then(|| self.samples().map(|t| t.1.clone())).flatten();
                         match handle {
@@ -683,7 +751,7 @@ impl TrackTab {
                             }
                             Handle::Bank => {
                                 let mut deg = g.yaw_delta(&self.camera, size, start_mouse, m);
-                                if ui.input(|i| i.modifiers.shift && !i.modifiers.alt) {
+                                if ui.input(|i| i.modifiers.shift && !i.modifiers.command) {
                                     deg = (deg / 15.0).round() * 15.0;
                                 }
                                 let positions: Vec<V3> = start_states.iter().map(|s| s.1).collect();
@@ -708,7 +776,7 @@ impl TrackTab {
                             }
                             Handle::Pitch => {
                                 let mut deg = g.pitch_delta(&self.camera, size, start_mouse, m);
-                                if ui.input(|i| i.modifiers.shift && !i.modifiers.alt) {
+                                if ui.input(|i| i.modifiers.shift && !i.modifiers.command) {
                                     deg = (deg / 15.0).round() * 15.0;
                                 }
                                 let updates: Vec<(ObjectId, f32)> = start_states
@@ -804,7 +872,7 @@ impl TrackTab {
                     let next = shapes::changed(start, idx, shapes::Change::Place { pivot: about, turn, scale: 1.0, tall: false, delta });
                     Some(self.doc.set_points_live(*road, next))
                 }),
-                Some(Drag::GapEnd { .. } | Drag::RouteGapEnd { .. } | Drag::Slide { .. }) => None,
+                Some(Drag::GapEnd { .. } | Drag::RouteGapEnd { .. } | Drag::ItemEnd { .. } | Drag::Slide { .. }) => None,
                 Some(Drag::Area { route, start, base }) => {
                     let (route, start, base) = (*route, *start, base.clone());
                     // The pointer's place on the same road (off it: the area stays as it was).
@@ -864,7 +932,7 @@ impl TrackTab {
                 }),
                 Some(Drag::Surface { id, start, part, grab }) => mouse.and_then(|m| self.pad_road(id.branch(), m, size)).map(|(now, length)| {
                     let patch = drag_patch(start, *part, *grab, now, length);
-                    self.status = format!("{}: {:.0} – {:.0}, across {:+.2}", pad_name(*id), patch.from, patch.to, patch.lateral);
+                    self.status = format!("{}: {:.0} – {:.0}, across {}", pad_name(*id), patch.from, patch.to, crate::kit::across(patch.lateral));
                     match *id {
                         EffectRef::Surface(k) => self.doc.set_surface_live(k, patch),
                         id => self.doc.set_item_live(id, Clip::Surface(patch)),
@@ -874,7 +942,7 @@ impl TrackTab {
             };
             match result {
                 Some(Ok(())) => self.last_edit = Instant::now(),
-                Some(Err(error)) => self.status = error,
+                Some(Err(error)) => self.fail(error),
                 None => {}
             }
         }
@@ -936,11 +1004,18 @@ impl TrackTab {
                     if let Some((a, b)) = self.join.take() {
                         match self.doc.join(a, b) {
                             Ok(kept) => self.status = format!("joined: now part of the {}", roads_ui::road_name(kept)),
-                            Err(error) => self.status = error,
+                            Err(error) => self.fail(error),
                         }
                     }
                     self.doc.end_gesture();
                     self.last_edit = Instant::now();
+                }
+                Some(Drag::ItemEnd { .. }) => {
+                    self.where_items_are(|tab| tab.doc.end_gesture());
+                    // (The raced lap was replaced under the drag.)
+                    if self.doc.in_gesture() {
+                        self.doc.end_gesture();
+                    }
                 }
                 Some(_) => self.doc.end_gesture(),
             }
@@ -954,9 +1029,10 @@ impl TrackTab {
         if self.road_draw.is_some() && response.double_clicked() {
             self.finish_road();
         } else if self.draw.is_none()
+            && self.placing.is_none()
             && response.double_clicked()
             && let Some(pos) = response.interact_pointer_pos()
-            && !matches!(self.hover, Some(Hover::Point(_) | Hover::Handle(_) | Hover::Effect(_) | Hover::Object(_)))
+            && !matches!(self.hover, Some(Hover::Point(_) | Hover::Handle(_) | Hover::Effect(_) | Hover::Object(_) | Hover::ItemEnd(..)))
         {
             let result = self.add_point_at(local(pos), size, ui.input(|i| i.modifiers.command));
             self.edited(result);
@@ -993,6 +1069,8 @@ impl TrackTab {
                     }
                     Some(timeline_ui::MenuTarget::Item(effect))
                 }
+                // (On a cut lap the item is the strip's, and has its menu there.)
+                Some(Hover::ItemEnd(id, _)) => (!self.doc.layout.open).then_some(timeline_ui::MenuTarget::Item(id)),
                 Some(Hover::Point(point)) => {
                     self.doc.select(point);
                     Some(match point {
@@ -1051,7 +1129,8 @@ impl TrackTab {
                     radius: 160.0,
                 });
                 let idx = ai_line.points.len() - 1;
-                let _ = self.doc.set_ai_line(ai_line);
+                let result = self.doc.set_ai_line(ai_line);
+                self.edited(result);
                 if let Some(sim) = &mut self.view3d.sim {
                     sim.selected_ai_point = Some(idx);
                 }
@@ -1087,6 +1166,11 @@ impl TrackTab {
                 self.eyedropper = false;
                 self.status = "Eyedropper cancelled".into();
             }
+        } else if self.placing.is_some() && response.clicked() && !response.double_clicked() {
+            match response.interact_pointer_pos().and_then(|pos| self.road_spot(local(pos), size)) {
+                Some(at) => self.place_in_hand(at),
+                None => self.status = "It goes on the road: click there (Esc stops)".into(),
+            }
         } else if self.stamp.is_some() && response.clicked() && !response.double_clicked() {
             if let Some((Some(mut at), _)) = self.drop_target(ui.ctx()) {
                 let mut road_yaw = None;
@@ -1112,6 +1196,10 @@ impl TrackTab {
             let m = ui.input(|i| i.modifiers);
             if !matches!(self.hover, Some(Hover::Object(_))) {
                 self.objects.clear();
+            }
+            // Another thing is meant than what is selected on a cut lap's strip.
+            if !matches!(self.hover, Some(Hover::ItemEnd(..))) {
+                self.on_raced_lap(|tab| tab.doc.select_effect(None));
             }
             // A click on a free road's body selects the road whole.
             let free_road = response.interact_pointer_pos().and_then(|pos| self.plain_spot(local(pos), size)).and_then(|spot| match spot.road {
@@ -1141,11 +1229,13 @@ impl TrackTab {
                     self.toggle_in_group(RoadId::Free(r), i);
                     self.doc.select_road_point(r, i);
                 }
+                // An end of something selected: it stays selected, and says where it runs.
+                Some(Hover::ItemEnd(id, _)) => self.where_items_are(|tab| tab.status = tab.item_words(id)),
                 // An end of a branch road's gap: that road's cursor goes there.
                 Some(Hover::RouteGapEnd(k, i, far)) => {
                     if let Some(gap) = self.doc.layout.branches.get(k).and_then(|b| b.gaps.get(i)).copied() {
                         self.click_route_road(k, if far { gap.to } else { gap.from }, false);
-                        self.status = format!("gap on branch {k}'s road {:.0} – {:.0} from the fork: drag an end along the road (onto the other end: the gap closes)", gap.from, gap.to);
+                        self.status = format!("gap on branch B{} {:.0} – {:.0} from the fork: drag an end along the road (onto the other end: the gap closes)", k + 1, gap.from, gap.to);
                     }
                 }
                 // A gap's end: the cursor goes there (the Gaps group has its numbers).
@@ -1203,8 +1293,8 @@ impl TrackTab {
                         self.cursor_across = Some((Some(k), at.lateral));
                         self.areas.clear();
                         // Texture mode: the section under the click is picked.
-                        if self.mode == commands::Mode::Texture && !m.shift {
-                            self.designer.piece = self.piece_at(Some(k), at.distance, at.lateral);
+                        if self.mode == commands::Mode::Texture {
+                            self.designer.piece = if m.shift { None } else { self.piece_at(Some(k), at.distance, at.lateral) };
                         }
                     }
                     // Ctrl+click the road: select everything covering that spot.
@@ -1223,15 +1313,11 @@ impl TrackTab {
                         self.cursor_or_range(at.distance, m.shift);
                         self.cursor_across = Some((None, at.lateral));
                         self.areas.clear();
-                        if self.mode == commands::Mode::Texture && !m.shift {
-                            self.designer.piece = self.piece_at(None, at.distance, at.lateral);
+                        if self.mode == commands::Mode::Texture {
+                            self.designer.piece = if m.shift { None } else { self.piece_at(None, at.distance, at.lateral) };
                         }
                     }
-                    None => {
-                        self.doc.select_point(None);
-                        self.doc.select_effect(None);
-                        self.timeline.range = None;
-                    }
+                    None => self.select_nothing(),
                 },
             }
         }
@@ -1299,10 +1385,25 @@ impl TrackTab {
         // Draw: road preview with the live effects, effect outlines, control
         // polyline, points, gizmo. Hovered and selected things are brighter.
         let mut scene = self.preview.scene.clone().unwrap_or_default();
+        // The course's own road is drawn: the plain one only while it bends.
+        let own_road = self.doc.layout.is_course_road() && self.course.is_as_built();
+        if own_road {
+            scene.tris.retain(|t| t.color != crate::course_ui::ROAD);
+        }
+        // So is what is left of it beside normal points.
+        if self.course.shows() {
+            scene.tris.retain(|t| t.color != crate::scene::OWN_ROAD);
+        }
+        // And the plain road under an imported look, and the painted pads,
+        // where the game's own art is drawn.
+        let art = if self.view3d.show_textures == Some(false) && !self.road_is_textured() { Default::default() } else { self.road_art.shown() };
+        if art.looks {
+            scene.tris.retain(|t| t.color != crate::scene::LOOK_ROAD);
+        }
         // A texture being dragged in: light up the surface it would cover.
         let mut highlight_key = 0u64;
         if matches!(self.asset_drag, Some(LibraryDrag { item: Dragged::Texture(_), .. }))
-            && let Some(Some(surface)) = self.drop_target_surface(ui.ctx())
+            && let Some(Some(surface)) = self.texture_target(ui.ctx())
         {
             let (from, to) = match surface {
                 Surface::Road => (crate::scene::ROAD, [255, 240, 120, 255]),
@@ -1312,7 +1413,7 @@ impl TrackTab {
             // up, since only they would be painted.
             let targets = if surface == Surface::Road { self.paint_targets() } else { Vec::new() };
             if targets.is_empty() {
-                for tri in scene.tris.iter_mut().filter(|t| t.color == from) {
+                for tri in scene.tris.iter_mut().filter(|t| t.color == from || (surface == Surface::Road && [crate::scene::GROUND, crate::scene::LOOK_ROAD].contains(&t.color))) {
                     tri.color = to;
                 }
                 highlight_key = if surface == Surface::Road { 0x51 } else { 0xB4 };
@@ -1362,11 +1463,13 @@ impl TrackTab {
         if let Some(Hover::Effect(id)) = self.hover
             && let Some((_, error)) = broken.iter().find(|(b, _)| *b == id)
         {
-            response.clone().on_hover_text(format!("⚠ {error}"));
+            response.clone().on_hover_text_at_pointer(format!("⚠ {error}"));
         }
         let mut outlines = Vec::new();
         for (effect, tris) in self.effect_groups() {
-            scene.tris.extend_from_slice(tris);
+            if !art.has(*effect) {
+                scene.tris.extend_from_slice(tris);
+            }
             let color = if selected.contains(effect) {
                 [255, 255, 255, 255]
             } else if Some(*effect) == hovered_effect {
@@ -1493,11 +1596,11 @@ impl TrackTab {
             && let Some(route) = live_routes(&self.preview.routes, &self.doc.layout).find(|route| route.k == k)
         {
             let fork = route.span.0;
-            let (_, cursor, range) = self.timeline.route_state;
+            let (cursor, range) = (self.timeline.route_cursor, self.timeline.route_range);
             marks(&route.samples, range.map(|(from, to)| (from - fork, to - fork)), cursor.map(|c| c - fork));
         }
         // How the road is drawn is marked in Texture mode only.
-        if self.mode == commands::Mode::Texture {
+        if self.mode == commands::Mode::Texture && !self.studio_open {
             scene.lines.extend(self.paint_lines());
             scene.lines.extend(self.look_lines());
             scene.lines.extend(self.design_lines());
@@ -1515,45 +1618,50 @@ impl TrackTab {
             PainterRenderer.draw(painter, rect, &self.camera, &scene);
         } else {
             // The scene's triangles change with the preview and the layout only.
-            let key = self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.preview.scenes ^ self.mesh_revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-                ^ self.objects.iter().fold(0u64, |h, id| h.wrapping_mul(131) ^ match id {
-                    ObjectId::Retail(k) => 2 * *k as u64 + 1,
-                    ObjectId::Glb(k) => 2 * *k as u64 + 2,
-                }).wrapping_mul(0x2545_F491_4F6C_DD1D)
+            let key = u64::from(own_road) ^ art.key() ^ self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.preview.scenes ^ self.mesh_revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ objects_key(&self.objects)
+                ^ self.moving_tris_key().wrapping_mul(0x1656_67B1_9E37_79F9)
                 ^ ghost_key
                 ^ highlight_key.wrapping_mul(0x9E37_79B9);
             self.gl.set(key, &scene.tris);
-            // Live venue skybox dome, custom panoramic skybox PNG, and distance fog.
+            // What is behind the sky's models, and the distance fog.
             let atmo_gl = if self.view3d.show_skybox {
-                let resolved = self.doc.layout.atmosphere.resolve(self.slot);
-                // Upload custom panoramic skybox PNG when configured or changed.
-                let sky_path = self.doc.layout.atmosphere.custom_skybox.as_deref();
-                let sky_key = sky_path.map_or(0u64, |p| {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    p.hash(&mut h);
-                    h.finish().max(1)
-                });
-                if self.view3d.skybox_key != sky_key {
-                    let image = sky_path.and_then(|rel| {
-                        let bytes = gx_project::read_own(self.workspace.root(), rel, gx_project::MAX_PNG_BYTES, "sky").ok()?;
-                        let decoded = gx_formats::texture::decode_png(&bytes).ok()?;
-                        Some((decoded.width, decoded.height, decoded.rgba))
-                    });
-                    self.gl.set_skybox(sky_key, image);
-                    self.view3d.skybox_key = sky_key;
-                }
-                Some(crate::gl_view::AtmosphereGl::from_resolved(&resolved).with_game_lighting(self.view3d.game_lighting))
+                let black = self.sky_is_black_behind();
+                self.live_atmosphere().map(|mut atmo| {
+                    if black {
+                        (atmo.sky_zenith, atmo.sky_horizon, atmo.sky_ground) = ([0.0; 3], [0.0; 3], [0.0; 3]);
+                    }
+                    atmo
+                })
             } else {
                 None
             };
             painter.add(self.gl.callback_with_atmosphere(rect, &self.camera, atmo_gl));
-            // Textured road preview: always on in Texture mode, optional via Alt+T in F1–F3.
-            if self.mode == commands::Mode::Texture || self.view3d.show_textures {
+            if self.view3d.show_skybox {
+                self.paint_sky(painter, rect);
+            }
+            let fog = self.live_atmosphere();
+            let seconds = self.view3d.texture_clock;
+            self.course.paint(painter, rect, &self.camera, fog, seconds);
+            // Real textures on placed 3D objects (retail models & .glb scenery) in all modes;
+            // Texture mode shows the road through them, so there it goes over them.
+            let through = self.mode == commands::Mode::Texture;
+            if through {
+                self.textured_objects(painter, rect);
+            }
+            // Textured road preview: see `road_is_textured`.
+            if self.road_is_textured() {
                 self.textured_road(painter, rect);
             }
-            // Real textures on placed 3D objects (retail models & .glb scenery) in all modes.
-            self.textured_objects(painter, rect);
+            if !through {
+                self.textured_objects(painter, rect);
+            }
+            // Last: much of it is seen through, as in the game.
+            if art != Default::default() {
+                let fog = self.live_atmosphere();
+                self.road_art.paint(painter, rect, &self.camera, fog, seconds, if through { super::designer::HIDDEN_ROAD } else { 0.0 });
+            }
+            self.tick_textures(painter.ctx());
             PainterRenderer::draw_lines(painter, rect, &self.camera, &scene);
         }
         let sim_samples = self.view3d.sim.is_some().then(|| self.samples()).flatten();
@@ -1587,10 +1695,6 @@ impl TrackTab {
                 let result = self.doc.set_ai_line(next);
                 self.edited(result);
             }
-            crate::simulate::SimHudAction::SetAiLineLive(next) => {
-                let result = self.doc.set_ai_line_live(next);
-                self.edited(result);
-            }
         }
         self.pointer = ui.ctx().pointer_latest_pos().filter(|p| rect.contains(*p)).map(local);
         self.pointer_lap = response.hover_pos().and_then(|pos| match self.road_spot(local(pos), size) {
@@ -1607,7 +1711,7 @@ impl TrackTab {
         self.paint_coords(painter, rect, response.hover_pos(), guides);
         self.paint_quick_popups(ui.ctx());
         if self.view3d.sim.is_none() {
-            self.draw_active_brush_hud(ui.ctx(), rect);
+            self.draw_active_brush_hud(ui.painter(), rect);
         }
         // Where the pointer is on the road (the coordinates guide says more).
         if self.drag.is_none()
@@ -1616,16 +1720,20 @@ impl TrackTab {
             && let Some(at) = self.road_spot(local(pos), size)
         {
             let text = match at {
-                RoadAt::Lap(p) => format!("lap {:.0} · across {:+.2}", p.distance, p.lateral),
-                RoadAt::Route(k, p) => format!("branch {k} route B {:.0} · across {:+.2}", p.distance, p.lateral),
+                RoadAt::Lap(p) => format!("lap {:.0} · across {}", p.distance, crate::kit::across(p.lateral)),
+                RoadAt::Route(k, p) => format!("branch B{} {:.0} · across {}", k + 1, p.distance, crate::kit::across(p.lateral)),
             };
             painter.text(
                 pos + egui::vec2(14.0, 14.0),
                 egui::Align2::LEFT_TOP,
                 text,
-                egui::FontId::monospace(11.0),
+                crate::theme::small(painter.ctx()),
                 egui::Color32::from_gray(210),
             );
+        }
+        if self.studio_open {
+            self.studio_paint(ui, painter, rect, size);
+            return;
         }
         if let Some(Drag::Marquee { from, to, .. }) = &self.drag {
             let r = egui::Rect::from_two_pos(*from, *to);
@@ -1709,6 +1817,19 @@ impl TrackTab {
                 painter.circle_stroke(centre, if lit { 9.0 } else { 7.5 }, egui::Stroke::new(2.0_f32, orange));
             }
         }
+        // The ends of what is selected: a bar across the road, a knob at each edge.
+        for (id, grip, edges) in self.item_ends() {
+            let lit = self.hover == Some(Hover::ItemEnd(id, grip)) || matches!(&self.drag, Some(Drag::ItemEnd { id: did, grip: dgrip, .. }) if (*did, *dgrip) == (id, grip));
+            let blue = egui::Color32::from_rgb(110, 200, 255);
+            let ends = edges.map(|p| self.camera.project(p, size).map(|(px, _)| rect.min + egui::vec2(px[0], px[1])));
+            if let [Some(a), Some(b)] = ends {
+                painter.line_segment([a, b], egui::Stroke::new(if lit { 3.0_f32 } else { 2.0 }, blue));
+            }
+            for centre in ends.into_iter().flatten() {
+                let r = if lit { 6.5 } else { 5.0 };
+                painter.rect(egui::Rect::from_center_size(centre, egui::Vec2::splat(r * 2.0)), 2.0, if lit { egui::Color32::WHITE } else { egui::Color32::from_rgb(14, 30, 44) }, egui::Stroke::new(2.0_f32, blue), egui::StrokeKind::Middle);
+            }
+        }
         // The ends of a branch road's gaps: the same ringed black nodes.
         for (k, i, far, p) in self.route_gap_ends() {
             if let Some((px, _)) = self.camera.project(p, size) {
@@ -1726,6 +1847,11 @@ impl TrackTab {
             let road_samples = self.samples().map(|t| t.1.clone());
             let stem_col = egui::Color32::from_rgba_unmultiplied(110, 225, 255, 200);
             for &id in &self.objects {
+                for [a, b] in self.course.outline(&self.doc.layout, id) {
+                    if let (Some((a, _)), Some((b, _))) = (self.camera.project(a, size), self.camera.project(b, size)) {
+                        painter.line_segment([at(a), at(b)], egui::Stroke::new(1.5_f32, stem_col));
+                    }
+                }
                 if let Some((_, pos, _, _, hidden)) = object_asset(&self.doc.layout, id)
                     && !hidden
                 {
@@ -1749,7 +1875,7 @@ impl TrackTab {
                                 mid,
                                 egui::Align2::LEFT_CENTER,
                                 format!("H {:+.0}u", height),
-                                egui::FontId::monospace(10.0),
+                                crate::theme::small(painter.ctx()),
                                 stem_col,
                             );
                         }

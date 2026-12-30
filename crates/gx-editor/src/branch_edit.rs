@@ -5,7 +5,7 @@
 use crate::camera::{V3, norm, norm_len, sub};
 use crate::layout_doc::EffectRef;
 use crate::pick::{RoadPosition, road_hit};
-use gx_track::generate::{Branch, GeneratedTrack, MAX_BRANCHES, RoadSample, RoutePoint};
+use gx_track::generate::{Branch, GeneratedTrack, RoadSample, RoutePoint};
 use gx_track::layout::Layout;
 
 /// Route B of layout branch `k`, sampled when that branch spanned `span`
@@ -154,7 +154,7 @@ impl DrawBranch {
                 DrawStep::Placed
             }
             Some(_) if self.points.is_empty() => DrawStep::Hint("click the ground to place route B's first point"),
-            Some(from) => DrawStep::Merge(Box::new(Branch { from, to: lap_distance, points: self.points.clone(), width: None, hidden: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() })),
+            Some(from) => DrawStep::Merge(Box::new(Branch { from, to: lap_distance, points: self.points.clone(), width: None, hidden: false, ground: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() })),
         }
     }
 
@@ -163,7 +163,7 @@ impl DrawBranch {
         if self.fork.is_none() {
             return DrawStep::Hint("click the road where the branch leaves it");
         }
-        self.points.push(RoutePoint { x: at[0], y: at[1], z: at[2], bank: 0.0 });
+        self.points.push(RoutePoint { x: at[0], y: at[1], z: at[2], bank: 0.0, width: None });
         DrawStep::Placed
     }
 
@@ -201,9 +201,6 @@ impl DrawBranch {
 pub fn check_drawn(layout: &Layout, branch: &Branch, lap: f32) -> Result<usize, String> {
     if branch.to <= branch.from {
         return Err("the merge must come after the fork along the lap".into());
-    }
-    if layout.branches.len() >= MAX_BRANCHES {
-        return Err(format!("a lap holds at most {MAX_BRANCHES} branches"));
     }
     let k = layout.branches.partition_point(|b| b.from < branch.from);
     let mut next = layout.clone();
@@ -276,7 +273,7 @@ mod tests {
     #[test]
     fn route_forward_follows_neighbours_without_wrapping() {
         use gx_track::generate::RoutePoint;
-        let p = |x: f32, z: f32| RoutePoint { x, y: 600.0, z, bank: 0.0 };
+        let p = |x: f32, z: f32| RoutePoint { x, y: 600.0, z, bank: 0.0, width: None };
         let points = [p(0.0, 0.0), p(0.0, -100.0), p(100.0, -100.0)];
         let f = route_forward(&points, 0, [1.0, 0.0, 0.0]);
         assert!(f[2] < -0.99, "first point: toward the second, {f:?}");
@@ -290,7 +287,7 @@ mod tests {
         let samples: Vec<RoadSample> = (0..=10)
             .map(|i| RoadSample { distance: i as f32 * 10.0, centre: [0.0, 0.0, -(i as f32) * 10.0], right: [1.0, 0.0, 0.0], half_width: 5.0, rim: Vec::new() })
             .collect();
-        let p = |z: f32| RoutePoint { x: 0.0, y: 0.0, z, bank: 0.0 };
+        let p = |z: f32| RoutePoint { x: 0.0, y: 0.0, z, bank: 0.0, width: None };
         let points = [p(-20.0), p(-50.0), p(-80.0)];
         assert_eq!(route_insert_index(&points, &samples, 5.0), 0);
         assert_eq!(route_insert_index(&points, &samples, 35.0), 1);
@@ -307,7 +304,7 @@ mod tests {
         assert_eq!(draw.click_ground([1.0, 2.0, 3.0]), DrawStep::Placed);
         assert_eq!(draw.click_ground([4.0, 5.0, 6.0]), DrawStep::Placed);
         assert!(draw.back());
-        assert_eq!(draw.points, vec![RoutePoint { x: 1.0, y: 2.0, z: 3.0, bank: 0.0 }]);
+        assert_eq!(draw.points, vec![RoutePoint { x: 1.0, y: 2.0, z: 3.0, bank: 0.0, width: None }]);
         match draw.click_road(1500.0) {
             DrawStep::Merge(b) => assert_eq!((b.from, b.to, b.points.len(), b.width, b.hidden), (1000.0, 1500.0, 1, None, false)),
             other => panic!("{other:?}"),
@@ -334,10 +331,10 @@ mod tests {
         broken.branches[0].to = broken.branches[0].from + 100.0; // too short: flagged on branch 0 only
         let later = doc.default_branch(2200.0).unwrap();
         assert_eq!(check_drawn(&broken, &later, lap), Ok(1));
-        // Five branches: refused.
+        // Any number of branches.
         let mut full = layout.clone();
-        full.branches = vec![good.clone(); gx_track::generate::MAX_BRANCHES];
-        assert!(check_drawn(&full, &later, lap).is_err());
+        full.branches = vec![good.clone(); 6];
+        assert_eq!(check_drawn(&full, &later, lap), Ok(6));
     }
 
     #[test]

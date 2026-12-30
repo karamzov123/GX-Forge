@@ -1,8 +1,9 @@
 //! The Track tab: edit a layout in 3D, see the generated road live, check
 //! it, and Build & Test into Dolphin.
 
+use crate::kit::Choices as _;
 use crate::asset_browser::{placed_tris, stage_label};
-use crate::assets_tab::{AssetLibrary, Dragged, LibraryDrag, TextureDrag};
+use crate::library::{AssetLibrary, Dragged, LibraryDrag, TextureDrag};
 use crate::scene::{Surface, surface_hit_at};
 use crate::objects::{Asset, ObjectId, object_asset, object_ids, pick_object};
 use crate::branch_edit::{PointRef, RoadAt, live_routes, road_at, route_forward, route_insert_index};
@@ -38,23 +39,33 @@ mod area;
 mod designer;
 #[path = "sections.rs"]
 mod sections;
+#[path = "first_lap.rs"]
+mod first_lap;
 #[path = "guides.rs"]
 pub(crate) mod guides;
 #[path = "shapes.rs"]
 mod shapes;
 #[path = "export_ui.rs"]
 mod export_ui;
-#[path = "studio_view.rs"]
-mod studio_view;
+#[path = "studio/mod.rs"]
+mod studio;
 #[path = "viewport.rs"]
 mod viewport;
+#[path = "normal_points.rs"]
+mod normal_points;
+#[path = "goal_ui.rs"]
+mod goal_ui;
+#[path = "road_import.rs"]
+mod road_import;
+#[path = "atmosphere_ui.rs"]
+mod atmosphere_ui;
 use crate::scene::{Line, PainterRenderer, Renderer, Scene, Tri, build_scene, effect_tris};
 use eframe::egui;
 use gx_formats::minimap::MinimapCamera;
 use gx_project::{BuiltTrack, TrackVisuals, TrackWorkspace, max_generated_nodes};
 use gx_track::CourseSlot;
-use gx_track::generate::{DashPlate, MAX_SECTIONS, Rails, RecoverStrip, RoadSample, RoutePoint, Shape, Side, SurfaceSampler};
-use gx_track::layout::{Layout, LayoutIssue, LayoutPoint, RoadPath, Severity, SplineKind, TextureRef, road_path};
+use gx_track::generate::{DashPlate, Rails, RecoverStrip, RoadSample, RoutePoint, Shape, Side, SurfaceSampler};
+use gx_track::layout::{Layout, LayoutIssue, LayoutPoint, RoadPath, Severity, SplineKind, TextureRef};
 use gx_track::roads::{End, RoadId};
 
 
@@ -70,6 +81,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Result of one background preview.
+#[derive(Default)]
 pub struct PreviewResult {
     pub revision: u64,
     pub issues: Vec<LayoutIssue>,
@@ -87,6 +99,31 @@ pub struct PreviewResult {
     pub plain: Arc<Vec<PlainRoad>>,
     /// A cut lap's raced lap, for its timeline.
     pub raced: Option<Raced>,
+    pub own: OwnRoad,
+    /// The roads that move, in no scene: they are drawn where they are when.
+    pub moving: Vec<gx_track::motion::MovingPart>,
+}
+
+/// `share` of a lap, never all or nothing of it unless it is.
+pub fn percent(share: f32) -> String {
+    match (share * 100.0).round() {
+        100.0 if share < 0.9999 => "99%".into(),
+        0.0 if share > 0.0 => "1%".into(),
+        n => format!("{n}%"),
+    }
+}
+
+/// What of a road of normal points is still its in-game course's own.
+#[derive(Clone, Default, PartialEq)]
+pub struct OwnRoad {
+    /// Curve times of the road between which it is.
+    pub times: Vec<(f32, f32)>,
+    /// The same in lap distance.
+    pub at: Vec<(f32, f32)>,
+    /// The same on the course's own lap.
+    pub kept: Vec<(f64, f64)>,
+    /// How much of the lap, from 0 to 1.
+    pub share: f32,
 }
 
 /// The lap a cut lap is raced as: what a closed lap's `track`, `markers`
@@ -118,16 +155,18 @@ pub struct PlainRoad {
     pub road: RoadId,
     pub path: RoadPath,
     pub hidden: bool,
+    /// Laid as solid ground.
+    pub ground: bool,
 }
 
 /// The open lap road and every free road of `layout`, sampled for drawing
 /// and picking (a road whose points do not make one is left out).
 pub fn plain_roads(layout: &Layout) -> Vec<PlainRoad> {
     let step = 16.0;
-    let lap = layout.open.then(|| road_path(&layout.points, false, layout.spline, layout.width, step)).flatten().map(|path| PlainRoad { road: RoadId::Lap, path, hidden: false });
+    let lap = layout.open.then(|| layout.path_of(RoadId::Lap, step)).flatten().map(|path| PlainRoad { road: RoadId::Lap, path, hidden: false, ground: false });
     let free = layout.roads.iter().enumerate().filter_map(|(i, road)| {
-        let path = road_path(&road.points, road.closed, layout.spline, road.width.unwrap_or(layout.width), step)?;
-        Some(PlainRoad { road: RoadId::Free(i), path, hidden: road.hidden })
+        let path = layout.path_of(RoadId::Free(i), step)?;
+        Some(PlainRoad { road: RoadId::Free(i), path, hidden: road.hidden, ground: road.ground })
     });
     lap.into_iter().chain(free).collect()
 }
@@ -163,11 +202,41 @@ pub struct PreviewState {
     pub markers: Markers,
     pub plain: Arc<Vec<PlainRoad>>,
     pub raced: Option<Raced>,
+    pub own: OwnRoad,
+    /// The roads that move, in no scene: they are drawn where they are when.
+    pub moving: Vec<gx_track::motion::MovingPart>,
 }
 
-/// Validate and mesh `layout` (pure; run on a worker thread).
+/// [`compute_preview_on`] a road that never was an in-game course's.
+#[cfg(test)]
 pub fn compute_preview(revision: u64, layout: &Layout, node_cap: Option<usize>, cameras: &[(u8, MinimapCamera)]) -> PreviewResult {
-    let (issues, track) = layout.validate(node_cap);
+    compute_preview_on(revision, layout, node_cap, cameras, None)
+}
+
+/// Validate and mesh `layout` (pure; run on a worker thread); `course` is the road of the in-game course `layout`
+/// was made from, which is still there where nothing was changed.
+pub fn compute_preview_on(revision: u64, layout: &Layout, node_cap: Option<usize>, cameras: &[(u8, MinimapCamera)], course: Option<&gx_formats::coli_layout::TrackGraph>) -> PreviewResult {
+    let (mut issues, mut track) = layout.validate(node_cap);
+    let mut own = OwnRoad::default();
+    let has_errors = issues.iter().any(|i| i.severity == Severity::Error);
+    if let Some(graph) = course.filter(|_| !has_errors && layout.course.as_ref().is_some_and(|c| c.converted.is_some())) {
+        match gx_track::keep::bent(layout, graph).and_then(|bent| bent.map_or(Ok(None), |bent| gx_track::keep::plan(layout, &bent))) {
+            Ok(Some(plan)) => match (plan.track(node_cap.is_some()), plan.shown(layout)) {
+                (Ok(built), Ok(mut shown)) => {
+                    shown.times = plan.node_times(&built);
+                    shown.times.push(gx_track::generate::LOOP_TIME);
+                    own = OwnRoad { times: plan.undrawn(), kept: plan.kept.iter().map(|k| (k.from, k.to)).collect(), share: plan.share() as f32, at: Vec::new() };
+                    track = Some(shown);
+                    // (The course's nodes keep their numbers, however many.)
+                    issues.retain(|i| !i.message.contains("nodes"));
+                    issues.push(LayoutIssue { severity: Severity::Info, message: format!("Lap: {:.0} units, {} of it the course's own road.", plan.length, percent(own.share)) });
+                }
+                (Err(error), _) | (_, Err(error)) => issues.push(LayoutIssue { severity: Severity::Error, message: format!("The changed road can't be joined to the course's own: {error}.") }),
+            },
+            Ok(None) => {}
+            Err(error) => issues.push(LayoutIssue { severity: Severity::Error, message: format!("The course's own road can't be read: {error}.") }),
+        }
+    }
     let plain = plain_roads(layout);
     let framing_of = |track: &gx_track::generate::GeneratedTrack| -> Vec<u8> {
         let centreline = gx_track::minimap::centreline(track);
@@ -180,7 +249,7 @@ pub fn compute_preview(revision: u64, layout: &Layout, node_cap: Option<usize>, 
     let mut raced_scene = false;
     let mut raced_lap = None;
     let (mut scene, framing) = match &track {
-        Some(track) => (Some(build_scene(track)), framing_of(track)),
+        Some(track) => (Some(crate::scene::build_scene_beside(track, &own.times, &layout.looks.iter().filter(|l| !l.hidden).map(|l| l.span()).collect::<Vec<_>>())), framing_of(track)),
         // An open lap road has no generated track: it is drawn plain. The
         // minimap is that of the lap it is raced as (gaps included).
         None if layout.open && plain.first().is_some_and(|p| p.road == RoadId::Lap) => {
@@ -200,19 +269,29 @@ pub fn compute_preview(revision: u64, layout: &Layout, node_cap: Option<usize>, 
     if let Some(scene) = &mut scene {
         // The plain roads are what clicks land on; they are drawn too unless
         // the raced scene already shows that road.
-        for road in plain.iter().filter(|road| !raced_scene || road.hidden) {
+        // Solid ground is part of any built track.
+        let built = raced_scene || track.is_some();
+        for road in plain.iter().filter(|road| road.hidden || if road.ground { !built } else { !raced_scene }) {
+            if road.ground && !road.hidden {
+                let (tris, lines) = crate::scene::plain_ground(&road.path);
+                scene.tris.extend(tris);
+                scene.lines.extend(lines);
+                continue;
+            }
             scene.tris.extend(crate::scene::plain_road(&road.path, road.hidden));
         }
         scene.bounds = crate::scene::bounds_of(&scene.tris);
     }
     let mut markers = Markers::default();
     let routes = Arc::new(track.as_ref().map(|t| crate::branch_edit::route_samples_for(layout, t)).unwrap_or_default());
+    let moving = track.as_ref().map(|t| t.moving_road_parts()).unwrap_or_default();
     let track = track.map(|track| {
         let (sampler, at) = sampled(layout, &track);
         markers = at;
+        own.at = own.times.iter().map(|&(a, b)| (distance_at_time(&sampler.1, a), distance_at_time(&sampler.1, b))).collect();
         sampler
     });
-    PreviewResult { revision, issues, scene, track, routes, framing, markers, plain: Arc::new(plain), raced: raced_lap }
+    PreviewResult { revision, issues, scene, track, routes, framing, markers, plain: Arc::new(plain), raced: raced_lap, own, moving }
 }
 
 /// Whether to start a preview now: never while one is running (so drags
@@ -239,6 +318,8 @@ pub fn apply_preview(state: &mut PreviewState, result: PreviewResult) {
         state.markers = result.markers;
         state.plain = result.plain;
         state.raced = result.raced;
+        state.own = result.own;
+        state.moving = result.moving;
     }
 }
 
@@ -283,10 +364,12 @@ pub fn slot_label(slot: u8) -> String {
 /// What a side-panel column means, for its header and field tooltips.
 pub fn field_help(key: &str) -> &'static str {
     match key {
+        "motion" => "The whole road goes to its far end and back during the race, and carries what drives on it: a lift, a ferry, a drawbridge. It carries no pads, strips or looks of the game. Play it in the Studio (F6), or drive a lap here.",
+        "ground" => "Laid as solid ground: driven like any road, but without rails, and the game does not follow it (no lap progress of its own). For shortcuts, run-offs and wide aprons. Where it touches a road, that road's rails open. It cannot be a tube. A free road can also move.",
         "kind" => "Pipe: drive inside the tube. Cylinder: drive on the outside. Tunnel: a wide, flat-floored tube (Serial Gaps), entered straight from the road with no ramps.",
         "start" => "Where it begins, as lap distance (units along the road from the start line).",
         "end" => "Where it ends, as lap distance.",
-        "radius" => "Tube radius in world units (10–250); the road width is unaffected.",
+        "radius" => "Tube radius in world units (10–1000); the road width is unaffected. \"+ Size\" lets it change along the tube.",
         "ramp" => "Length of each of the two half-pipe stages at both ends of the tube (lap units); 0 = no ramp.",
         "at" => "Where the pad's centre is, as lap distance.",
         "across" => "Position across the road: −1 left edge, 0 centre, +1 right edge.",
@@ -297,7 +380,7 @@ pub fn field_help(key: &str) -> &'static str {
         "profile" => "The road's cross-section: bank right/left raises one edge, bowl both edges, ridge the middle, valley sinks the middle.",
         "height" => "How far the shape rises (or, negative, sinks) at its highest point, in world units (±60).",
         "blend" => "Distance at each end over which the shape eases in from flat road and back out.",
-        "branch" => "A second route: it leaves the main road at Start, runs through its own points (world x, height y, z) and rejoins at End. One branch per stretch, on plain road (no tubes, rails or profiles), at least 400 long.",
+        "branch" => "A second route: it leaves the main road at Start, runs through its own points (world x, height y, z) and rejoins at End. As many as you like, side by side too: three roads at one place are followed by the game, more there are solid ground without rails. The road is flat where a branch leaves and comes back; at least 300 long.",
         "route_width" => "Width of route B. Off: the road's own width.",
         _ => "",
     }
@@ -371,12 +454,12 @@ fn path_field(ui: &mut egui::Ui, id: &str, current: &str, hint: &str) -> Option<
 /// Whether the asset at `path` (relative to `root`) exists, for the panel.
 fn asset_status(root: &std::path::Path, path: &str) -> egui::RichText {
     let Ok(full) = gx_project::find_own(root, path) else {
-        return egui::RichText::new("not in the track folder").color(egui::Color32::from_rgb(230, 80, 80));
+        return egui::RichText::new("not in the track folder").color(crate::theme::BAD);
     };
     match std::fs::metadata(&full) {
         Ok(meta) if meta.is_file() => egui::RichText::new(format!("found · {} KB", meta.len().div_ceil(1024))).weak(),
-        Ok(_) => egui::RichText::new("not a file").color(egui::Color32::from_rgb(230, 80, 80)),
-        Err(_) => egui::RichText::new("file not found").color(egui::Color32::from_rgb(230, 80, 80)),
+        Ok(_) => egui::RichText::new("not a file").color(crate::theme::BAD),
+        Err(_) => egui::RichText::new("file not found").color(crate::theme::BAD),
     }
 }
 
@@ -399,7 +482,7 @@ pub fn build_stamp(now: SystemTime) -> String {
     format!("{secs}")
 }
 
-/// How the status line names a pad: "dash 2", or "branch 0 route B dash 1".
+/// How the status line names a pad: "dash 2", or "branch B1 dash 1".
 fn pad_name(id: EffectRef) -> String {
     let kind = match id {
         EffectRef::Dash(_) | EffectRef::RouteDash(..) => "dash",
@@ -407,7 +490,7 @@ fn pad_name(id: EffectRef) -> String {
         _ => "surface",
     };
     match id.branch() {
-        Some(k) => format!("branch {k} route B {kind} {}", id.index()),
+        Some(k) => format!("branch B{} {kind} {}", k + 1, id.index()),
         None => format!("{kind} {}", id.index()),
     }
 }
@@ -417,7 +500,7 @@ fn point_name(point: PointRef) -> String {
     match point {
         PointRef::Main(i) => format!("point {i}"),
         PointRef::Road(r, i) => format!("road {}, point {i}", r + 1),
-        PointRef::Route(k, i) => format!("branch {k}, point {}", i + 1),
+        PointRef::Route(k, i) => format!("branch B{}, point {}", k + 1, i + 1),
     }
 }
 
@@ -441,6 +524,9 @@ enum Drag {
     GapEnd { k: usize, far: bool },
     /// Sliding one end of gap `i` of branch `k`'s route B along that road.
     RouteGapEnd { k: usize, i: usize, far: bool },
+    /// Sliding the start or end of tube, rails stretch, profile or branch
+    /// `id` along its road, from where it is in `start`.
+    ItemEnd { id: EffectRef, grip: timeline::Grip, start: Box<Layout> },
     /// Marking an area of road from `start` (on the lap road, or on branch
     /// `route`'s road).
     Area { route: Option<usize>, start: RoadPosition, base: Vec<area::Area> },
@@ -481,6 +567,23 @@ enum Drag {
     Group { road: RoadId, idx: Vec<usize>, start: Vec<LayoutPoint>, pivot: V3, how: WholeDrag },
     /// Ctrl+drag on empty space: a selection box (Shift adds to `base`).
     Marquee { from: egui::Pos2, to: egui::Pos2, base: Vec<EffectRef> },
+}
+
+/// How far along the road its centre line comes nearest to `mouse` on screen.
+fn distance_near(camera: &Camera, samples: &[RoadSample], mouse: [f32; 2], size: [f32; 2]) -> Option<f32> {
+    let seen: Vec<Option<[f32; 2]>> = samples.iter().map(|s| camera.project(s.centre, size).map(|(px, _)| px)).collect();
+    let pieces = (0..samples.len()).filter_map(|i| {
+        let a = seen[i]?;
+        // (The next one behind the camera, or none: the place itself.)
+        let b = seen.get(i + 1).copied().flatten().unwrap_or(a);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let long = dx * dx + dy * dy;
+        let part = if long > 0.0 { (((mouse[0] - a[0]) * dx + (mouse[1] - a[1]) * dy) / long).clamp(0.0, 1.0) } else { 0.0 };
+        let off = (a[0] + dx * part - mouse[0]).hypot(a[1] + dy * part - mouse[1]);
+        let next = samples.get(i + 1).map_or(samples[i].distance, |s| s.distance);
+        Some((off, samples[i].distance + (next - samples[i].distance) * part))
+    });
+    pieces.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, distance)| distance)
 }
 
 /// How a whole road is being dragged.
@@ -547,6 +650,8 @@ enum Hover {
     GapEnd(usize, bool),
     /// An end of gap `.1` of branch `.0`'s route B (true: the far one).
     RouteGapEnd(usize, usize, bool),
+    /// The start or end of a selected tube, rails stretch, profile or branch.
+    ItemEnd(EffectRef, timeline::Grip),
 }
 
 /// Live effect triangles for one (layout, preview) revision pair.
@@ -577,8 +682,6 @@ enum SideTab {
     Assets,
     /// The library of textures (put on things in Texture mode).
     Textures,
-    /// What the road is drawn with, section by section.
-    Sections,
 }
 
 /// Which rows the item lists draw.
@@ -588,15 +691,15 @@ enum Rows {
     All,
     /// The selected items (the Inspect tab).
     Selected,
-    /// These items (the Filter tab with a stretch marked).
+    /// These items (the Outliner with a stretch marked).
     Only(Vec<EffectRef>),
 }
 
 pub(super) enum TrackDialogResult {
     ImportFiles(Vec<PathBuf>),
-    ExportMapSet(PathBuf),
-    SkyboxPng(Result<String, String>),
-    BackdropGlb(Result<String, String>),
+    Export(PathBuf),
+    /// A layer for the sky, its file in the track's folder.
+    SkyLayer(Result<gx_track::sky::SkyLayer, String>),
 }
 
 pub struct TrackTab {
@@ -644,9 +747,8 @@ pub struct TrackTab {
     autosaved: (Instant, u64),
     /// The 3D view's rect last frame.
     view_rect: Option<egui::Rect>,
-    /// The timeline's axis and lane rows last frame (none while collapsed
-    /// or without a lap).
-    timeline_geometry: Option<(timeline::Axis, RowMap)>,
+    /// Where the lap strip was last frame (none while folded or without a lap).
+    timeline_geometry: Option<StripMap>,
     timeline: timeline_ui::TimelineState,
     /// Placed objects' preview meshes (from the library once it exists,
     /// else read on a worker), the ones that failed, and a redraw counter.
@@ -654,12 +756,19 @@ pub struct TrackTab {
     mesh_loading: Option<Receiver<MeshBatch>>,
     mesh_failed: HashSet<Asset>,
     mesh_revision: u64,
-    /// Textured submeshes for placed 3D objects rendered in the map via TexView.
-    textured_meshes: HashMap<Asset, Arc<Vec<gx_project::scenery::TexturedSubmesh>>>,
-    tex_mesh_loading: Option<Receiver<Vec<(Asset, Option<Arc<Vec<gx_project::scenery::TexturedSubmesh>>>)>>>,
+    /// The meshes of placed objects, drawn in the map as the game draws them.
+    textured_meshes: HashMap<Asset, Arc<Vec<gx_project::road_art::GameMesh>>>,
+    tex_mesh_loading: Option<Receiver<Vec<(Asset, Option<Arc<Vec<gx_project::road_art::GameMesh>>>)>>>,
     tex_mesh_failed: HashSet<Asset>,
     tex_mesh_revision: u64,
-    object_tex_view: crate::tex_view::TexView,
+    object_tex_view: crate::game_view::GameView,
+    sky: crate::sky_view::SkyView,
+    /// The in-game course the track is made from, drawn as it will be built.
+    course: crate::course_ui::CourseView,
+    /// Imported road looks, boost boards, lanes and patches as they are in the game.
+    road_art: crate::road_art::RoadArtView,
+    /// The objects that move, drawn again each frame.
+    moving_tex_view: crate::game_view::GameView,
     /// The Assets tab's library (made when the tab first shows).
     library: Option<AssetLibrary>,
     /// Selected placed objects; exclusive with point and item selection.
@@ -680,16 +789,28 @@ pub struct TrackTab {
     draw_refusal: Option<String>,
     /// Drawing a free road in the 3D view (N or "Draw road"), if active.
     road_draw: Option<roads_ui::DrawRoad>,
+    /// The road that Esc put away, and the edit it was drawn at: Ctrl+Z brings it back.
+    road_put_away: Option<(roads_ui::DrawRoad, u64)>,
+    /// The last thing that could not be done (the status line shows it as such).
+    failure: String,
+    /// The first lap's guide on this track.
+    first_lap: first_lap::FirstLap,
     /// While an end point is dragged over another end: (dragged, target).
     join: Option<((RoadId, End), (RoadId, End))>,
     /// The notices window (the caution sign at the bottom right) is open.
     notices_open: bool,
     /// The "Import road from a course" window, while open.
-    import: Option<roads_ui::ImportRoad>,
+    /// The "Start line and goals" window is open.
+    goals_open: bool,
+    import: Option<road_import::ImportRoad>,
+    /// The "Change to normal points" window, while open.
+    to_normal: Option<normal_points::ToNormal>,
     /// The command bar (`;`), while open.
     bar: Option<commands::CommandBar>,
     /// The working mode (F1…F5).
     mode: commands::Mode,
+    /// The mode the user chose last; `mode` may be another for now.
+    chosen: commands::Mode,
     /// Lap distance of the road under the pointer in the 3D view, if any.
     pointer_lap: Option<f32>,
     /// The pointer in the 3D view (view-local), while it is over it.
@@ -711,19 +832,23 @@ pub struct TrackTab {
     /// when a command changed them this frame).
     guides: guides::Guides,
     guides_changed: bool,
-    /// File → Build map set (PC / GameCube).
+    /// File → Export….
     pack_export: export_ui::PackExport,
     /// Cached placed-object + spotlight + volume + gate 3D triangles so orbiting
     /// does not rebuild geometry every frame.
-    object_tris_cache: Option<(u64, Vec<ObjectId>, usize, Vec<Tri>)>,
-    /// Full-canvas Stage Studio view (no 3D viewport).
+    /// The placed models as they were last drawn textured, and the edit that made them so.
+    placed: Option<(Vec<gx_track::layout::Scenery>, Vec<gx_track::layout::PlacedModel>, gx_track::stage_studio::StageStudio, u64)>,
+    object_tris_cache: Option<((u64, u64, u64), Vec<ObjectId>, Vec<Tri>)>,
+    /// The Studio is open: its panel is beside the 3D view.
     pub(super) studio_open: bool,
-    pub(super) studio_section: studio_view::StudioSection,
-    pub(super) studio_state: studio_view::StudioState,
+    pub(super) studio_section: studio::Section,
+    pub(super) studio: studio::State,
     /// Active Stamp Placement Brush (Decorate F3).
     stamp: Option<brushes::StampBrush>,
     /// Active Texture Paint Brush (Texture F4).
     paint_brush: Option<brushes::PaintBrush>,
+    /// The `add.…` command whose thing the next clicks on the road put there.
+    placing: Option<&'static str>,
     /// One-shot Eyedropper (`I` in Decorate F3 or Texture F4).
     eyedropper: bool,
     stamp_align_default: bool,
@@ -735,6 +860,8 @@ pub struct TrackTab {
     in_course_open: bool,
     /// Active background file dialog (keeps the UI loop responsive while open).
     pub(super) file_dialog_rx: Option<Receiver<Option<TrackDialogResult>>>,
+    /// A course's road design being read from the disc, to be applied.
+    look_rx: Option<Receiver<Result<designer::CourseLook, String>>>,
     /// When the layout was last saved in this session.
     saved_at: Option<Instant>,
     /// The camera views as they are in the project's `editor.json`.
@@ -744,13 +871,15 @@ pub struct TrackTab {
     /// Which rows the item lists draw now.
     rows: Rows,
     /// The tab shown in the left panel and in the right one, and whether
-    /// marking a stretch chose the Filter tab.
+    /// marking a stretch chose the Outliner.
     side: SideTab,
     side_right: SideTab,
     /// A cut lap as its raced lap, for the timeline (see `timeline_ui::LensView`).
     lens: Option<timeline_ui::LensView>,
     /// The left and the right panel folded to a strip at the window's edge.
     folded: [bool; 2],
+    /// Which side has its panel open where there is no room for both.
+    open_side: Option<dock::Place>,
     side_was_auto: bool,
     /// Whether the lap road was open last frame (see `follow_focus`).
     lap_was_open: bool,
@@ -769,6 +898,8 @@ pub struct TrackTab {
     keep_builds: usize,
     /// The straight-in practice race: how many computer machines, and their class (0…3).
     rivals: u8,
+    /// Build & Test starts the game without sound.
+    muted: bool,
     /// Where the modules sit in each mode, what of that is in the settings
     /// file, and the file (none in tests).
     dock: dock::Dock,
@@ -778,26 +909,26 @@ pub struct TrackTab {
     user_keys: Vec<commands::UserKey>,
     /// The Preferences window.
     prefs: prefs::Prefs,
-    /// The Filter tab's arrangement, and what of it is in `editor.json`.
+    /// The Outliner's arrangement, and what of it is in `editor.json`.
     filter: filter::FilterState,
     stored_filter: serde_json::Value,
 }
 
-/// Screen rows of the timeline's lanes.
-#[derive(Clone, Copy, Debug)]
-struct RowMap {
-    top: f32,
-    height: f32,
-}
-
-impl RowMap {
-    fn y(&self, row: usize) -> f32 {
-        self.top + self.height * (row as f32 + 0.5)
-    }
+/// Where the lap strip was drawn last frame (what the window tests click).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug)]
+struct StripMap {
+    axis: timeline::Axis,
+    /// Heights of the ruler's middle, and of a spot in the pads' and the
+    /// road's row that is clear of what lies there.
+    ruler: f32,
+    empty: [f32; 2],
+    /// Each thing, the ruler of the road it is on, and its height.
+    items: Vec<(EffectRef, timeline::Axis, f32)>,
 }
 
 use crate::settings::Pref;
-const TIMELINE_OPEN: Pref = Pref { name: "timeline_open", legacy: "gx_timeline_open" };
+const STRIP_OPEN: Pref = Pref { name: "lap_strip", legacy: "gx_lap_strip" };
 const CONTROLS_SETTING: Pref = Pref { name: "test_controls", legacy: "gx_test_controls" };
 const TARGET_SETTING: Pref = Pref { name: "test_target", legacy: "gx_test_target" };
 const ENTRY_SETTING: Pref = Pref { name: "test_entry", legacy: "gx_test_entry" };
@@ -813,8 +944,12 @@ fn panel_id(side: &'static str, mode: commands::Mode) -> egui::Id {
     egui::Id::new((side, mode == commands::Mode::Texture))
 }
 
+
 /// Purpose-built default width for a side panel based on the active mode,
 /// which side it sits on, what tabs live in it, and the current window width.
+/// Narrower windows show one side panel at a time.
+const ROOM_FOR_BOTH: f32 = 1200.0;
+
 fn default_panel_width(mode: commands::Mode, side: dock::Place, tabs: &[SideTab], win_w: f32) -> f32 {
     use commands::Mode;
     let has_textures = tabs.contains(&SideTab::Textures);
@@ -833,18 +968,31 @@ fn default_panel_width(mode: commands::Mode, side: dock::Place, tabs: &[SideTab]
         (Mode::Decorate, _) => {
             if has_assets { (win_w * 0.28).clamp(340.0, 420.0) } else { 280.0 }
         }
-        // Texture (F4): Road Design Studio on left; 2-column Stage Directory + Swatches + Preview on right.
+        // Texture (F4): the road designer on the left; stages, swatches and preview on the right.
         (Mode::Texture, dock::Place::Left) => {
             if has_textures { (win_w * 0.24).clamp(240.0, 320.0) } else { 284.0 }
         }
         (Mode::Texture, _) => {
-            if has_textures { (win_w * 0.23).clamp(240.0, 310.0) } else { 284.0 }
+            if has_textures { (win_w * 0.2).clamp(290.0, 360.0) } else { 284.0 }
         }
     };
     base.min(win_w * 0.44)
 }
 /// Test builds kept unless the owner says otherwise (each is a whole 1.4 GB ISO).
 const KEEP_BUILDS: usize = 3;
+
+/// Which objects are selected, as part of a drawing's key.
+fn objects_key(selected: &[ObjectId]) -> u64 {
+    let folded = selected.iter().fold(0u64, |h, id| {
+        h.wrapping_mul(131)
+            ^ match id {
+                ObjectId::Retail(k) => 3 * *k as u64 + 1,
+                ObjectId::Glb(k) => 3 * *k as u64 + 2,
+                ObjectId::Course(k) => 3 * *k as u64 + 3,
+            }
+    });
+    folded.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
 
 impl TrackTab {
     pub fn new(workspace: TrackWorkspace, retail_iso: PathBuf) -> Result<TrackTab, String> {
@@ -862,17 +1010,26 @@ impl TrackTab {
         // Saved camera views belong to the project.
         let stored_views = view3d::load_views(workspace.root());
         let filter = view3d::load_filter(workspace.root());
+        let first_lap = first_lap::FirstLap::of(workspace.root());
         let settings = crate::settings::path();
         let stored = settings.as_deref().map(crate::settings::load).unwrap_or_default();
         let dock = dock::Dock::from_json(&stored["layouts"]);
-        let (user_keys, key_problems) = commands::user_keys(&stored["keys"]);
+        let (user_keys, mut problems) = commands::user_keys(&stored["keys"]);
+        problems.extend(crate::presets::all().problems.iter().cloned());
+        let course = crate::course_ui::CourseView::open(&layout, || workspace.template())?;
+        // A track made from a course replaces that course unless told otherwise.
+        let slot = layout.course.as_ref().map_or(9, |course| course.stage);
+        let mut doc = LayoutDoc::new(layout);
+        doc.course = course.graph();
         Ok(TrackTab {
             workspace,
             retail_iso,
             designer: Default::default(),
-            doc: LayoutDoc::new(layout),
+            doc,
+            course,
+            road_art: Default::default(),
             camera,
-            slot: 9,
+            slot,
             cameras,
             preview: PreviewState::default(),
             preview_rx: None,
@@ -890,8 +1047,8 @@ impl TrackTab {
             controls_loaded: false,
             build_rx: None,
             session: None,
-            // What the settings file got wrong is said at once.
-            status: key_problems.join(" · "),
+            // What the settings and preset files got wrong is said at once.
+            status: problems.join(" · "),
             framed: false,
             free_camera: false,
             view3d: view3d::ViewState { bookmarks: stored_views, ..Default::default() },
@@ -909,7 +1066,9 @@ impl TrackTab {
             tex_mesh_loading: None,
             tex_mesh_failed: HashSet::new(),
             tex_mesh_revision: 0,
-            object_tex_view: crate::tex_view::TexView::over_scene(),
+            object_tex_view: Default::default(),
+            sky: Default::default(),
+            moving_tex_view: Default::default(),
             library: None,
             objects: Vec::new(),
             object_space: crate::object_xform::TransformSpace::World,
@@ -920,11 +1079,17 @@ impl TrackTab {
             draw: None,
             draw_refusal: None,
             road_draw: None,
+            road_put_away: None,
+            failure: String::new(),
+            first_lap,
             join: None,
             notices_open: false,
+            goals_open: false,
             import: None,
+            to_normal: None,
             bar: None,
             mode: Default::default(),
+            chosen: Default::default(),
             pointer_lap: None,
             pointer: None,
             focus: Default::default(),
@@ -937,11 +1102,13 @@ impl TrackTab {
             guides_changed: false,
             pack_export: Default::default(),
             object_tris_cache: None,
+            placed: None,
             studio_open: false,
             studio_section: Default::default(),
-            studio_state: Default::default(),
+            studio: Default::default(),
             stamp: None,
             paint_brush: None,
+            placing: None,
             eyedropper: false,
             stamp_align_default: true,
             stamp_rand_default: false,
@@ -949,6 +1116,7 @@ impl TrackTab {
             array_dialog: None,
             in_course_open: false,
             file_dialog_rx: None,
+            look_rx: None,
             saved_at: None,
             stored_views,
             test_entry: Default::default(),
@@ -956,6 +1124,7 @@ impl TrackTab {
             side: SideTab::default(),
             side_right: SideTab::Filter,
             folded: [false; 2],
+            open_side: None,
             side_was_auto: false,
             lap_was_open: false,
             patched_profile: None,
@@ -965,6 +1134,7 @@ impl TrackTab {
             cursor_across: None,
             keep_builds: KEEP_BUILDS,
             rivals: 29,
+            muted: false,
             stored_dock: dock.clone(),
             dock,
             settings,
@@ -993,7 +1163,7 @@ impl TrackTab {
         let revision = self.doc.revision();
         if self.doc.dirty && revision != self.autosaved.1 && self.autosaved.0.elapsed() >= Duration::from_secs(20) {
             if let Err(error) = self.workspace.save_autosave(&self.doc.layout) {
-                self.status = format!("autosave failed: {error}");
+                self.fail(format!("autosave failed: {error}"));
             }
             self.autosaved = (Instant::now(), revision);
         }
@@ -1008,11 +1178,8 @@ impl TrackTab {
     }
 
     fn poll_workers(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.preview_rx
-            && let Ok(result) = rx.try_recv()
-        {
+        if let Some(result) = crate::jobs::poll(&mut self.preview_rx).and_then(crate::jobs::Ended::answer) {
             apply_preview(&mut self.preview, result);
-            self.preview_rx = None;
             if !self.framed
                 && let Some((min, max)) = self.preview.scene.as_ref().and_then(|scene| scene.bounds)
             {
@@ -1026,16 +1193,29 @@ impl TrackTab {
             self.requested = revision;
             let (tx, rx) = channel();
             let (layout, cap, cameras) = (self.doc.layout.clone(), self.node_cap(), self.cameras.clone());
+            let graph = self.doc.course.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(compute_preview(revision, &layout, cap, &cameras));
+                let _ = tx.send(match graph {
+                    Some(graph) if layout.is_course_road() => crate::course_ui::compute_preview(revision, &layout, &graph, &cameras),
+                    graph => compute_preview_on(revision, &layout, cap, &cameras, graph.as_deref()),
+                });
             });
             self.preview_rx = Some(rx);
         }
-        if let Some(rx) = &self.build_rx
-            && let Ok(result) = rx.try_recv()
+        self.course.update(ctx, &self.doc.layout, &self.preview.own.kept, self.slot, &self.retail_iso, dragging);
+        self.road_art.update(ctx, (self.preview.scenes, revision), &self.doc.layout, self.preview.track.as_ref(), &self.preview.routes, self.preview.scene.as_ref(), self.slot, &self.retail_iso);
+        if let Some(problem) = self.road_art.take_problem() {
+            self.fail(format!("the road is drawn plain here: {problem}"));
+        }
+        // (Undo and a file read again bring back layouts that know less.)
+        if let Some(course) = &mut self.doc.layout.course
+            && !Arc::ptr_eq(&course.known.0, &self.course.known.0)
         {
-            self.build_rx = None;
-            match result {
+            course.known = self.course.known.clone();
+            self.mesh_revision += 1;
+        }
+        if let Some(ended) = crate::jobs::poll(&mut self.build_rx) {
+            match ended.answer().unwrap_or_else(|| Err(("the build stopped unexpectedly".into(), None))) {
                 Ok((artifact, session, rev, slot)) => {
                     let (cup, course) = gx_track::courses::course_name(slot).unwrap_or(("Grand Prix", "slot"));
                     match artifact {
@@ -1060,11 +1240,15 @@ impl TrackTab {
                             };
                         }
                     }
+                    if let Some((.., gx_project::BuildReport { sky_left_out: Some(why), .. })) = &self.last_build_report {
+                        self.status.push_str(&format!(" · without the course's own sky: {why}"));
+                    }
                     self.session = Some(session);
+                    self.first_lap.race_started();
                 }
                 Err((error, previous)) => {
                     self.session = previous;
-                    self.status = format!("Build & Test failed: {error}");
+                    self.fail(format!("Build & Test failed: {error}"));
                 }
             }
         }
@@ -1073,13 +1257,21 @@ impl TrackTab {
         }
     }
 
+    /// The nearest object the ray meets, placed ones and the in-game course's
+    /// own, with its distance.
+    pub(super) fn pick_any(&self, origin: V3, dir: V3) -> Option<(ObjectId, f32)> {
+        let placed = pick_object(&self.doc.layout, &self.meshes, self.moving_frame(), origin, dir);
+        let own = self.course.pick(&self.doc.layout, origin, dir);
+        placed.into_iter().chain(own).min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     /// The assets of the placed objects, each once.
     fn placed_assets(&self) -> Vec<Asset> {
         let mut assets: Vec<Asset> = object_ids(&self.doc.layout).into_iter().filter_map(|id| object_asset(&self.doc.layout, id).map(|o| o.0)).collect();
+        assets.sort_by_cached_key(|a| a.label());
+        assets.dedup();
         // A model named outside the track folder is never looked at.
         assets.retain(|a| !matches!(a, Asset::Glb(path) if gx_project::own_file(self.workspace.root(), path).is_none()));
-        assets.sort_by_key(|a| a.label());
-        assets.dedup();
         assets
     }
 
@@ -1101,21 +1293,24 @@ impl TrackTab {
             }
             return;
         }
-        if let Some(rx) = &self.mesh_loading
-            && let Ok(results) = rx.try_recv()
-        {
+        if let Some(ended) = crate::jobs::poll(&mut self.mesh_loading) {
+            // (A reader that crashed would crash again: those are not asked for twice.)
+            let results = ended.answer().unwrap_or_else(|| {
+                let have = &self.meshes;
+                self.mesh_failed.extend(placed.iter().filter(|a| !have.contains_key(a)).cloned());
+                Vec::new()
+            });
             for (asset, result) in results {
                 match result {
                     Ok(mesh) => {
                         self.meshes.insert(asset, mesh);
                     }
                     Err(error) => {
-                        self.status = format!("{}: {error}", asset.label());
+                        self.fail(format!("{}: {error}", asset.label()));
                         self.mesh_failed.insert(asset);
                     }
                 }
             }
-            self.mesh_loading = None;
             self.mesh_revision += 1;
         }
         if self.mesh_loading.is_some() {
@@ -1154,9 +1349,13 @@ impl TrackTab {
 
     /// Background loader for textured submeshes of placed objects (retail GCMF+TPL and custom `.glb`).
     fn load_textured_meshes(&mut self, ctx: &egui::Context, placed: &[Asset]) {
-        if let Some(rx) = &self.tex_mesh_loading
-            && let Ok(results) = rx.try_recv()
-        {
+        if let Some(ended) = crate::jobs::poll(&mut self.tex_mesh_loading) {
+            // (A reader that crashed would crash again: those are not asked for twice.)
+            let results = ended.answer().unwrap_or_else(|| {
+                let have = &self.textured_meshes;
+                self.tex_mesh_failed.extend(placed.iter().filter(|a| !have.contains_key(a)).cloned());
+                Vec::new()
+            });
             for (asset, submeshes) in results {
                 match submeshes {
                     Some(subs) => {
@@ -1167,7 +1366,6 @@ impl TrackTab {
                     }
                 }
             }
-            self.tex_mesh_loading = None;
             self.tex_mesh_revision += 1;
         }
         if self.tex_mesh_loading.is_some() {
@@ -1198,13 +1396,13 @@ impl TrackTab {
                             .entry(*stage)
                             .or_insert_with(|| StageFiles::read(&iso, *stage).map_err(|e| e.to_string()))
                         {
-                            Ok(files) => files.textured_preview(model).ok().map(Arc::new),
+                            Ok(files) => gx_project::road_art::StageModels::new(files).placed(model).ok().map(Arc::new),
                             Err(_) => None,
                         },
                         Asset::Glb(path) => gx_project::read_own(&root, path, gx_formats::glb::MAX_GLB_BYTES as u64, "model")
                             .ok()
-                            .and_then(|bytes| crate::objects::glb_textured_preview(&bytes).ok())
-                            .map(Arc::new),
+                            .and_then(|bytes| crate::objects::glb_drawn(&bytes).ok())
+                            .map(|mesh| Arc::new(vec![mesh])),
                     };
                     (asset, subs)
                 })
@@ -1220,72 +1418,73 @@ impl TrackTab {
         if self.object_tex_view.failed() || self.textured_meshes.is_empty() {
             return;
         }
-        let sel_hash = self.objects.iter().fold(0u64, |h, id| {
-            h.wrapping_mul(131)
-                ^ match id {
-                    ObjectId::Retail(k) => 2 * *k as u64 + 1,
-                    ObjectId::Glb(k) => 2 * *k as u64 + 2,
-                }
-        });
-        let key = self.doc.revision().wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ self.tex_mesh_revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-            ^ sel_hash.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        if !self.object_tex_view.has(key) {
-            use crate::camera::{cross, dot, norm, sub};
-            let light = norm([0.3, 1.0, 0.2]);
-            let mut batches: Vec<crate::tex_view::Batch> = Vec::new();
-            for id in object_ids(&self.doc.layout) {
-                let Some((asset, pos, yaw, scale, hidden)) = object_asset(&self.doc.layout, id) else { continue };
-                if hidden {
-                    continue;
-                }
-                let Some(subs) = self.textured_meshes.get(&asset) else { continue };
-                let selected = self.objects.contains(&id);
-                let pitch = crate::objects::object_pitch(&self.doc.layout, id);
-                let (sy, cy) = yaw.to_radians().sin_cos();
-                let (sx, cx) = pitch.to_radians().sin_cos();
-                let xform = |p: [f32; 3]| -> [f32; 3] {
-                    let (x, y, z) = (p[0] * scale, p[1] * scale, p[2] * scale);
-                    let (py, pz) = (cx * y - sx * z, sx * y + cx * z);
-                    [pos[0] + x * cy + pz * sy, pos[1] + py, pos[2] - x * sy + pz * cy]
-                };
-                for submesh in subs.iter() {
-                    if submesh.triangles.is_empty() {
-                        continue;
-                    }
-                    let mut vertices = Vec::with_capacity(submesh.triangles.len() * 3 * crate::tex_view::STRIDE);
-                    for tri in &submesh.triangles {
-                        let w0 = xform(tri[0].0);
-                        let w1 = xform(tri[1].0);
-                        let w2 = xform(tri[2].0);
-                        let n = norm(cross(sub(w1, w0), sub(w2, w0)));
-                        let base_shade = 0.55 + 0.45 * dot(n, light).abs();
-                        let shade = if selected { (base_shade * 1.28).min(1.35) } else { base_shade };
-                        for (w, uv) in [(w0, tri[0].1), (w1, tri[1].1), (w2, tri[2].1)] {
-                            vertices.extend_from_slice(&[w[0], w[1], w[2], uv[0], uv[1], shade]);
-                        }
-                    }
-                    let blend = if crate::tex_view::has_partial_alpha(&submesh.rgba) {
-                        crate::tex_view::BlendMode::AlphaBlend
-                    } else {
-                        crate::tex_view::BlendMode::Opaque
-                    };
-                    batches.push(crate::tex_view::Batch {
-                        rgba: submesh.rgba.clone(),
-                        width: submesh.width,
-                        height: submesh.height,
-                        vertices,
-                        blend,
-                    });
-                }
-            }
-            self.object_tex_view.set(key, batches);
+        // (An edit of the road leaves them as they are.)
+        let layout = &self.doc.layout;
+        let now = (&layout.scenery, &layout.retail_scenery, &layout.studio);
+        if self.placed.as_ref().is_none_or(|(a, b, c, _)| (a, b, c) != now) {
+            self.placed = Some((layout.scenery.clone(), layout.retail_scenery.clone(), layout.studio.clone(), self.doc.revision()));
         }
-        let atmo_gl = self.view3d.show_skybox.then(|| {
-            let resolved = self.doc.layout.atmosphere.resolve(self.slot);
-            crate::gl_view::AtmosphereGl::from_resolved(&resolved).with_game_lighting(self.view3d.game_lighting)
-        });
-        painter.add(self.object_tex_view.callback_with_atmosphere(rect, &self.camera, atmo_gl));
+        let placed = self.placed.as_ref().map_or(0, |p| p.3);
+        let key = placed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.tex_mesh_revision.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ objects_key(&self.objects)
+            ^ u64::from(self.slot).wrapping_mul(0x1656_67B1_9E37_79F9);
+        let frame = self.moving_frame();
+        let moves = |id: &ObjectId| frame.is_some() && crate::objects::object_moves(&self.doc.layout, *id);
+        // (What stands still is sent once; what moves, each frame.)
+        let (moving, still): (Vec<ObjectId>, Vec<ObjectId>) = object_ids(&self.doc.layout).into_iter().partition(moves);
+        let still_key = key ^ u64::from(frame.is_some());
+        if !self.object_tex_view.has(still_key) {
+            self.object_tex_view.set(still_key, self.objects_drawn(&still, None));
+        }
+        let atmosphere = self.live_atmosphere();
+        painter.add(self.object_tex_view.callback(rect, &self.camera, atmosphere, self.view3d.texture_clock, 0.0));
+        if let (Some(frame), false) = (frame, moving.is_empty()) {
+            let moving_key = key ^ u64::from(frame.to_bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if !self.moving_tex_view.has(moving_key) {
+                self.moving_tex_view.set(moving_key, self.objects_drawn(&moving, Some(frame)));
+            }
+            painter.add(self.moving_tex_view.callback(rect, &self.camera, atmosphere, self.view3d.texture_clock, 0.0));
+        }
+    }
+
+    /// Move the textures on, while any that is seen moves and the window is
+    /// in front.
+    pub(super) fn tick_textures(&mut self, ctx: &egui::Context) {
+        let seen = self.road_art.moves() || self.course.moves() || self.object_tex_view.moves() || self.sky.moves() || (self.road_is_textured() && self.designer.road_view.moves());
+        if seen && !self.view3d.still_textures && ctx.input(|i| i.focused) {
+            self.view3d.texture_clock += f64::from(ctx.input(|i| i.stable_dt).min(0.1));
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
+    /// The meshes of `ids`, as they stand at `frame`.
+    fn objects_drawn(&self, ids: &[ObjectId], frame: Option<f32>) -> crate::game_view::Prepared {
+        // (Every copy of a model in one go; what is selected is brighter.)
+        let mut places: Vec<(Asset, bool, [f32; 2], Vec<crate::objects::Pose>)> = Vec::new();
+        let mut known: HashMap<(Asset, bool, [u32; 2]), usize> = HashMap::new();
+        for &id in ids {
+            let Some((asset, .., false)) = object_asset(&self.doc.layout, id) else { continue };
+            let Some(pose) = crate::objects::object_pose(&self.doc.layout, id, frame) else { continue };
+            let selected = self.objects.contains(&id);
+            // (A speed of its own takes the place of the model's.)
+            let own = crate::objects::own_speed(&self.doc.layout, id);
+            let k = *known.entry((asset.clone(), selected, own.map(f32::to_bits))).or_insert_with(|| {
+                places.push((asset, selected, own, Vec::new()));
+                places.len() - 1
+            });
+            places[k].3.push(pose);
+        }
+        let mut drawn = crate::game_view::Prepared::default();
+        let raced = gx_track::CourseSlot::new(u16::from(self.slot)).ok();
+        for (asset, selected, own, poses) in &places {
+            let unlit = matches!((asset, raced), (Asset::Retail { stage, .. }, Some(raced)) if gx_project::scenery::placed_unlit(*stage, raced));
+            for mesh in self.textured_meshes.get(asset).into_iter().flat_map(|meshes| meshes.iter()) {
+                let speeds = (*own != [0.0; 2]).then_some([*own, [0.0; 2], [0.0; 2], [0.0; 2]]);
+                drawn.add(mesh, crate::game_view::How { bright: if *selected { 1.28 } else { 1.0 }, unlit, speeds, sky: false }, poses.iter().map(|pose| gx_project::road_art::moved(pose.transform())));
+            }
+        }
+        drawn.sorted()
     }
 
     /// Whether `asset`'s preview could not be read.
@@ -1293,55 +1492,68 @@ impl TrackTab {
         self.mesh_failed.contains(asset) || self.library.as_ref().is_some_and(|l| l.failed(asset).is_some())
     }
 
-    /// Triangles of the placed objects, spotlights, volumes, and gates (cached by
-    /// layout revision, selection, and loaded mesh count when static; evaluated
-    /// live at 60 fps when Ghost Sim is playing animated props).
+    /// The frame the triangles of [`Self::object_tris`] are drawn at, as a
+    /// key: 0 while nothing in them moves. (A moving model with its textures
+    /// loaded is drawn by [`Self::textured_objects`] alone, so that the road
+    /// is not sent to the GPU again every frame.)
+    fn moving_tris_key(&self) -> u64 {
+        let Some(frame) = self.moving_frame() else { return 0 };
+        let layout = &self.doc.layout;
+        let moves = !layout.studio.moving_cells.is_empty()
+            || !self.preview.moving.is_empty()
+            || object_ids(layout).into_iter().any(|id| crate::objects::object_moves(layout, id) && !self.drawn_textured(id));
+        1 + if moves { u64::from(frame.to_bits()) + 1 } else { 0 }
+    }
+
+    /// Whether `id` is drawn with its own textures.
+    fn drawn_textured(&self, id: ObjectId) -> bool {
+        !self.object_tex_view.failed() && object_asset(&self.doc.layout, id).is_some_and(|(asset, ..)| self.textured_meshes.contains_key(&asset))
+    }
+
+    /// Triangles of the placed objects, spotlights, volumes, and gates (kept
+    /// until the layout, the selection, the loaded meshes or what moves in
+    /// them changes).
     fn object_tris(&mut self) -> Vec<Tri> {
-        let sim_frame = self.view3d.sim.as_ref().map(|s| s.elapsed * 60.0);
-        let has_live_anim = sim_frame.is_some()
-            && self.doc.layout.retail_scenery.iter().any(|m| !m.hidden && (m.behavior.animation.enabled || m.behavior.wobbles));
-        let rev = self.doc.revision();
-        let mesh_count = self.meshes.len();
-        if !has_live_anim
-            && let Some((c_rev, c_sel, c_meshes, tris)) = &self.object_tris_cache
-            && *c_rev == rev
-            && *c_meshes == mesh_count
-            && *c_sel == self.objects
+        let frame = self.moving_frame();
+        let key = (self.doc.revision(), self.mesh_revision ^ self.tex_mesh_revision.rotate_left(32), self.moving_tris_key());
+        if let Some((kept, selected, tris)) = &self.object_tris_cache
+            && *kept == key
+            && *selected == self.objects
         {
             return tris.clone();
         }
         let mut tris = Vec::new();
         for id in object_ids(&self.doc.layout) {
-            let Some((asset, mut position, mut yaw, _scale, hidden)) = object_asset(&self.doc.layout, id) else { continue };
-            if hidden {
+            let Some((asset, .., hidden)) = object_asset(&self.doc.layout, id) else { continue };
+            if hidden || (frame.is_some() && crate::objects::object_moves(&self.doc.layout, id) && self.drawn_textured(id)) {
                 continue;
             }
-            if let Some(mesh) = self.meshes.get(&asset) {
+            if let (Some(mesh), Some(pose)) = (self.meshes.get(&asset), crate::objects::object_pose(&self.doc.layout, id, frame)) {
                 let tint = self.objects.contains(&id).then_some([80, 220, 255]);
-                let mut pitch = crate::objects::object_pitch(&self.doc.layout, id);
-                let mut roll = crate::objects::object_roll(&self.doc.layout, id);
-                let mut scale_xyz = crate::objects::object_scale_xyz(&self.doc.layout, id);
-                if let (Some(frame), ObjectId::Retail(k)) = (sim_frame, id)
-                    && let Some(m) = self.doc.layout.retail_scenery.get(k)
-                {
-                    if m.behavior.animation.enabled && !m.behavior.animation.keyframes.is_empty() {
-                        let pose = m.behavior.animation.sample(frame);
-                        position = [position[0] + pose.offset[0], position[1] + pose.offset[1], position[2] + pose.offset[2]];
-                        pitch += pose.rot_deg[0];
-                        yaw += pose.rot_deg[1];
-                        roll += pose.rot_deg[2];
-                        scale_xyz = [scale_xyz[0] * pose.scale[0], scale_xyz[1] * pose.scale[1], scale_xyz[2] * pose.scale[2]];
-                    }
-                    if m.behavior.wobbles {
-                        let w = (frame * 0.12).sin() * 6.0;
-                        pitch += w;
-                        roll += w * 0.5;
-                    }
-                }
-                tris.extend(crate::asset_browser::placed_tris_full(mesh, position, [pitch, yaw, roll], scale_xyz, tint));
+                tris.extend(crate::asset_browser::placed_tris_full(mesh, pose.position, pose.angles, pose.scale, tint));
             }
         }
-        // Render Stage Studio dynamic spotlights as glowing 3D light cones + road pools.
+        // The selected ones of the course's own, where they are being put (the
+        // course's models are drawn there once they were read again).
+        for &id in self.objects.iter().filter(|id| matches!(id, ObjectId::Course(_))) {
+            if let (Some((asset, ..)), Some(pose)) = (object_asset(&self.doc.layout, id), crate::objects::object_pose(&self.doc.layout, id, None))
+                && let Some(mesh) = self.course.mesh(&asset)
+            {
+                tris.extend(crate::asset_browser::placed_tris_full(mesh, pose.position, pose.angles, pose.scale, Some([80, 220, 255])));
+            }
+        }
+        let platforms: Vec<_> = self.doc.layout.studio.moving_cells.iter().filter_map(gx_track::motion::MovingPart::platform).collect();
+        for (part, colour) in self.preview.moving.iter().map(|p| (p, crate::scene::GROUND)).chain(platforms.iter().map(|p| (p, studio::PLATFORM))) {
+            let now = part.movement.at(frame.unwrap_or(0.0) / 60.0);
+            for strip in &part.strips {
+                // (Shaded by which way the face looks.)
+                let up = strip.first().map_or(1.0, |v| 0.7 + 0.3 * v[4]);
+                let colour = [0, 1, 2].map(|k| (f32::from(colour[k]) * up) as u8);
+                let points: Vec<V3> = strip.iter().map(|v| gx_track::motion::moved([v[0], v[1], v[2]], part.pivot, now)).collect();
+                crate::scene::strip_tris(&points, [colour[0], colour[1], colour[2], 255], &mut tris);
+            }
+        }
+        // Draw the Studio's dynamic spotlights as glowing 3D light cones + road pools.
         for sp in &self.doc.layout.studio.spotlights {
             let rgb = match sp.color_mode {
                 gx_track::stage_studio::SpotlightColorMode::White => [255, 250, 225],
@@ -1365,7 +1577,7 @@ impl TrackTab {
                 tris.push(Tri { v: [center, p0, p1], color: pool_col, decal: true });
             }
         }
-        // Render Stage Studio Effect & Trigger Volumes as translucent 3D boxes.
+        // Draw the Studio's Effect & Trigger Volumes as translucent 3D boxes.
         for vol in &self.doc.layout.studio.volumes {
             let col = if vol.kind == gx_track::stage_studio::VolumeKind::Trigger {
                 [190, 115, 255, 52]
@@ -1385,7 +1597,7 @@ impl TrackTab {
                 tris.push(Tri { v: [c[a], c[d], c[e]], color: col, decal: true });
             }
         }
-        // Render Stage Studio Sprint / Story Gates as glowing green 3D archways.
+        // Draw the Studio's Sprint / Story Gates as glowing green 3D archways.
         for gate in &self.doc.layout.studio.gates {
             let col = [90, 235, 145, 150];
             let hw = gate.width * 0.5;
@@ -1408,7 +1620,7 @@ impl TrackTab {
             tris.push(Tri { v: [a, b, c], color: col, decal: true });
             tris.push(Tri { v: [a, c, d], color: col, decal: true });
         }
-        self.object_tris_cache = Some((rev, self.objects.clone(), mesh_count, tris.clone()));
+        self.object_tris_cache = Some((key, self.objects.clone(), tris.clone()));
         tris
     }
 
@@ -1457,7 +1669,7 @@ impl TrackTab {
             Asset::Glb(path) if std::path::Path::new(&path).is_absolute() => match crate::places::copy_in(self.workspace.root(), std::path::Path::new(&path)) {
                 Ok(relative) => Asset::Glb(relative),
                 Err(error) => {
-                    self.status = error;
+                    self.fail(error);
                     return;
                 }
             },
@@ -1475,7 +1687,7 @@ impl TrackTab {
                     self.select_objects(ids);
                     self.last_edit = Instant::now();
                 }
-                Err(error) => self.status = error,
+                Err(error) => self.fail(error),
             }
             return;
         }
@@ -1487,7 +1699,7 @@ impl TrackTab {
         // course that it lies along, snapped onto a road end.
         let mut why_scenery = None;
         if let Asset::Retail { stage, model } = &asset
-            && crate::categories::CATEGORIES[0].matches(model)
+            && crate::categories::is_road(model)
         {
             let vertices: Option<Vec<[f32; 3]>> = self.library.as_mut().and_then(|l| l.mesh(&asset)).map(|mesh| mesh.iter().flat_map(|t| t.0).collect());
             match vertices.ok_or_else(|| "its shape is still loading: drop it again in a moment".to_string()).and_then(|v| self.drop_road_model(*stage, &v, position)) {
@@ -1508,7 +1720,7 @@ impl TrackTab {
                     None => format!("placed {} at {:.0}, {:.0}, {:.0}", asset.label(), position[0], position[1], position[2]),
                 };
             }
-            Err(error) => self.status = error,
+            Err(error) => self.fail(error),
         }
     }
 
@@ -1521,7 +1733,7 @@ impl TrackTab {
         let (origin, dir) = self.camera.ray(mouse, size);
         let road = self.samples().and_then(|track| road_hit(origin, dir, &track.1)).map(|(t, _)| [origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t]);
         let at = road.or_else(|| ground_hit(&self.camera, size, mouse, 0.0));
-        let under = pick_object(&self.doc.layout, &self.meshes, origin, dir).map(|(id, _)| id);
+        let under = self.pick_any(origin, dir).map(|(id, _)| id);
         Some((at, under))
     }
 
@@ -1537,7 +1749,7 @@ impl TrackTab {
             TextureDrag::Png(path) => match crate::places::copy_in(self.workspace.root(), &path) {
                 Ok(relative) => TextureRef::Png(relative),
                 Err(error) => {
-                    self.status = error;
+                    self.fail(error);
                     return;
                 }
             },
@@ -1547,7 +1759,7 @@ impl TrackTab {
             TextureRef::Png(path) => path.clone(),
             TextureRef::Retail { stage, texture } => format!("{} texture #{texture}", stage_label(*stage)),
         };
-        // With a mesh of a design picked, the texture goes on that mesh,
+        // With a mesh of a look picked, the texture goes on that mesh,
         // wherever in the view it is dropped.
         if let Some((design, mesh)) = self.designer.mesh.filter(|m| self.designer.selected == Some(m.0)) {
             let result = self.doc.edit_design_part(design, mesh, |part| part.textures = vec![Some(reference.clone())]);
@@ -1556,37 +1768,39 @@ impl TrackTab {
                     self.status = format!("{label} on the picked mesh (shown here and drawn in the game)");
                     self.last_edit = Instant::now();
                 }
-                Err(error) => self.status = error,
+                Err(error) => self.fail(error),
             }
             return;
         }
-        // A painted area picked (Sections): the texture replaces its own.
-        if let Some(result) = self.retexture_piece(&reference) {
+        // A painted area picked (and nothing marked since): the texture replaces its own.
+        let marked = self.paint_targets();
+        if marked.is_empty()
+            && let Some(result) = self.retexture_piece(&reference)
+        {
             match result {
                 Ok(()) => {
                     self.status = format!("{label} on the picked area, in place of its texture");
                     self.last_edit = Instant::now();
                 }
-                Err(error) => self.status = error,
+                Err(error) => self.fail(error),
             }
             return;
         }
         let Some(surface) = surface else {
-            self.status = "drop a texture on the road or a barrier (or pick a mesh of a design first: it goes on that)".into();
+            self.status = "drop a texture on the road or a barrier (or pick a mesh of a look first: it goes on that)".into();
             return;
         };
         // With areas (or a stretch) marked on the lap road or a branch's, a
         // texture dropped on the road paints those only.
-        let marked = self.paint_targets();
         if surface == Surface::Road && !marked.is_empty() {
             let n = marked.len();
             let paint = marked.iter().map(|a| (a.route, gx_track::layout::Paint { from: a.from, to: a.to, left: a.left, right: a.right, texture: reference.clone(), tile: None, adjust: None, hidden: false })).collect();
             match self.doc.add_paint(paint) {
                 Ok(()) => {
-                    self.status = format!("{label} on {n} marked area(s) of the road (drawn in the game; the 3D view shows their outline)");
+                    self.status = format!("{label} on {n} marked part(s) of the road");
                     self.last_edit = Instant::now();
                 }
-                Err(error) => self.status = error,
+                Err(error) => self.fail(error),
             }
             return;
         }
@@ -1599,7 +1813,7 @@ impl TrackTab {
                 self.status = format!("{label} on the {} (shown here and drawn in the game)", if surface == Surface::Road { "road" } else { "barriers" });
                 self.last_edit = Instant::now();
             }
-            Err(error) => self.status = error,
+            Err(error) => self.fail(error),
         }
     }
 
@@ -1612,8 +1826,17 @@ impl TrackTab {
         let (size, mouse) = ([rect.width(), rect.height()], [pos.x - rect.min.x, pos.y - rect.min.y]);
         let (origin, dir) = self.camera.ray(mouse, size);
         let Some((surface, t)) = self.preview.scene.as_ref().and_then(|scene| surface_hit_at(scene, origin, dir)) else { return Some(None) };
-        let blocked = pick_object(&self.doc.layout, &self.meshes, origin, dir).is_some_and(|(_, o)| o < t);
+        let blocked = self.mode != commands::Mode::Texture && self.pick_any(origin, dir).is_some_and(|(_, o)| o < t);
         Some((!blocked).then_some(surface))
+    }
+
+    /// Where a texture released now would go: [`Self::drop_target_surface`],
+    /// but with a part of the road marked, anywhere in the view means that
+    /// part (its barriers and what stands before it are easily hit instead).
+    fn texture_target(&self, ctx: &egui::Context) -> Option<Option<Surface>> {
+        let under = self.drop_target_surface(ctx)?;
+        let marked = self.mode == commands::Mode::Texture && self.designer.mesh.is_none() && !self.paint_targets().is_empty();
+        Some(if marked { Some(Surface::Road) } else { under })
     }
 
     fn track_asset_drag(&mut self, ctx: &egui::Context) {
@@ -1634,7 +1857,7 @@ impl TrackTab {
             if let Dragged::Texture(texture) = drag.item {
                 // (Dropped on the designer's preview: the picked mesh takes it.)
                 let on_preview = ctx.pointer_latest_pos().is_some_and(|p| self.designer.preview_rect.is_some_and(|r| r.contains(p)));
-                match self.drop_target_surface(ctx).or(on_preview.then_some(None)) {
+                match self.texture_target(ctx).or(on_preview.then_some(None)) {
                     Some(surface) => self.drop_texture(texture, surface),
                     None => self.status = "released outside the 3D view: nothing changed".into(),
                 }
@@ -1645,6 +1868,24 @@ impl TrackTab {
                 None => self.status = "released outside the 3D view: nothing changed".into(),
             }
         }
+    }
+
+    /// Turn, tip or lean the selected objects by `degrees`: the `object.*`
+    /// command `id`. Presses in quick succession are one undo step, as with
+    /// the keys.
+    fn turn_nudge(&mut self, id: &str, degrees: f32) -> Result<(), String> {
+        use crate::work_plane::{Shift, tip_axis};
+        let axis = match id {
+            "object.turn_left" => [0.0, -1.0, 0.0],
+            "object.turn_right" => [0.0, 1.0, 0.0],
+            "object.tip_away" => tip_axis(&self.camera, Shift::Up),
+            "object.tip_toward" => tip_axis(&self.camera, Shift::Down),
+            "object.lean_left" => tip_axis(&self.camera, Shift::Left),
+            _ => tip_axis(&self.camera, Shift::Right),
+        };
+        self.doc.turn_objects(&self.objects.clone(), axis, degrees)?;
+        self.nudge_at = Some(Instant::now());
+        Ok(())
     }
 
     /// Arrow/Page/bracket keys over the 3D view nudge the selected objects,
@@ -1702,7 +1943,10 @@ impl TrackTab {
             };
             // [ ] turn objects and bank points 1°, with Shift 15° (the ring's steps).
             let turn = turn * if shift { 15.0 } else { 1.0 };
-            let result = if !self.objects.is_empty() {
+            let alt = ctx.input(|i| i.modifiers.alt);
+            let result = if alt && page.is_none() && !self.objects.is_empty() {
+                self.doc.turn_objects(&self.objects.clone(), crate::work_plane::tip_axis(&self.camera, arrow), if shift { 15.0 } else { 1.0 })
+            } else if !self.objects.is_empty() {
                 self.doc.nudge_objects(&self.objects.clone(), delta, turn)
             } else if let Some(group) = self.group.clone().filter(|g| g.points.len() >= 2) {
                 let mut next = self.doc.layout.clone();
@@ -1732,7 +1976,7 @@ impl TrackTab {
                     self.nudge_at = Some(Instant::now());
                     self.last_edit = Instant::now();
                 }
-                Err(error) => self.status = error,
+                Err(error) => self.fail(error),
             }
         }
     }
@@ -1752,14 +1996,26 @@ impl TrackTab {
                 self.saved_at = Some(Instant::now());
                 self.status = "layout.json saved".into();
             }
-            Err(error) => self.status = error.to_string(),
+            Err(error) => self.fail(error.to_string()),
+        }
+    }
+
+    /// [`Self::edited`], saying `done` when it worked.
+    fn edited_as(&mut self, result: Result<(), String>, done: impl Into<String>) {
+        let ok = result.is_ok();
+        self.edited(result);
+        if ok {
+            self.status = done.into();
         }
     }
 
     fn edited(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => self.last_edit = Instant::now(),
-            Err(error) => self.status = error,
+            Err(error) => {
+                self.offer_if_needed(&error);
+                self.fail(error);
+            }
         }
     }
 
@@ -1769,13 +2025,13 @@ impl TrackTab {
         if let Some(profile) = self.patched_profile.take()
             && let Err(error) = crate::direct::set_patch(&profile, None)
         {
-            self.status = format!("the Time Attack patch: {error}");
+            self.fail(format!("the Time Attack patch: {error}"));
         }
     }
 
     fn build_and_test(&mut self) {
         if let Err(error) = self.workspace.save_layout(&self.doc.layout) {
-            self.status = format!("saving layout.json: {error}");
+            self.fail(format!("saving layout.json: {error}"));
             return;
         }
         self.doc.dirty = false;
@@ -1783,7 +2039,7 @@ impl TrackTab {
         let slot = match CourseSlot::new(u16::from(slot_num)) {
             Ok(slot) => slot,
             Err(error) => {
-                self.status = error.to_string();
+                self.fail(error.to_string());
                 return;
             }
         };
@@ -1798,18 +2054,19 @@ impl TrackTab {
             crate::direct::TestEntry::Direct => Some(crate::direct::Race::TimeAttack),
             crate::direct::TestEntry::Menus => None,
         };
-        let patch = race.map(|race| crate::direct::Start { stage: slot_num, machine: crate::direct::MACHINE, race });
+        let patch = race.map(|race| crate::direct::Start { stage: slot_num, machine: crate::direct::MACHINE, race, laps: if layout.is_one_way() { 1 } else { 3 } });
 
         match self.test_target {
             crate::dolphin::TestTarget::Pc => {
                 let game = match crate::dolphin::pc_game(self.paths.pc_game.as_deref()) {
                     Ok(game) => game,
                     Err(error) => {
-                        self.status = error;
+                        self.fail(error);
                         self.wants_paths = true;
                         return;
                     }
                 };
+                let muted = self.muted;
                 let previous = self.session.take();
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
@@ -1832,7 +2089,7 @@ impl TrackTab {
                         |mut session: Session| session.stop(),
                         |built: &gx_project::BuiltPcTrack| {
                             let log = root.join("builds").join(format!("{:02}-{stamp}-pc.log", slot.get()));
-                            Session::start_pc(&game, &built.mods_dir, patch, &log)
+                            Session::start_pc(&game, &built.mods_dir, patch, muted, &log)
                         },
                     )
                     .map(|(built, session)| (BuildArtifact::Pc(built), session, rev, slot_num));
@@ -1842,10 +2099,10 @@ impl TrackTab {
                 self.status = "Building for FZGX-Native…".into();
             }
             crate::dolphin::TestTarget::Dolphin => {
-                let config = match LaunchConfig::new(&self.paths, &self.controls) {
+                let config = match LaunchConfig::new(&self.paths, &self.controls, self.muted) {
                     Ok(config) => config,
                     Err(error) => {
-                        self.status = error;
+                        self.fail(error);
                         self.wants_paths = true;
                         return;
                     }
@@ -1853,7 +2110,7 @@ impl TrackTab {
                 // Straight in: the game patch goes into the test profile (and comes
                 // out of it for any other start).
                 if let Err(error) = crate::direct::set_patch(&config.profile, patch) {
-                    self.status = format!("the Time Attack patch: {error}");
+                    self.fail(format!("the Time Attack patch: {error}"));
                     return;
                 }
                 self.patched_profile = patch.map(|_| config.profile.clone());
@@ -1905,21 +2162,14 @@ impl TrackTab {
                 self.import_external_files(&paths);
                 ctx.request_repaint();
             }
-            Ok(Some(TrackDialogResult::ExportMapSet(path))) => {
-                self.start_map_set_build(path);
+            Ok(Some(TrackDialogResult::Export(path))) => {
+                self.start_export(path);
                 ctx.request_repaint();
             }
-            Ok(Some(TrackDialogResult::SkyboxPng(Err(error)) | TrackDialogResult::BackdropGlb(Err(error)))) => self.status = error,
-            Ok(Some(TrackDialogResult::SkyboxPng(Ok(rel)))) => {
+            Ok(Some(TrackDialogResult::SkyLayer(Err(error)))) => self.fail(error),
+            Ok(Some(TrackDialogResult::SkyLayer(Ok(layer)))) => {
                 let mut atmo = self.doc.layout.atmosphere.clone();
-                atmo.custom_skybox = Some(rel);
-                let res = self.doc.set_atmosphere(atmo);
-                self.edited(res);
-                ctx.request_repaint();
-            }
-            Ok(Some(TrackDialogResult::BackdropGlb(Ok(rel)))) => {
-                let mut atmo = self.doc.layout.atmosphere.clone();
-                atmo.custom_backdrop = Some(rel);
+                atmosphere_ui::add_layer(&mut atmo, self.sky_slot(), layer);
                 let res = self.doc.set_atmosphere(atmo);
                 self.edited(res);
                 ctx.request_repaint();
@@ -1933,15 +2183,30 @@ impl TrackTab {
         }
     }
 
+    /// One frame of the editor. What is changed while the pointer is down,
+    /// whichever field or handle does it, is one undo step.
     pub fn ui(&mut self, ctx: &egui::Context) {
+        let (down, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+        if down || released {
+            self.doc.hold();
+        }
+        self.show(ctx);
+        if !down {
+            self.doc.release();
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.guides_changed) {
             self.guides.set(ctx);
         } else {
             self.guides = guides::Guides::get(ctx);
         }
+        self.view3d.remember(ctx);
         self.prefs_capture(ctx);
         self.handle_os_dropped_files(ctx);
         self.poll_file_dialog(ctx);
+        self.poll_course_look(ctx);
         self.poll_workers(ctx);
         self.prune_objects();
         self.load_meshes(ctx);
@@ -1949,19 +2214,19 @@ impl TrackTab {
         self.view3d.keys.track(ctx);
         self.nudge_keys(ctx, over_view);
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.eyedropper || self.stamp.is_some() || self.paint_brush.is_some() || self.array_dialog.is_some() {
-                self.eyedropper = false;
-                self.stamp = None;
-                self.paint_brush = None;
+            if self.view3d.flying {
+                self.toggle_fly();
+                // (A drawing or a selection keeps this Esc from being its own.)
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            } else if self.eyedropper || self.stamp.is_some() || self.paint_brush.is_some() || self.placing.is_some() || self.array_dialog.is_some() {
+                self.put_tools_away();
                 self.array_dialog = None;
-                self.status = "Brush exited".into();
+                self.status = "Put away".into();
             } else if self.view3d.quick_add_at.is_some() || self.view3d.guides_menu_at.is_some() {
                 self.view3d.quick_add_at = None;
                 self.view3d.guides_menu_at = None;
-            } else {
-                self.objects.clear();
-                self.whole_road = None;
-                self.group = None;
+            } else if self.draw.is_none() && self.road_draw.is_none() && self.view3d.play.is_none() && self.view3d.sim.is_none() {
+                self.select_nothing();
             }
         }
         self.tick_play(ctx);
@@ -1984,22 +2249,16 @@ impl TrackTab {
             )
             .show(ctx, |ui| self.toolbar(ui));
         if self.studio_open {
-            if !ctx.wants_keyboard_input() {
-                let fkeys = [egui::Key::F1, egui::Key::F2, egui::Key::F3, egui::Key::F4];
-                if let Some(k) = fkeys.iter().position(|&key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.any())) {
-                    self.studio_open = false;
-                    self.set_mode(commands::Mode::ALL[k]);
-                } else if ctx.input(|i| i.key_pressed(egui::Key::F6) && !i.modifiers.any()) {
-                    self.studio_open = false;
-                }
-            }
-            if self.studio_open {
-                self.show_studio_view(ctx);
-                self.pack_export_window(ctx);
-                self.help_window(ctx);
-                self.prefs_window(ctx);
-                return;
-            }
+            self.show_studio(ctx);
+            self.central_view(ctx);
+            self.goals_window(ctx);
+            self.pack_export_window(ctx);
+            self.help_window(ctx);
+            self.prefs_window(ctx);
+            self.keep_views();
+            self.mode_input(ctx);
+            self.command_bar(ctx);
+            return;
         }
         // Responsive side-panel bounds: allow collapsing close to the edge (~112px),
         // with per-mode default widths tailored to what each bar actually edits.
@@ -2012,7 +2271,15 @@ impl TrackTab {
         let (left, right) = (layout.on(dock::Place::Left), layout.on(dock::Place::Right));
         let left_default = default_panel_width(self.mode, dock::Place::Left, &left, win_w).clamp(left_min, left_max);
         let right_default = default_panel_width(self.mode, dock::Place::Right, &right, win_w).clamp(right_min, right_max);
-        let folded = self.folded;
+        let chosen = self.folded;
+        // A small window has room for one panel beside the view: the one last
+        // opened, else Inspect's. (What was folded by hand stays as it is.)
+        let folded = if win_w < ROOM_FOR_BOTH && !left.is_empty() && !right.is_empty() && chosen == [false; 2] {
+            let open = self.open_side.unwrap_or_else(|| layout.place(SideTab::Inspect));
+            if open == dock::Place::Right { [true, false] } else { [false, true] }
+        } else {
+            chosen
+        };
         let folded_frame = egui::Frame::NONE
             .fill(bar_pal.panel)
             .stroke(egui::Stroke::new(1.0_f32, bar_pal.border))
@@ -2024,11 +2291,10 @@ impl TrackTab {
                 .frame(folded_frame)
                 .show(ctx, |ui| self.folded_panel(ui, &left, dock::Place::Left));
         } else if !left.is_empty() {
-            egui::SidePanel::left(panel_id("track_panel", self.mode))
+            egui::SidePanel::left(panel_id("left_panel", self.mode))
                 .width_range(left_min..=left_max)
                 .default_width(left_default)
                 .show(ctx, |ui| {
-                    ui.set_max_width(ui.available_width());
                     self.side_panel(ui, &left, dock::Place::Left, true);
                 });
         }
@@ -2039,15 +2305,14 @@ impl TrackTab {
                 .frame(folded_frame)
                 .show(ctx, |ui| self.folded_panel(ui, &right, dock::Place::Right));
         } else if !right.is_empty() {
-            egui::SidePanel::right(egui::Id::new(("track_panel_right", self.mode.name())))
+            egui::SidePanel::right(egui::Id::new(("right_panel", self.mode.name())))
                 .width_range(right_min..=right_max)
                 .default_width(right_default)
                 .show(ctx, |ui| {
-                    ui.set_max_width(ui.available_width());
                     self.side_panel(ui, &right, dock::Place::Right, left.is_empty());
                 });
         }
-        if self.folded != folded {
+        if self.folded != chosen {
             let folded = self.folded;
             let _ = crate::settings::set(ctx, FOLDED_SETTING, folded);
         }
@@ -2057,50 +2322,95 @@ impl TrackTab {
             if let Some(path) = &self.settings
                 && let Err(error) = crate::settings::save_key(path, "layouts", self.dock.to_json())
             {
-                self.status = format!("settings not saved: {error}");
+                self.fail(format!("settings not saved: {error}"));
             }
         }
         egui::TopBottomPanel::bottom("track_timeline").resizable(false).show(ctx, |ui| self.timeline_panel(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(crate::theme::SURFACE_BG).inner_margin(egui::Margin::ZERO))
-            .show(ctx, |ui| self.view(ui));
+        self.central_view(ctx);
         self.import_window(ctx);
+        self.goals_window(ctx);
+        self.normal_points_window(ctx);
         self.shapes_window(ctx);
         self.pack_export_window(ctx);
         self.array_dialog_window(ctx);
-        if let Some(lib) = &mut self.library {
-            lib.popout_window(ctx);
-        }
+        self.library_windows(ctx);
         self.help_window(ctx);
         self.prefs_window(ctx);
-        // A camera view saved or replaced goes into the project at once.
-        let arranged = self.filter.to_json();
-        if self.view3d.bookmarks != self.stored_views || arranged != self.stored_filter {
-            self.stored_views = self.view3d.bookmarks;
-            self.stored_filter = arranged;
-            if let Err(error) = view3d::save_views(self.workspace.root(), &self.stored_views, &self.filter) {
-                self.status = format!("editor.json not saved: {error}");
-            }
-        }
+        self.keep_views();
         self.follow_focus();
         self.mode_input(ctx);
         self.command_bar(ctx);
         self.track_asset_drag(ctx);
     }
 
-    fn timeline_open(&self, ctx: &egui::Context) -> bool {
-        crate::settings::get(ctx, TIMELINE_OPEN).unwrap_or(true)
+    /// Say in the status line that something could not be done.
+    pub(super) fn fail(&mut self, why: impl Into<String>) {
+        self.status = why.into();
+        self.failure = self.status.clone();
     }
 
-    pub fn set_timeline_open(&self, ctx: &egui::Context, open: bool) {
-        let _ = crate::settings::set(ctx, TIMELINE_OPEN, open);
+    /// Say something of the window's (a file chosen, a track opened). What
+    /// the track found while `opening` is not covered by it.
+    pub fn say(&mut self, text: &str, opening: bool) {
+        if !opening || self.status.is_empty() {
+            self.status = text.to_string();
+        }
+    }
+
+    /// Nothing is selected, and no place on a road is marked.
+    fn select_nothing(&mut self) {
+        self.on_raced_lap(|tab| tab.doc.select_effect(None));
+        self.objects.clear();
+        self.studio.picked = None;
+        (self.whole_road, self.group) = (None, None);
+        self.doc.select_point(None);
+        self.doc.select_effect(None);
+        (self.timeline.cursor, self.timeline.range, self.cursor_across) = (None, None, None);
+        (self.timeline.route_cursor, self.timeline.route_range) = (None, None);
+        self.areas.clear();
+    }
+
+    /// The 3D view, in what the panels left of the window.
+    fn central_view(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(crate::theme::palette(ctx).bg).inner_margin(egui::Margin::ZERO))
+            .show(ctx, |ui| self.view(ui));
+    }
+
+    /// Write the saved camera views and the filter when they changed.
+    fn keep_views(&mut self) {
+        // A camera view saved or replaced goes into the project at once.
+        let arranged = self.filter.to_json();
+        if self.view3d.bookmarks != self.stored_views || arranged != self.stored_filter {
+            self.stored_views = self.view3d.bookmarks;
+            self.stored_filter = arranged;
+            if let Err(error) = view3d::save_views(self.workspace.root(), &self.stored_views, &self.filter) {
+                self.fail(format!("editor.json not saved: {error}"));
+            }
+        }
+    }
+
+    fn strip_open(&self, ctx: &egui::Context) -> bool {
+        crate::settings::get(ctx, STRIP_OPEN).unwrap_or(true)
+    }
+
+    pub fn set_strip_open(&self, ctx: &egui::Context, open: bool) {
+        let _ = crate::settings::set(ctx, STRIP_OPEN, open);
+    }
+
+    /// The track is tested where the slot's map camera is the game's own, and
+    /// that one does not show it whole. (A disc image brings its own, but for
+    /// the slots that have no record of theirs.)
+    fn map_is_cut(&self) -> bool {
+        let fixed = self.test_target == crate::dolphin::TestTarget::Pc || !gx_formats::minimap::has_own_camera(self.slot.into());
+        fixed && !self.cameras.is_empty() && !self.preview.framing.contains(&self.slot)
     }
 
     /// Everything worth knowing about the track: validation findings plus
     /// the minimap framing, worst first.
     fn notices(&self) -> Vec<LayoutIssue> {
         let mut notices = self.preview.issues.clone();
-        if !self.preview.framing.contains(&self.slot) && !self.cameras.is_empty() {
+        if self.map_is_cut() {
             let fits: Vec<String> = self.preview.framing.iter().take(8).map(u8::to_string).collect();
             let advice = if fits.is_empty() {
                 "No slot's map is wide enough for it: the map will be cut off.".to_string()
@@ -2109,7 +2419,14 @@ impl TrackTab {
             };
             notices.push(LayoutIssue {
                 severity: Severity::Warning,
-                message: format!("The in-race minimap of slot {} cannot show this whole track (the map's camera is fixed per slot). {advice}", self.slot),
+                message: format!("The in-race minimap of slot {} cannot show this whole track in FZGX-Native, where each slot's map camera is fixed. {advice} A disc image is not limited: it gets a map camera made for the track.", self.slot),
+            });
+        }
+        let preview_only = self.doc.layout.preview_only();
+        if !preview_only.is_empty() {
+            notices.push(LayoutIssue {
+                severity: Severity::Info,
+                message: format!("Only the editor shows these so far, a built track does not have them: {}.", preview_only.join(", ")),
             });
         }
         if let Some(override_y) = self.doc.layout.studio.rules.min_y_override
@@ -2119,7 +2436,7 @@ impl TrackTab {
             notices.push(LayoutIssue {
                 severity: Severity::Warning,
                 message: format!(
-                    "Track dips to Y={lowest:.0}, near or below the manual fall-off death plane (Y={:.0}). Enable Auto-fit in Stage Studio (F6).",
+                    "Track dips to Y={lowest:.0}, near or below the manual fall-off death plane (Y={:.0}). Let it follow the road in the Studio (F6), Zones & rules.",
                     override_y - 900.0
                 ),
             });
@@ -2139,11 +2456,12 @@ impl TrackTab {
     /// sign (click: every notice) and Build & Test.
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let notices = self.notices();
-        let red = egui::Color32::from_rgb(230, 80, 80);
-        let yellow = egui::Color32::from_rgb(240, 190, 60);
+        let pal = crate::theme::palette(ui.ctx());
+        let red = pal.bad;
+        let yellow = pal.warn;
         ui.horizontal_centered(|ui| {
-            let badge = egui::RichText::new(self.mode.name()).strong().color(self.mode.colour());
-            ui.label(badge).on_hover_text(self.mode.about());
+            let (name, colour, about) = if self.studio_open { ("STUDIO", studio::COLOUR, studio::ABOUT) } else { (self.mode.name(), self.mode.colour(), self.mode.about()) };
+            ui.label(egui::RichText::new(name).strong().color(colour)).on_hover_text(about);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.build_buttons(ui);
                 let cautions = notices.iter().filter(|n| n.severity != Severity::Info).count();
@@ -2173,6 +2491,7 @@ impl TrackTab {
                 let lap = self.samples().and_then(|t| t.1.last().map(|s| s.distance));
                 let size = match lap {
                     Some(lap) => format!("lap {lap:.0} · {} points · {} nodes", self.doc.layout.points.len(), self.preview.markers.nodes.len()),
+                    None if self.doc.layout.roads.is_empty() => format!("{} points · lap open", self.doc.layout.points.len()),
                     None => format!("{} points · {} roads", self.doc.layout.points.len(), self.doc.layout.roads.len() + 1),
                 };
                 ui.weak(size).on_hover_text("The lap's length in world units, its control points and the game's checkpoint nodes");
@@ -2184,7 +2503,9 @@ impl TrackTab {
                         ui.separator();
                     }
                     if !self.status.is_empty() {
-                        ui.add(egui::Label::new(&self.status).truncate())
+                        let failed = self.status == self.failure;
+                        let text = egui::RichText::new(if failed { format!("⚠ {}", self.status) } else { self.status.clone() });
+                        ui.add(egui::Label::new(if failed { text.color(red) } else { text }).truncate())
                             .on_hover_text(&self.status);
                     }
                 });
@@ -2194,9 +2515,7 @@ impl TrackTab {
             return;
         }
         let mut open = true;
-        egui::Window::new("Track notices")
-            .open(&mut open)
-            .collapsible(false)
+        crate::kit::dialog(ui.ctx(), "Track notices", &mut open)
             .resizable(false)
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-10.0, -36.0))
             .default_width(460.0)
@@ -2232,6 +2551,7 @@ impl TrackTab {
 
     /// Bring module `tab` to the front of its panel (nothing while hidden).
     fn show_tab(&mut self, tab: SideTab) {
+        self.open_side = Some(self.dock.of(self.mode).place(tab));
         match self.dock.of(self.mode).place(tab) {
             dock::Place::Left => self.side = tab,
             dock::Place::Right => self.side_right = tab,
@@ -2242,6 +2562,11 @@ impl TrackTab {
     /// One side panel: the modules that sit on `side` in this mode, as tabs.
     /// A tab's right-click menu moves it across or hides it.
     fn side_panel(&mut self, ui: &mut egui::Ui, tabs: &[SideTab], side: dock::Place, with_header: bool) {
+        // (Bounded: the panel is as wide as it was dragged, whatever a module holds.)
+        crate::kit::fill(ui, "side_panel", |ui| self.side_panel_contents(ui, tabs, side, with_header));
+    }
+
+    fn side_panel_contents(&mut self, ui: &mut egui::Ui, tabs: &[SideTab], side: dock::Place, with_header: bool) {
         if with_header {
             self.panel_header(ui);
         }
@@ -2249,7 +2574,7 @@ impl TrackTab {
         // The tab last shown may have moved away: the first one here then.
         let mut tab = if tabs.contains(&shown) { shown } else { tabs[0] };
         let mut moved: Option<(SideTab, dock::Place)> = None;
-        ui.horizontal_wrapped(|ui| {
+        crate::kit::tabs(ui, |ui| {
             let (arrow, at) = if side == dock::Place::Left { ("⏴", 0) } else { ("⏵", 1) };
             if ui.small_button(arrow).on_hover_text("Fold panel").clicked() {
                 self.folded[at] = true;
@@ -2282,9 +2607,6 @@ impl TrackTab {
         match tab {
             SideTab::Assets => self.assets_tab(ui),
             SideTab::Textures => self.textures_tab(ui),
-            SideTab::Sections => {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.sections_tab(ui));
-            }
             SideTab::Inspect => {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.inspect_tab(ui));
             }
@@ -2302,41 +2624,20 @@ impl TrackTab {
         ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
         ui.vertical_centered(|ui| {
             if ui.small_button(arrow).on_hover_text("Open this panel").clicked() {
-                self.folded[at] = false;
+                (self.folded[at], self.open_side) = (false, Some(side));
             }
             for &tab in tabs {
                 let initial: String = tab.name().chars().take(1).collect();
                 if ui.small_button(initial).on_hover_text(format!("{}: {}", tab.name(), tab.about())).clicked() {
-                    self.folded[at] = false;
+                    (self.folded[at], self.open_side) = (false, Some(side));
                     if side == dock::Place::Left { self.side = tab } else { self.side_right = tab }
                     self.side_was_auto = false;
                 }
             }
             if tabs.contains(&SideTab::Assets) || tabs.contains(&SideTab::Textures) {
                 ui.separator();
-                let lib = self.library.get_or_insert_with(|| {
-                    AssetLibrary::new(self.workspace.root().to_path_buf(), self.retail_iso.clone())
-                });
-                if ui
-                    .selectable_label(lib.model_popout_open(), egui::RichText::new("M").small())
-                    .on_hover_text("Toggle floating Asset Preview window")
-                    .clicked()
-                {
-                    lib.toggle_model_popout();
-                }
-                if ui
-                    .selectable_label(lib.tex_popout_open(), egui::RichText::new("P").small())
-                    .on_hover_text("Toggle floating Texture Preview window")
-                    .clicked()
-                {
-                    lib.toggle_tex_popout();
-                }
-                if ui
-                    .selectable_label(lib.portable_dir_open(), egui::RichText::new("D").small())
-                    .on_hover_text("Toggle compact Quick Directory window")
-                    .clicked()
-                {
-                    lib.toggle_portable_dir();
+                for (letter, about, open) in self.library().window_switches() {
+                    ui.toggle_value(open, egui::RichText::new(letter).small()).on_hover_text(about);
                 }
             }
         });
@@ -2375,7 +2676,8 @@ impl TrackTab {
                 .on_hover_text(root.display().to_string());
         });
         if let Some(recovered) = self.recovery.clone() {
-            egui::Frame::new().fill(egui::Color32::from_rgb(70, 55, 20)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+            let pal = crate::theme::palette(ui.ctx());
+            egui::Frame::new().fill(pal.widget).stroke(egui::Stroke::new(1.0_f32, pal.warn)).inner_margin(6.0).corner_radius(pal.corners()).show(ui, |ui| {
                 ui.label("Unsaved changes from an earlier session were autosaved.");
                 ui.horizontal(|ui| {
                     if ui.button("Restore them").on_hover_text("One undo step; Save keeps them").clicked() {
@@ -2386,7 +2688,7 @@ impl TrackTab {
                     if ui.button("Discard").clicked() {
                         self.recovery = None;
                         if let Err(error) = self.workspace.clear_autosave() {
-                            self.status = error.to_string();
+                            self.fail(error.to_string());
                         }
                     }
                 });
@@ -2398,6 +2700,7 @@ impl TrackTab {
     /// fields; with nothing selected, the track's own settings.
     fn inspect_tab(&mut self, ui: &mut egui::Ui) {
         use commands::Focus;
+        self.first_lap_card(ui);
         self.inspector(ui);
         ui.add_space(4.0);
         ui.separator();
@@ -2407,7 +2710,8 @@ impl TrackTab {
         }
         // Texture mode: the designer, whatever is selected.
         if self.mode == commands::Mode::Texture {
-            self.designer_panel(ui);
+            self.road_look_panel(ui);
+            group(ui, "Road and barrier pictures", false, |ui| self.texture_fields(ui));
             return;
         }
         // Points selected together: what they are and what can be done to them.
@@ -2479,8 +2783,10 @@ impl TrackTab {
                     group(ui, "Ends and gaps", self.doc.layout.open, |ui| self.ends_panel(ui));
                     self.roads_group(ui);
                 }
-                group(ui, "Course", true, |ui| self.course_panel(ui));
-                ui.weak("Textures and designs: Texture mode (F4, or right-click → Texture mode).");
+                // The whole track's own settings: when nothing on it is picked.
+                if self.focus() == Focus::Nothing {
+                    group(ui, "Course", true, |ui| self.course_panel(ui));
+                }
             }
         }
     }
@@ -2527,10 +2833,12 @@ impl TrackTab {
         use crate::object_xform::{PivotMode, SnapTarget, TransformSpace};
         let ids = self.objects.clone();
         let Some((asset, position, yaw, scale, hidden)) = ids.first().and_then(|&id| object_asset(&self.doc.layout, id)) else { return };
-        ui.weak(if ids.len() > 1 { format!("{} and {} more", asset.label(), ids.len() - 1) } else { asset.label() });
+        let name = if ids.len() > 1 { format!("{} and {} more", asset.label(), ids.len() - 1) } else { asset.label() };
+        let of_course: Vec<usize> = ids.iter().filter_map(|id| if let ObjectId::Course(k) = id { Some(*k) } else { None }).collect();
+        ui.add(egui::Label::new(egui::RichText::new(&name).weak()).truncate()).on_hover_text(name);
         if self.mesh_failed(&asset) {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 170, 75),
+                crate::theme::palette(ui.ctx()).warn,
                 "⚠ Model/texture preview failed to decode — check stage textures or replace in Texture mode (F4).",
             );
         } else if let Asset::Retail { model, .. } = &asset
@@ -2538,14 +2846,14 @@ impl TrackTab {
             && hit.venue_mismatch
         {
             ui.colored_label(
-                egui::Color32::from_rgb(245, 170, 75),
+                crate::theme::palette(ui.ctx()).warn,
                 format!("⚠ Venue hook ({}) belongs to another venue — may stay static here.", hit.rule.detail),
             );
         }
         let samples = self.samples().map(|t| t.1.clone());
 
         // Transform space toggle: World vs Road-Relative (S/T/H)
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Space");
             ui.selectable_value(&mut self.object_space, TransformSpace::World, "World")
                 .on_hover_text("World X/Y/Z axes");
@@ -2559,7 +2867,7 @@ impl TrackTab {
             match self.object_space {
                 TransformSpace::World => {
                     ui.label("Position").on_hover_text("Of the first selected object; the others move with it");
-                    ui.horizontal(|ui| {
+                    crate::kit::cell(ui, |ui| {
                         let mut moved = false;
                         for (axis, name) in ["x ", "y ", "z "].into_iter().enumerate() {
                             moved |= crate::fields::resettable(ui, &mut at[axis], |v| egui::DragValue::new(v).speed(2.0).prefix(name)).changed();
@@ -2596,7 +2904,7 @@ impl TrackTab {
                     {
                         let (mut s, mut t, mut h, mut rel_yaw) = (rc.s, rc.t, rc.h, rc.rel_yaw);
                         ui.label("Along / Across").on_hover_text("Along-track distance S and lateral offset T (+ right)");
-                        ui.horizontal(|ui| {
+                        crate::kit::cell(ui, |ui| {
                             let sc = ui.add(egui::DragValue::new(&mut s).speed(4.0).prefix("S ")).changed();
                             let tc = ui.add(egui::DragValue::new(&mut t).speed(1.0).prefix("T ")).changed();
                             if (sc || tc)
@@ -2612,7 +2920,7 @@ impl TrackTab {
                         });
                         ui.end_row();
                         ui.label("Height / Yaw").on_hover_text("Height H above road surface and yaw relative to road heading");
-                        ui.horizontal(|ui| {
+                        crate::kit::cell(ui, |ui| {
                             let hc = ui.add(egui::DragValue::new(&mut h).speed(1.0).prefix("H ")).changed();
                             let yc = ui.add(egui::DragValue::new(&mut rel_yaw).speed(1.0).suffix("°")).changed();
                             if (hc || yc)
@@ -2634,6 +2942,23 @@ impl TrackTab {
                     }
                 }
             }
+            ui.label("Nudge").on_hover_text("Turn it a little, as you see it now: 1° a click, 15° with Shift");
+            crate::kit::cell(ui, |ui| {
+                for (words, id, what) in [
+                    ("↺", "object.turn_left", "Turn left ( [ )"),
+                    ("↻", "object.turn_right", "Turn right ( ] )"),
+                    ("↑", "object.tip_away", "Tip away from you (Alt+↑)"),
+                    ("↓", "object.tip_toward", "Tip toward you (Alt+↓)"),
+                    ("←", "object.lean_left", "Lean left (Alt+←)"),
+                    ("→", "object.lean_right", "Lean right (Alt+→)"),
+                ] {
+                    if ui.button(words).on_hover_text(format!("{what}: 1°, with Shift 15°")).clicked() {
+                        let degrees = if ui.input(|i| i.modifiers.shift) { 15.0 } else { 1.0 };
+                        done = Some(self.turn_nudge(id, degrees));
+                    }
+                }
+            });
+            ui.end_row();
             ui.label("Size").on_hover_text("1 is the model's own size");
             if crate::fields::resettable(ui, &mut size, |v| egui::DragValue::new(v).speed(0.01).range(0.01..=1000.0).prefix("×")).changed() {
                 done = Some(self.doc.edit_objects(&ids, |_, _, scale| *scale = size));
@@ -2641,7 +2966,7 @@ impl TrackTab {
             ui.end_row();
             let mut sxyz = ids.first().map_or([size; 3], |&id| crate::objects::object_scale_xyz(&self.doc.layout, id));
             ui.label("Scale XYZ").on_hover_text("Non-uniform per-axis scale (X, Y, Z) for stretched barriers or arches");
-            ui.horizontal(|ui| {
+            crate::kit::cell(ui, |ui| {
                 let mut changed = false;
                 for (axis, prefix) in ["x ", "y ", "z "].into_iter().enumerate() {
                     changed |= ui.add(egui::DragValue::new(&mut sxyz[axis]).speed(0.02).range(0.01..=1000.0).prefix(prefix)).changed();
@@ -2700,7 +3025,7 @@ impl TrackTab {
 
         // Multi-object pivot & distribution
         if ids.len() > 1 {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Pivot:");
                 ui.selectable_value(&mut self.object_pivot, PivotMode::SharedCenter, "Shared")
                     .on_hover_text("Rotate/scale around the group's shared center");
@@ -2725,9 +3050,14 @@ impl TrackTab {
             }
         }
 
-        if ids.iter().any(|id| matches!(id, ObjectId::Retail(_))) {
+        if of_course.iter().any(|&k| self.doc.layout.course_object_changed(k))
+            && ui.button("Put back").on_hover_text("As the course has it: its place, turn and size, and shown").clicked()
+        {
+            done = Some(self.doc.put_back_objects(&ids));
+        }
+        if ids.iter().any(|id| matches!(id, ObjectId::Retail(_) | ObjectId::Course(_))) {
             let mut out = hidden;
-            if ui.checkbox(&mut out, "Left out of builds").on_hover_text("A hidden model stays in the track but is not in the race").changed() {
+            if ui.check(&mut out, "Left out of builds").on_hover_text("A hidden model stays in the track but is not in the race").changed() {
                 done = Some(self.doc.set_objects_hidden(&ids, out));
             }
         }
@@ -2752,7 +3082,7 @@ impl TrackTab {
             ui.horizontal(|ui| {
                 let mut own = road.width.is_some();
                 let mut width = road.width.unwrap_or(self.doc.layout.width);
-                let toggled = ui.checkbox(&mut own, "").changed();
+                let toggled = ui.check(&mut own, "").changed();
                 let changed = ui.add_enabled(own, egui::DragValue::new(&mut width).speed(1.0).range(20.0..=1000.0).suffix(" u")).changed();
                 if toggled || changed {
                     done = Some(self.doc.set_road_width(r, own.then_some(width)));
@@ -2761,15 +3091,30 @@ impl TrackTab {
             ui.end_row();
         });
         let mut hidden = road.hidden;
-        if ui.checkbox(&mut hidden, "Left out of builds").on_hover_text("A hidden road stays in the track but is not raced").changed() {
+        if ui.check(&mut hidden, "Left out of builds").on_hover_text("A hidden road stays in the track but is not raced").changed() {
             done = Some(self.doc.set_road_hidden(r, hidden));
+        }
+        let mut ground = road.ground;
+        if ui.check(&mut ground, "Solid ground").on_hover_text(field_help("ground")).changed() {
+            done = Some(self.doc.set_road_ground(r, ground));
+        }
+        if road.ground {
+            let mut moves = road.motion.is_some();
+            let mut motion = road.motion.unwrap_or_default();
+            let mut changed = ui.check(&mut moves, "It moves").on_hover_text(field_help("motion")).changed();
+            if moves {
+                changed |= studio::motion_fields(ui, &mut motion);
+            }
+            if changed {
+                done = Some(self.doc.set_road_motion(r, moves.then_some(motion)));
+            }
         }
         if let Some(done) = done {
             self.edited(done);
         }
     }
 
-    /// Build & Test with its runner choice, Build Map Set button, and Stop
+    /// Build & Test with its runner choice, the Export button, and Stop
     /// (laid out from the right end of the status bar).
     fn build_buttons(&mut self, ui: &mut egui::Ui) {
         let busy = self.build_rx.is_some();
@@ -2778,7 +3123,7 @@ impl TrackTab {
         } else {
             format!("▶ Build & Test ({})", self.test_target.short_label())
         };
-        let build = egui::Button::new(egui::RichText::new(label).strong()).fill(egui::Color32::from_rgb(40, 90, 60));
+        let build = egui::Button::new(egui::RichText::new(label).strong()).fill(crate::theme::palette(ui.ctx()).go);
         // Why it cannot build (the first red problem), else what it does.
         let problem = self.preview.issues.iter().find(|i| i.severity == Severity::Error).map(|i| i.message.clone());
         let default_hint = match self.test_target {
@@ -2789,7 +3134,7 @@ impl TrackTab {
         if ui.add_enabled(!self.has_errors() && !busy, build).on_hover_text(hint.clone()).on_disabled_hover_text(hint).clicked() {
             self.build_and_test();
         }
-        if ui.button("📦 Build…").on_hover_text("Create a PC map set or GameCube map set (Ctrl+Shift+B)").clicked() {
+        if ui.button("📦 Export…").on_hover_text("The finished track to share or to play: a course pack, a folder for FZGX-Native, or a disc image (Ctrl+Shift+B)").clicked() {
             self.open_pack_export();
         }
         ui.menu_button("🎮", |ui| self.controls_menu(ui)).response.on_hover_text(format!(
@@ -2840,6 +3185,7 @@ impl TrackTab {
             if let Some(rivals) = crate::settings::get::<u8>(ctx, RIVALS_SETTING) {
                 self.rivals = rivals.clamp(1, 29);
             }
+            self.muted = crate::settings::get(ctx, crate::dolphin::MUTED_SETTING).unwrap_or(false);
         }
     }
 
@@ -2853,7 +3199,7 @@ impl TrackTab {
                 TestTarget::Pc => "The native PC game: ready in about a second, and with more memory for textures than the console",
                 TestTarget::Dolphin => "A whole GameCube disc image (1.4 GB) with your track in its slot, started in the Dolphin emulator",
             };
-            ui.radio_value(&mut self.test_target, choice, choice.label()).on_hover_text(hint);
+            ui.pick_value(&mut self.test_target, choice, choice.label()).on_hover_text(hint);
         }
         if self.test_target != target_before {
             let setting = self.test_target.to_setting().to_string();
@@ -2870,7 +3216,7 @@ impl TrackTab {
         ui.weak("Build & Test opens the course in");
         let entry = self.test_entry;
         for choice in crate::direct::TestEntry::ALL {
-            ui.radio_value(&mut self.test_entry, choice, choice.label()).on_hover_text(choice.about());
+            ui.pick_value(&mut self.test_entry, choice, choice.label()).on_hover_text(choice.about());
         }
         if self.test_entry != entry {
             let setting = self.test_entry.to_setting().to_string();
@@ -2887,14 +3233,17 @@ impl TrackTab {
                 let _ = crate::settings::set(ui.ctx(), RIVALS_SETTING, rivals);
             }
         }
+        if ui.check(&mut self.muted, "Muted").on_hover_text("Start the game without sound, from the next Build & Test. The game's own volume settings stay as they are").changed() {
+            let _ = crate::settings::set(ui.ctx(), crate::dolphin::MUTED_SETTING, self.muted);
+        }
         ui.separator();
         let before = self.controls.clone();
         ui.weak("Test controls (from the next Build & Test)");
         let keys: String = KEYBOARD_KEYS.iter().map(|(key, pad)| format!("{key}: {pad}\n")).collect();
-        ui.radio_value(&mut self.controls, Controls::Keyboard, "Keyboard")
+        ui.pick_value(&mut self.controls, Controls::Keyboard, "Keyboard")
             .on_hover_text(format!("Dolphin settings of their own with controller 1 on the keyboard; made once, then yours to remap in Dolphin\n\n{}", keys.trim_end()));
-        ui.radio_value(&mut self.controls, Controls::Adapter, "As set up in Dolphin").on_hover_text("The Dolphin user folder of File → Paths…, with the controller set up there");
-        if ui.radio(matches!(self.controls, Controls::Custom(_)), "Custom profile…").clicked() && !matches!(self.controls, Controls::Custom(_)) {
+        ui.pick_value(&mut self.controls, Controls::Adapter, "As set up in Dolphin").on_hover_text("The Dolphin user folder of File → Paths…, with the controller set up there");
+        if ui.pick(matches!(self.controls, Controls::Custom(_)), "Custom profile…").clicked() && !matches!(self.controls, Controls::Custom(_)) {
             self.controls = Controls::Custom(PathBuf::new());
         }
         if let Controls::Custom(path) = &mut self.controls {
@@ -2932,7 +3281,7 @@ impl TrackTab {
         fields(ui, "course_fields", |ui| {
             ui.label("Slot").on_hover_text("The retail course this track replaces");
             let mut slot = self.slot;
-            egui::ComboBox::from_id_salt("slot").selected_text(slot_label(slot)).width(126.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("slot").selected_text(slot_label(slot)).width(ui.available_width().clamp(80.0, 260.0)).truncate().show_ui(ui, |ui| {
                 for &id in gx_track::RETAIL_COURSE_SLOTS {
                     let mut text = slot_label(id);
                     if self.preview.framing.contains(&id) {
@@ -2948,10 +3297,10 @@ impl TrackTab {
                 self.slot = slot;
                 self.requested = u64::MAX;
             }
-            if !self.preview.framing.contains(&self.slot)
+            if self.map_is_cut()
                 && let Some((_, cam)) = self.cameras.iter().find(|(s, _)| *s == self.slot).copied()
                 && ui
-                    .small_button("📐 Fit to Minimap")
+                    .small_button("Fit to minimap")
                     .on_hover_text("Center and scale the track so this slot's fixed HUD minimap frames 100% of it")
                     .clicked()
                 {
@@ -2959,6 +3308,32 @@ impl TrackTab {
                     self.edited(res);
                 }
             ui.end_row();
+            if self.doc.layout.is_course_road() {
+                let course = self.doc.layout.course.as_ref().map_or(0, |c| c.stage);
+                ui.label("Made from");
+                ui.label(crate::new_track::title(course)).on_hover_text("The road and everything round it are the game's own until you change them. Select a point to move, bank or widen the road there.");
+                ui.end_row();
+                if self.course.reading() {
+                    ui.label("");
+                    ui.weak("Reading its models…");
+                    ui.end_row();
+                } else if let Some(problem) = &self.course.problem {
+                    ui.label("");
+                    ui.add(egui::Label::new(format!("⚠ {problem}")).wrap());
+                    ui.end_row();
+                }
+                ui.label("Road");
+                if ui.button("Normal points…").on_hover_text("Make it a road that anything can be added to: pads, branches, shapes, textures. The course's own road stays wherever you change nothing.").clicked() {
+                    let _ = self.offer_normal_points(None);
+                }
+                ui.end_row();
+                return;
+            }
+            if self.doc.layout.course.as_ref().is_some_and(|c| c.converted.is_some()) {
+                ui.label("Original road");
+                ui.label(format!("{} of the lap", percent(self.preview.own.share))).on_hover_text("The game's own road stays wherever you have not changed it. Only the stretch round a change is new road, joined to it at both ends. Undo a change, or put things back as they were, and the original is there again.");
+                ui.end_row();
+            }
             ui.label("Road width");
             let mut width = self.doc.layout.width;
             if crate::fields::resettable(ui, &mut width, |v| egui::DragValue::new(v).speed(1.0).suffix(" u")).changed() {
@@ -2973,11 +3348,13 @@ impl TrackTab {
                 self.edited(result);
             }
             ui.end_row();
-            ui.label("Curve").on_hover_text("How the road passes through the points: cubic is smoother, Catmull-Rom follows older builds");
+            ui.label("Curve").on_hover_text("How the road passes through the points: Cubic is smoother, Catmull(-Rom) follows older builds");
             let mut spline = self.doc.layout.spline;
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut spline, SplineKind::Cubic, "cubic");
-                ui.selectable_value(&mut spline, SplineKind::CatmullRom, "Catmull-Rom");
+            crate::kit::cell(ui, |ui| {
+                ui.selectable_value(&mut spline, SplineKind::Cubic, "Cubic");
+                ui.add_enabled_ui(!self.doc.layout.fine, |ui| {
+                    ui.selectable_value(&mut spline, SplineKind::CatmullRom, "Catmull").on_disabled_hover_text("This road follows an in-game course's: its points are fitted for the cubic curve");
+                });
             });
             if spline != self.doc.layout.spline {
                 let result = self.doc.set_spline(spline);
@@ -2986,212 +3363,14 @@ impl TrackTab {
             ui.end_row();
         });
         ui.add_space(6.0);
-        self.atmosphere_panel(ui);
+        self.sky_summary(ui);
     }
 
-    fn atmosphere_panel(&mut self, ui: &mut egui::Ui) {
-        use gx_track::atmosphere::{Venue, VENUES};
-        let mut atmo = self.doc.layout.atmosphere.clone();
-        let resolved = atmo.resolve(self.slot);
-        let mut changed = false;
-        let mut live = false;
-
-        egui::CollapsingHeader::new(format!("Venue & Skybox — {}", resolved.venue.label()))
-            .id_salt("venue_atmosphere")
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.view3d.show_skybox, "3D sky & fog preview")
-                        .on_hover_text("Render the selected venue's sky dome and distance fog live in the 3D viewport");
-                    if ui.small_button("🎬 Studio →").on_hover_text("Open full World, Weather, Fog Curves & Lighting in Stage Studio").clicked() {
-                        self.studio_section = studio_view::StudioSection::WorldAtmosphere;
-                        self.studio_open = true;
-                    }
-                    if !atmo.is_default() && ui.small_button("Reset").on_hover_text("Reset venue, fog, and lighting to slot default").clicked() {
-                        atmo = Default::default();
-                        changed = true;
-                    }
-                });
-                ui.add_space(4.0);
-                // Visual Venue Swatch Grid (Slot Default + 11 retail venues).
-                ui.horizontal_wrapped(|ui| {
-                    let is_default = atmo.venue == Venue::SlotDefault;
-                    if ui.selectable_label(is_default, "Slot Default").clicked() && !is_default {
-                        atmo.venue = Venue::SlotDefault;
-                        changed = true;
-                    }
-                    let pal = crate::theme::palette(ui.ctx());
-                    let editorial = crate::theme::current(ui.ctx()) == crate::theme::AppTheme::EditorialBlack;
-                    let radius = egui::CornerRadius::same(pal.radius);
-                    for venue in VENUES {
-                        let preset = venue.preset();
-                        let selected = atmo.venue == venue;
-                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(104.0, 22.0), egui::Sense::click());
-                        let p = ui.painter();
-                        let bg = if resp.hovered() && editorial {
-                            pal.text
-                        } else if selected {
-                            pal.accent_fill
-                        } else if resp.hovered() {
-                            pal.widget_hover
-                        } else {
-                            pal.widget
-                        };
-                        let border_col = if selected { pal.accent } else if editorial { pal.text } else { pal.border };
-                        let text_col = if resp.hovered() && editorial {
-                            egui::Color32::BLACK
-                        } else if selected {
-                            egui::Color32::WHITE
-                        } else {
-                            pal.text
-                        };
-                        p.rect_filled(rect, radius, bg);
-                        p.rect_stroke(rect, radius, egui::Stroke::new(1.0_f32, border_col), egui::StrokeKind::Inside);
-                        // Mini two-tone sky/horizon swatch
-                        let sw = egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::vec2(14.0, 14.0));
-                        let top = egui::Rect::from_min_max(sw.min, egui::pos2(sw.max.x, sw.center().y));
-                        let bot = egui::Rect::from_min_max(egui::pos2(sw.min.x, sw.center().y), sw.max);
-                        let z = preset.sky_zenith;
-                        let h = preset.sky_horizon;
-                        p.rect_filled(top, 0.0, egui::Color32::from_rgb(z[0], z[1], z[2]));
-                        p.rect_filled(bot, 0.0, egui::Color32::from_rgb(h[0], h[1], h[2]));
-                        p.text(
-                            egui::pos2(sw.max.x + 5.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            preset.label,
-                            egui::TextStyle::Small.resolve(ui.style()),
-                            text_col,
-                        );
-                        if resp.on_hover_text(format!("{} ({}.gma/tpl)", preset.label, preset.bg_archive)).clicked() && !selected {
-                            atmo.venue = venue;
-                            changed = true;
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                // Fog controls
-                fields(ui, "atmo_fog_fields", |ui| {
-                    ui.label("Distance fog");
-                    ui.horizontal(|ui| {
-                        if ui.checkbox(&mut atmo.fog_enabled, "Enabled").changed() {
-                            changed = true;
-                        }
-                        let mut color = resolved.fog_color;
-                        if ui.color_edit_button_srgb(&mut color).changed() {
-                            atmo.fog_color = Some(color);
-                            live = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    if atmo.fog_enabled {
-                        ui.label("Fog range");
-                        ui.horizontal(|ui| {
-                            let mut start = resolved.fog_start;
-                            let mut end = resolved.fog_end;
-                            if ui.add(egui::DragValue::new(&mut start).speed(25.0).range(0.0..=50_000.0).prefix("near ")).changed() {
-                                atmo.fog_start = Some(start);
-                                live = true;
-                            }
-                            if ui.add(egui::DragValue::new(&mut end).speed(50.0).range(100.0..=100_000.0).prefix("far ")).changed() {
-                                atmo.fog_end = Some(end);
-                                live = true;
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Fog curve");
-                        let mut ftype = resolved.fog_type;
-                        ui.horizontal(|ui| {
-                            for (val, name) in [(2u8, "Linear"), (4, "Exp"), (5, "Exp²")] {
-                                if ui.selectable_label(ftype == val, name).clicked() && ftype != val {
-                                    ftype = val;
-                                    atmo.fog_type = Some(val);
-                                    changed = true;
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    }
-
-                    ui.label("Ambient tint");
-                    ui.horizontal(|ui| {
-                        let mut tint = resolved.ambient_tint;
-                        if ui.color_edit_button_srgb(&mut tint).changed() {
-                            atmo.ambient_tint = Some(tint);
-                            live = true;
-                        }
-                        if atmo.ambient_tint.is_some() && ui.small_button("×").on_hover_text("Use venue default ambient").clicked() {
-                            atmo.ambient_tint = None;
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Skybox PNG").on_hover_text("Optional custom equirectangular panoramic PNG skybox (relative to track folder)");
-                    ui.horizontal(|ui| {
-                        let mut path = atmo.custom_skybox.clone().unwrap_or_default();
-                        let resp = ui.add(egui::TextEdit::singleline(&mut path).desired_width(88.0).hint_text("sky.png"));
-                        if resp.changed() {
-                            atmo.custom_skybox = (!path.trim().is_empty()).then_some(path);
-                            changed = true;
-                        }
-                        if ui.small_button("…").on_hover_text("Pick panoramic PNG").clicked() && self.file_dialog_rx.is_none() {
-                            let (tx, rx) = channel();
-                            let root = self.workspace.root().to_path_buf();
-                            std::thread::spawn(move || {
-                                let picked = rfd::FileDialog::new().set_title("Choose Panoramic Skybox PNG").add_filter("PNG images", &["png"]).pick_file();
-                                let res = picked.map(|p| TrackDialogResult::SkyboxPng(crate::places::copy_in(&root, &p)));
-                                let _ = tx.send(res);
-                            });
-                            self.file_dialog_rx = Some(rx);
-                        }
-                        if atmo.custom_skybox.is_some() && ui.small_button("×").clicked() {
-                            atmo.custom_skybox = None;
-                            changed = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Backdrop GLB").on_hover_text("Optional custom distant skyline .glb model (centered around track)");
-                    ui.horizontal(|ui| {
-                        let mut path = atmo.custom_backdrop.clone().unwrap_or_default();
-                        let resp = ui.add(egui::TextEdit::singleline(&mut path).desired_width(74.0).hint_text("sky.glb"));
-                        if resp.changed() {
-                            atmo.custom_backdrop = (!path.trim().is_empty()).then_some(path);
-                            changed = true;
-                        }
-                        if ui.small_button("…").on_hover_text("Pick skyline .glb").clicked() && self.file_dialog_rx.is_none() {
-                            let (tx, rx) = channel();
-                            let root = self.workspace.root().to_path_buf();
-                            std::thread::spawn(move || {
-                                let picked = rfd::FileDialog::new().set_title("Choose Backdrop .glb").add_filter("glTF Binary", &["glb"]).pick_file();
-                                let res = picked.map(|p| TrackDialogResult::BackdropGlb(crate::places::copy_in(&root, &p)));
-                                let _ = tx.send(res);
-                            });
-                            self.file_dialog_rx = Some(rx);
-                        }
-                        if atmo.custom_backdrop.is_some() {
-                            if ui.add(egui::DragValue::new(&mut atmo.backdrop_scale).speed(0.1).range(0.05..=50.0).prefix("×")).changed() {
-                                live = true;
-                            }
-                            if ui.small_button("×").clicked() {
-                                atmo.custom_backdrop = None;
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                });
-            });
-
-        if changed {
-            let res = self.doc.set_atmosphere(atmo);
-            self.edited(res);
-        } else if live {
-            let res = self.doc.set_atmosphere_live(atmo);
-            self.edited(res);
+    /// A pad or strip does not go onto an in-game course's own road: offer
+    /// one that takes it.
+    fn say_if_refused(&mut self) {
+        if self.doc.layout.is_course_road() {
+            let _ = self.offer_normal_points(None);
         }
     }
 
@@ -3207,10 +3386,21 @@ impl TrackTab {
         }
         let (mut x, mut y, mut z, mut bank) = (p.x, p.y, p.z, p.bank);
         let mut changed = false;
+        // (A course's start line stays altogether, and its road may have
+        // rolled over more often than a drawn one can.)
+        let width = self.doc.layout.course.as_ref().and_then(|c| c.road.as_ref()).and_then(|road| road.widths.get(index).copied());
+        if width.is_some() && index == start {
+            ui.disable();
+        }
         fields(ui, "point_fields", |ui| {
             ui.label("Position");
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(index != start, |ui| {
+                if index == start {
+                    ui.add_enabled(false, egui::DragValue::new(&mut 0.0_f32).prefix("x "));
+                    ui.add_enabled(false, egui::DragValue::new(&mut 0.0_f32).prefix("z "));
+                    return;
+                }
+                ui.scope(|ui| {
                     changed |= crate::fields::resettable(ui, &mut x, |v| egui::DragValue::new(v).prefix("x ")).changed();
                     changed |= crate::fields::resettable(ui, &mut z, |v| egui::DragValue::new(v).prefix("z ")).changed();
                 });
@@ -3220,12 +3410,34 @@ impl TrackTab {
             changed |= crate::fields::resettable(ui, &mut y, |v| egui::DragValue::new(v).prefix("y ")).changed();
             ui.end_row();
             ui.label("Bank").on_hover_text("Roll of the road here: + tips the right edge down; ±180° is upside down");
-            let max = gx_track::layout::MAX_BANK;
+            let max = gx_track::layout::MAX_BANK.max(p.bank.abs());
             if crate::fields::resettable(ui, &mut bank, |v| egui::DragValue::new(v).suffix("°").range(-max..=max)).changed() {
                 let result = self.doc.set_bank(index, bank);
                 self.edited(result);
             }
             ui.end_row();
+            if let Some(mut width) = width {
+                ui.label("Width").on_hover_text("How wide the road is here");
+                if crate::fields::resettable(ui, &mut width, |v| egui::DragValue::new(v).suffix(" u").range(0.1..=1000.0)).changed() {
+                    let result = self.doc.set_course_width(index, width);
+                    self.edited(result);
+                }
+                ui.end_row();
+            } else {
+                ui.label("Width").on_hover_text("How wide the road is here. The road goes evenly from one point's width to the next");
+                ui.horizontal(|ui| {
+                    let mut width = p.width.unwrap_or(self.doc.layout.width);
+                    if crate::fields::resettable(ui, &mut width, |v| egui::DragValue::new(v).suffix(" u").range(10.0..=1000.0)).changed() {
+                        let result = self.doc.set_point_width(index, Some(width));
+                        self.edited(result);
+                    }
+                    if p.width.is_some() && ui.small_button("as the road").on_hover_text(format!("Back to the whole road's {:.0} u", self.doc.layout.width)).clicked() {
+                        let result = self.doc.set_point_width(index, None);
+                        self.edited(result);
+                    }
+                });
+                ui.end_row();
+            }
         });
         if changed {
             let result = self.doc.set_point(index, [x, y, z]);
@@ -3237,16 +3449,6 @@ impl TrackTab {
                     let result = self.doc.set_bank(index, value);
                     self.edited(result);
                 }
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Add node after").on_hover_text("A new node halfway to the next one, on the road as it is: the road keeps its shape").clicked() {
-                let result = self.add_node(RoadId::Lap, index);
-                self.edited(result);
-            }
-            if ui.add_enabled(index != start, egui::Button::new("Delete")).clicked() {
-                let result = self.doc.delete(index);
-                self.edited(result);
             }
         });
     }
@@ -3277,43 +3479,44 @@ impl TrackTab {
     fn sections_panel(&mut self, ui: &mut egui::Ui) {
         let mut remove = None;
         for k in 0..self.doc.layout.sections.len() {
-            let mut section = self.doc.layout.sections[k];
+            let mut section = self.doc.layout.sections[k].clone();
             let id = EffectRef::Section(k);
-            let current = match section.shape {
-                Shape::Cylinder { .. } => "Cylinder",
-                Shape::Tunnel { .. } => "Tunnel",
-                _ => "Pipe",
-            };
+            let current = section.shape.name();
             let summary = format!("{current}  {:.0} – {:.0}", section.from, section.to);
             if !self.item_row(ui, id, &summary, section.hidden, &mut remove) {
                 continue;
             }
             let mut radius = section.shape.radius().unwrap_or(60.0);
-            let mut kind = current;
+            let mut shape = section.shape;
             let mut changed = false;
             fields(ui, ("section_fields", k), |ui| {
                 ui.label("Kind").on_hover_text(field_help("kind"));
-                egui::ComboBox::from_id_salt(("section_kind", k)).selected_text(kind).show_ui(ui, |ui| {
-                    for option in ["Pipe", "Cylinder", "Tunnel"] {
-                        ui.selectable_value(&mut kind, option, option);
+                egui::ComboBox::from_id_salt(("section_kind", k)).selected_text(current).show_ui(ui, |ui| {
+                    for option in Shape::choices(radius) {
+                        if ui.selectable_label(option.name() == current, option.name()).clicked() && option.name() != current {
+                            shape = option;
+                        }
                     }
                 });
                 ui.end_row();
                 changed |= span_fields(ui, &mut section.from, &mut section.to);
-                ui.label("Radius").on_hover_text(field_help("radius"));
-                changed |= crate::fields::resettable(ui, &mut radius, |v| egui::DragValue::new(v).speed(1.0).range(10.0..=250.0).suffix(" u")).changed();
-                ui.end_row();
+                if section.sizes.is_empty() {
+                    ui.label("Radius").on_hover_text(field_help("radius"));
+                    if crate::fields::resettable(ui, &mut radius, |v| egui::DragValue::new(v).speed(1.0).range(10.0..=gx_track::generate::MAX_RADIUS).suffix(" u")).changed() {
+                        shape = shape.sized(radius);
+                    }
+                    ui.end_row();
+                }
+                changed |= size_fields(ui, &mut section);
                 ui.label("Ramps").on_hover_text(field_help("ramp"));
                 changed |= crate::fields::resettable(ui, &mut section.transition, |v| egui::DragValue::new(v).speed(5.0).range(0.0..=1000.0).suffix(" u")).changed();
                 ui.end_row();
             });
-            changed |= kind != current;
+            if shape != section.shape {
+                section = section.reshaped(shape);
+                changed = true;
+            }
             if changed {
-                section.shape = match kind {
-                    "Cylinder" => Shape::Cylinder { radius },
-                    "Tunnel" => Shape::Tunnel { radius, flat: if section.shape.flat() > 0.0 { section.shape.flat() } else { gx_track::generate::TUNNEL_FLAT } },
-                    _ => Shape::Pipe { radius },
-                };
                 let result = self.doc.set_section(k, section);
                 self.doc.select_effect(Some(id));
                 self.edited(result);
@@ -3323,7 +3526,7 @@ impl TrackTab {
             self.doc.remove_section(k);
             self.doc.clamp_selection();
         }
-        if ui.add_enabled(self.doc.layout.sections.len() < MAX_SECTIONS, egui::Button::new("+ Pipe section")).clicked() {
+        if ui.button("+ Pipe section").clicked() {
             let result = self.doc.add_section().map(|_| ());
             self.edited(result);
         }
@@ -3396,7 +3599,7 @@ impl TrackTab {
                 ui.end_row();
                 span_fields(ui, &mut profile.from, &mut profile.to);
                 ui.label("Height").on_hover_text(field_help("height"));
-                ui.add(egui::Slider::new(&mut profile.height, -MAX_PROFILE_HEIGHT..=MAX_PROFILE_HEIGHT).suffix(" u"));
+                ui.add(egui::Slider::new(&mut profile.height, -60.0..=60.0).clamping(egui::SliderClamping::Never).custom_parser(|text| text.trim().trim_end_matches('u').trim().parse::<f64>().ok().map(|v| v.clamp(-f64::from(MAX_PROFILE_HEIGHT), f64::from(MAX_PROFILE_HEIGHT)))).suffix(" u"));
                 ui.end_row();
                 ui.label("Blend").on_hover_text(field_help("blend"));
                 crate::fields::resettable(ui, &mut profile.blend, |v| egui::DragValue::new(v).speed(5.0).range(0.0..=1000.0).suffix(" u"));
@@ -3425,7 +3628,6 @@ impl TrackTab {
     /// Second routes: lap span, width, hide, and route B's points (world
     /// position and bank; also draggable in 3D).
     fn branches_panel(&mut self, ui: &mut egui::Ui) {
-        use gx_track::generate::MAX_BRANCHES;
         let lap = self.samples().and_then(|t| t.1.last().map(|s| s.distance)).unwrap_or(0.0);
         let problems: Vec<Option<String>> = if lap > 0.0 {
             let t = timeline::build_with(&self.doc.layout, lap, &self.route_lengths());
@@ -3436,13 +3638,14 @@ impl TrackTab {
             Vec::new()
         };
         let mut remove = None;
+        let ground = self.doc.layout.ground_branches();
         for k in 0..self.doc.layout.branches.len() {
             let mut branch = self.doc.layout.branches[k].clone();
             let id = EffectRef::Branch(k);
-            let summary = format!("route B  {:.0} – {:.0}  ·  {} pts", branch.from, branch.to, branch.points.len());
+            let summary = format!("B{}  {:.0} – {:.0}  ·  {} pts", k + 1, branch.from, branch.to, branch.points.len());
             // A selected route B pad opens its branch too.
             let pad_selected = self.doc.selected().iter().any(|e| e.branch() == Some(k));
-            // A stretch marked on this branch's road (the Filter tab's
+            // A stretch marked on this branch's road (the Outliner's
             // list): the branch opens on what lies there, nothing else.
             let stretch = self.listed_route_stretch(k);
             if !self.item_row(ui, id, &summary, branch.hidden, &mut remove) && !pad_selected && stretch.is_none() {
@@ -3452,7 +3655,7 @@ impl TrackTab {
                 continue;
             }
             if let Some(Some(problem)) = problems.get(k) {
-                ui.colored_label(egui::Color32::from_rgb(255, 110, 100), format!("⚠ {problem}"));
+                ui.colored_label(crate::theme::palette(ui.ctx()).bad, format!("⚠ {problem}"));
             }
             let before = branch.clone();
             if stretch.is_some() {
@@ -3463,12 +3666,19 @@ impl TrackTab {
                 }
                 continue;
             }
+            if ground.contains(&k) {
+                ui.add(egui::Label::new(egui::RichText::new(if branch.ground {
+                    "Solid ground: driven like the others, without rails; the game does not follow it."
+                } else {
+                    "Solid ground without rails: the game follows three roads at one place, and this is the fourth or a later one there."
+                }).weak()).wrap());
+            }
             fields(ui, ("branch_fields", k), |ui| {
                 span_fields(ui, &mut branch.from, &mut branch.to);
                 ui.label("Width").on_hover_text(field_help("route_width"));
                 ui.horizontal(|ui| {
                     let mut custom = branch.width.is_some();
-                    if ui.checkbox(&mut custom, "").changed() {
+                    if ui.check(&mut custom, "").changed() {
                         branch.width = custom.then_some(self.doc.layout.width);
                     }
                     if let Some(width) = &mut branch.width {
@@ -3479,12 +3689,16 @@ impl TrackTab {
                 });
                 ui.end_row();
                 ui.label("Hidden").on_hover_text("Kept in the layout but left off the track");
-                ui.checkbox(&mut branch.hidden, "");
+                ui.check(&mut branch.hidden, "");
+                ui.end_row();
+                ui.label("Solid ground").on_hover_text(field_help("ground"));
+                ui.check(&mut branch.ground, "");
                 ui.end_row();
             });
             self.route_pads_panel(ui, k, &mut branch);
             if branch != before {
-                let result = self.doc.set_branch(k, branch.clone());
+                // (The switch has reasons of its own to refuse.)
+                let result = if branch.ground != before.ground { self.doc.set_branch_ground(k, branch.ground) } else { self.doc.set_branch(k, branch.clone()) };
                 self.doc.select_effect(Some(id));
                 self.edited(result);
             }
@@ -3540,15 +3754,14 @@ impl TrackTab {
         if let Some(k) = remove {
             self.doc.remove_items(&[EffectRef::Branch(k)]);
         }
-        let full = self.doc.layout.branches.len() >= MAX_BRANCHES;
-        if ui.add_enabled(!full, egui::Button::new("+ branch")).on_hover_text(if full { "A lap holds at most 4 branches" } else { field_help("branch") }).clicked() {
+        if ui.button("+ branch").on_hover_text(field_help("branch")).clicked() {
             let at = self.timeline.cursor.unwrap_or_else(|| self.doc.layout.branches.iter().map(|b| b.to).fold(500.0, f32::max) + 200.0);
             let result = self.doc.add_branch_at(at).map(|_| ());
             self.edited(result);
         }
         let drawing = self.draw.is_some();
         if ui
-            .add_enabled(!full && !drawing, egui::Button::new("✏ Draw branch"))
+            .add_enabled(!drawing, egui::Button::new("✏ Draw branch"))
             .on_hover_text("Click the fork on the road, route B's points on the ground, then the merge (B over the view)")
             .clicked()
         {
@@ -3556,7 +3769,7 @@ impl TrackTab {
         }
     }
 
-    /// The stretch marked on branch `k`'s road, while the Filter tab lists
+    /// The stretch marked on branch `k`'s road, while the Outliner lists
     /// only what lies on a stretch.
     fn listed_route_stretch(&self, k: usize) -> Option<(f32, f32)> {
         let (branch, from, to) = self.route_stretch()?;
@@ -3713,33 +3926,18 @@ impl TrackTab {
                     ui.horizontal_wrapped(|ui| {
                         crate::fields::resettable(ui, &mut section.from, |v| egui::DragValue::new(v).speed(5.0).range(range.clone()).prefix("from ")).on_hover_text(along);
                         crate::fields::resettable(ui, &mut section.to, |v| egui::DragValue::new(v).speed(5.0).range(range.clone()).prefix("to ")).on_hover_text(along);
-                        let name = match section.shape {
-                            Shape::Pipe { .. } => "pipe",
-                            Shape::Cylinder { .. } => "cylinder",
-                            Shape::Tunnel { .. } => "tunnel",
-                            Shape::Road => "road",
-                        };
+                        let name = section.shape.name();
                         let radius = section.shape.radius().unwrap_or(40.0);
-                        egui::ComboBox::from_id_salt(("route_section_shape", k, i)).width(70.0).selected_text(name).show_ui(ui, |ui| {
-                            if ui.selectable_label(name == "pipe", "pipe").clicked() {
-                                section.shape = Shape::Pipe { radius };
-                            }
-                            if ui.selectable_label(name == "cylinder", "cylinder").clicked() {
-                                section.shape = Shape::Cylinder { radius };
-                            }
-                            if ui.selectable_label(name == "tunnel", "tunnel").clicked() {
-                                section.shape = Shape::Tunnel { radius: gx_track::generate::TUNNEL_RADIUS, flat: gx_track::generate::TUNNEL_FLAT };
-                                section.transition = 0.0;
+                        egui::ComboBox::from_id_salt(("route_section_shape", k, i)).width(90.0).selected_text(name).show_ui(ui, |ui| {
+                            for option in Shape::choices(radius) {
+                                if ui.selectable_label(option.name() == name, option.name()).clicked() && option.name() != name {
+                                    *section = section.clone().reshaped(option);
+                                }
                             }
                         });
                         let mut r = radius;
-                        if crate::fields::resettable(ui, &mut r, |v| egui::DragValue::new(v).speed(1.0).range(10.0..=250.0).prefix("r ")).changed() {
-                            section.shape = match section.shape {
-                                Shape::Pipe { .. } => Shape::Pipe { radius: r },
-                                Shape::Cylinder { .. } => Shape::Cylinder { radius: r },
-                                Shape::Tunnel { flat, .. } => Shape::Tunnel { radius: r, flat },
-                                Shape::Road => Shape::Road,
-                            };
+                        if section.sizes.is_empty() && crate::fields::resettable(ui, &mut r, |v| egui::DragValue::new(v).speed(1.0).range(10.0..=gx_track::generate::MAX_RADIUS).prefix("r ")).changed() {
+                            section.shape = section.shape.sized(r);
                         }
                         if !matches!(section.shape, Shape::Tunnel { .. }) {
                             crate::fields::resettable(ui, &mut section.transition, |v| egui::DragValue::new(v).speed(2.0).range(0.0..=400.0).prefix("ramp ")).on_hover_text(field_help("ramp"));
@@ -3749,6 +3947,7 @@ impl TrackTab {
                         }
                     });
                     ui.end_row();
+                    size_fields(ui, section);
                 }
             });
         }
@@ -3808,6 +4007,7 @@ impl TrackTab {
                     shape: gx_track::generate::Shape::Pipe { radius: 40.0 },
                     transition: 100.0,
                     hidden: false,
+                    sizes: Vec::new(),
                 });
             }
             if ui.button("+ Profile on B").on_hover_text("A stretch of route B with a raised cross-section (a bowl to start with); where the two roads are apart").clicked() {
@@ -3835,7 +4035,7 @@ impl TrackTab {
         for k in 0..self.doc.layout.effects.dash.len() {
             let mut plate = self.doc.layout.effects.dash[k].clone();
             let id = EffectRef::Dash(k);
-            let summary = format!("at {:.0}  ·  across {:+.2}", plate.at, plate.lateral);
+            let summary = format!("at {:.0}  ·  across {}", plate.at, crate::kit::across(plate.lateral));
             if !self.item_row(ui, id, &summary, plate.hidden, &mut remove) {
                 continue;
             }
@@ -3859,6 +4059,7 @@ impl TrackTab {
         }
         if ui.button("+ Boost pad").clicked() {
             self.doc.add_dash(500.0);
+            self.say_if_refused();
         }
     }
 
@@ -3868,7 +4069,7 @@ impl TrackTab {
             let mut strip = self.doc.layout.effects.recover[k].clone();
             let id = EffectRef::Recover(k);
             let side = match strip.lateral {
-                Some(across) => format!("across {across:+.2}"),
+                Some(across) => format!("across {}", crate::kit::across(across)),
                 None => format!("{:?}", strip.side).to_lowercase(),
             };
             let summary = format!("{side}  {:.0} – {:.0}", strip.from, strip.to);
@@ -3911,6 +4112,7 @@ impl TrackTab {
         }
         if ui.button("+ Recover strip").clicked() {
             self.doc.add_recover(1000.0, 1300.0);
+            self.say_if_refused();
         }
     }
 
@@ -3925,22 +4127,61 @@ impl TrackTab {
                 }
             });
         }
-        let used_textures = self.used_textures();
-        let equipped_tex = self.paint_brush.as_ref().map(|b| b.texture.clone());
-        let has_mesh = self.designer.mesh.is_some();
-        let has_stretch = self.timeline.range.is_some();
-        let lib_ctx = crate::assets_tab::LibraryContext {
-            used_textures: &used_textures,
-            placed_models: &[],
-            equipped_model: None,
-            equipped_texture: equipped_tex.as_ref(),
+        self.show_library(ui, crate::library::Shelf::Textures);
+    }
+
+    /// Open one of the system's file windows on a thread of its own (the
+    /// editor goes on drawing); [`Self::poll_file_dialog`] takes the answer.
+    /// Only one is open at a time.
+    pub(super) fn ask_for_file(&mut self, ask: impl FnOnce() -> Option<TrackDialogResult> + Send + 'static) {
+        if self.file_dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ask());
+        });
+        self.file_dialog_rx = Some(rx);
+    }
+
+    /// The library, made the first time it is asked for.
+    pub(super) fn library(&mut self) -> &mut AssetLibrary {
+        self.library.get_or_insert_with(|| AssetLibrary::new(self.workspace.root().to_path_buf(), self.retail_iso.clone()))
+    }
+
+    /// What the library is told of the track beside it.
+    fn library_context(&self) -> crate::library::LibraryContext {
+        crate::library::LibraryContext {
+            used_textures: self.used_textures(),
+            placed_models: self.placed_assets(),
+            equipped_model: self.stamp.as_ref().map(|s| s.asset.clone()),
+            equipped_texture: self.paint_brush.as_ref().map(|b| b.texture.clone()),
             has_selected_objects: !self.objects.is_empty(),
-            has_selected_mesh: has_mesh,
-            has_marked_stretch: has_stretch,
-        };
-        let library = self.library.get_or_insert_with(|| AssetLibrary::new(self.workspace.root().to_path_buf(), self.retail_iso.clone()));
+            has_selected_mesh: self.designer.mesh.is_some(),
+            has_marked_stretch: self.timeline.range.is_some(),
+        }
+    }
+
+    /// One shelf of the library, and what was done there.
+    fn show_library(&mut self, ui: &mut egui::Ui, shelf: crate::library::Shelf) {
+        let track = self.library_context();
+        let library = self.library();
         library.poll(ui.ctx());
-        let outcome = library.show_with_context(ui, crate::assets_tab::Shelf::Textures, &lib_ctx);
+        let outcome = library.show(ui, shelf, &track);
+        self.library_outcome(outcome);
+    }
+
+    /// The library's floating windows (they stay in every mode).
+    fn library_windows(&mut self, ctx: &egui::Context) {
+        if self.library.is_none() {
+            return;
+        }
+        let track = self.library_context();
+        let outcome = self.library().windows(ctx, &track);
+        self.library_outcome(outcome);
+    }
+
+    fn library_outcome(&mut self, outcome: crate::library::LibraryOutcome) {
         if let Some(drag) = outcome.drag {
             self.asset_drag = Some(drag);
         }
@@ -3950,59 +4191,106 @@ impl TrackTab {
     }
 
     fn assets_tab(&mut self, ui: &mut egui::Ui) {
-        // Driveable road is not a model: say so where people look for it.
-        egui::Frame::new().fill(egui::Color32::from_rgb(28, 44, 62)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(egui::RichText::new("〰  Import road…").strong()).on_hover_text("Take a stretch of a retail course's lap as road you can drive").clicked() {
-                    self.open_import();
-                }
-                if ui.button("Array along road…").on_hover_text("Repeat selected or equipped object evenly along the road (Shift+R)").clicked() {
-                    self.open_array_dialog();
-                }
-            });
-        });
-        ui.add_space(4.0);
-        let placed_models = self.placed_assets();
-        let equipped_model = self.stamp.as_ref().map(|s| s.asset.clone());
-        let lib_ctx = crate::assets_tab::LibraryContext {
-            used_textures: &[],
-            placed_models: &placed_models,
-            equipped_model: equipped_model.as_ref(),
-            equipped_texture: None,
-            has_selected_objects: !self.objects.is_empty(),
-            has_selected_mesh: false,
-            has_marked_stretch: self.timeline.range.is_some(),
-        };
-        let library = self.library.get_or_insert_with(|| AssetLibrary::new(self.workspace.root().to_path_buf(), self.retail_iso.clone()));
-        library.poll(ui.ctx());
-        let retail_was_open = library.retail_open;
-        let outcome = library.show_with_context(ui, crate::assets_tab::Shelf::Models, &lib_ctx);
-        // Accordion: opening Retail closes "In this course".
-        if !retail_was_open && library.retail_open {
-            self.in_course_open = false;
-        }
-        if let Some(drag) = outcome.drag {
-            self.asset_drag = Some(drag);
-        }
-        if let Some(action) = outcome.action {
-            self.handle_library_action(action);
-        }
-        ui.separator();
-        let in_course_header = egui::CollapsingHeader::new(egui::RichText::new(format!("In this course · {}", object_ids(&self.doc.layout).len())).strong())
-            .id_salt("assets_in_course_accordion")
-            .open(Some(self.in_course_open))
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("assets_in_course").auto_shrink([false, false]).show(ui, |ui| {
-                    self.placed_objects(ui);
-                    group(ui, "Road and barrier textures", self.doc.layout.road_texture.is_some() || self.doc.layout.barrier_texture.is_some(), |ui| self.texture_fields(ui));
-                });
-            });
-        // Accordion: opening "In this course" closes Retail so the list has full room.
-        if in_course_header.header_response.clicked() {
-            self.in_course_open = !self.in_course_open;
-            if let Some(lib) = &mut self.library {
-                lib.retail_open = !self.in_course_open;
+        crate::kit::tabs(ui, |ui| {
+            // The library, or what is placed: each with the whole panel.
+            let placed = format!("In this course · {}", object_ids(&self.doc.layout).len());
+            ui.selectable_value(&mut self.in_course_open, false, "Library");
+            ui.selectable_value(&mut self.in_course_open, true, placed);
+            // Driveable road is not a model: say so where people look for it.
+            if ui.small_button("Import road…").on_hover_text("Your whole road is replaced by that of one of the game's courses").clicked() {
+                self.open_import();
             }
+            if ui.small_button("Array…").on_hover_text("Repeat the selected or equipped object evenly along the road (Shift+R)").clicked() {
+                self.open_array_dialog();
+            }
+        });
+        ui.add_space(2.0);
+        if self.in_course_open {
+            egui::ScrollArea::vertical().id_salt("assets_in_course").auto_shrink([false, false]).show(ui, |ui| {
+                self.placed_objects(ui);
+                group(ui, "Road and barrier textures", self.doc.layout.road_texture.is_some() || self.doc.layout.barrier_texture.is_some(), |ui| self.texture_fields(ui));
+            });
+        } else {
+            self.show_library(ui, crate::library::Shelf::Models);
+        }
+    }
+
+    /// The in-game course's own objects by model: what was changed first,
+    /// then every model with its copies.
+    pub(super) fn surroundings_panel(&mut self, ui: &mut egui::Ui) {
+        /// Rows shown of one model; the rest is picked in the view.
+        const MANY: usize = 100;
+        let layout = &self.doc.layout;
+        let Some(course) = &layout.course else { return };
+        if course.known.0.is_empty() {
+            ui.weak(if self.course.reading() { "Reading the course…" } else { "This course's objects could not be read." });
+            return;
+        }
+        let mut find = ui.data_mut(|d| d.get_temp::<String>(egui::Id::new("find_surroundings")).unwrap_or_default());
+        ui.add(egui::TextEdit::singleline(&mut find).hint_text("Filter…").desired_width(f32::INFINITY));
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("find_surroundings"), find.clone()));
+        let find = find.trim().to_uppercase();
+        let mut models: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+        let title = |name: &str| Asset::Retail { stage: course.stage, model: name.to_owned() }.title();
+        for (k, object) in course.known.0.iter().enumerate() {
+            models.entry(&object.name).or_default().push(k);
+        }
+        models.retain(|name, _| find.is_empty() || name.to_uppercase().contains(&find) || title(name).to_uppercase().contains(&find));
+        let changed: Vec<usize> = (0..course.known.0.len()).filter(|&k| layout.course_object_changed(k)).collect();
+        let (mut clicked, mut back, mut whole) = (None, false, None);
+        let mut row = |ui: &mut egui::Ui, k: usize, named: bool| {
+            let Some((object, place)) = layout.course_object(k) else { return };
+            let id = ObjectId::Course(k);
+            let place_text = format!("{:.0}, {:.0}, {:.0}", place.position[0], place.position[1], place.position[2]);
+            let mut text = if named { title(&object.name) } else { place_text.clone() };
+            if place.hidden {
+                text += " · hidden";
+            } else if layout.course_object_changed(k) {
+                text += " · changed";
+            }
+            if ui.selectable_label(self.objects.contains(&id), text).on_hover_text(format!("{} at {place_text}", object.name)).clicked() {
+                clicked = Some((id, ui.input(|i| i.modifiers.command)));
+            }
+        };
+        if !changed.is_empty() {
+            ui.strong(format!("Changed · {}", changed.len()));
+            changed.iter().for_each(|&k| row(ui, k, true));
+            back = ui.button("Put all back").on_hover_text("Every object as the course has it (Ctrl+Z undoes this)").clicked();
+            ui.separator();
+        }
+        for (name, slots) in &models {
+            if let [only] = slots[..] {
+                row(ui, only, true);
+                continue;
+            }
+            egui::CollapsingHeader::new(format!("{} · {}", title(name), slots.len())).id_salt(("surroundings", name)).show(ui, |ui| {
+                if ui.small_button("Select all of them").clicked() {
+                    whole = Some(slots.iter().map(|&k| ObjectId::Course(k)).collect::<Vec<_>>());
+                }
+                slots.iter().take(MANY).for_each(|&k| row(ui, k, false));
+                if slots.len() > MANY {
+                    ui.weak(format!("and {} more: click them in the view", slots.len() - MANY));
+                }
+            });
+        }
+        if models.is_empty() {
+            ui.weak("No model has that in its name.");
+        }
+        if let Some((id, add)) = clicked {
+            let mut ids = if add { self.objects.clone() } else { Vec::new() };
+            match ids.iter().position(|&o| o == id) {
+                Some(at) => drop(ids.remove(at)),
+                None => ids.push(id),
+            }
+            self.select_objects(ids);
+        }
+        if let Some(ids) = whole {
+            self.select_objects(ids);
+        }
+        if back {
+            let ids: Vec<ObjectId> = changed.into_iter().map(ObjectId::Course).collect();
+            let result = self.doc.put_back_objects(&ids);
+            self.edited(result);
         }
     }
 
@@ -4048,7 +4336,7 @@ impl TrackTab {
                 ui.end_row();
                 if let ObjectId::Retail(_) = id {
                     ui.label("Hide").on_hover_text("Kept in the layout but not built");
-                    ui.checkbox(&mut hide, "");
+                    ui.check(&mut hide, "");
                     ui.end_row();
                 }
             });
@@ -4062,6 +4350,7 @@ impl TrackTab {
                         let item = gx_track::layout::Scenery { position: at, yaw: turn, scale: size, ..layout.scenery[k].clone() };
                         self.doc.set_scenery(k, item)
                     }
+                    ObjectId::Course(_) => Ok(()),
                 });
             }
             if ui.button("🗑 Remove").on_hover_text("Delete in the 3D view").clicked() {
@@ -4101,7 +4390,7 @@ impl TrackTab {
             _ => None,
         };
         let (road_thumb, barrier_thumb) = (thumb(&layout.road_texture), thumb(&layout.barrier_texture));
-        ui.weak("Drag a PNG or a retail texture onto the road or a barrier, or type a PNG path (relative to the track folder). PNGs are fitted to a power of two (8–256) when you build.");
+        ui.weak("One picture for the whole road, and one for its barriers. Drag a PNG or a retail texture onto the road or a barrier in the view, or type a PNG's path in the track's folder. A PNG is fitted to a power of two (8–256) when you build.");
         fields(ui, "asset_fields", |ui| {
             ui.label("Road").on_hover_text("Drawn on the generated road; repeats every 'tile' units");
             if let Some(change) = texture_row(ui, "road_png", &root, layout.road_texture.as_ref(), "road.png", road_thumb.clone()) {
@@ -4239,7 +4528,7 @@ impl TrackTab {
             .filter(|(_, b)| b.from < b.to && !b.points.is_empty())
             .filter_map(|(k, b)| {
                 let (start, end) = (view3d::road_frame(samples, b.from)?, view3d::road_frame(samples, b.to)?);
-                Some((k, b.centre_line((start.0, start.1), (end.0, end.1), 96)))
+                Some((k, b.centre_line((start.0, start.1), (end.0, end.1), 96.max(4 * b.points.len()), self.doc.layout.fine)))
             })
             .collect()
     }
@@ -4305,10 +4594,10 @@ impl TrackTab {
         self.show_route(Some(k));
         // A route's cursor is on the lap's ruler: its fork plus the distance along it.
         let d = self.doc.layout.branches.get(k).map_or(0.0, |b| b.from) + along;
-        let state = &mut self.timeline.route_state;
-        match (extend, state.1) {
-            (true, Some(c)) if (c - d).abs() > 1.0 => state.2 = Some((c.min(d), c.max(d))),
-            _ => (state.1, state.2) = (Some(d), None),
+        let state = &mut self.timeline;
+        match (extend, state.route_cursor) {
+            (true, Some(c)) if (c - d).abs() > 1.0 => state.route_range = Some((c.min(d), c.max(d))),
+            _ => (state.route_cursor, state.route_range) = (Some(d), None),
         }
     }
 
@@ -4344,18 +4633,86 @@ impl TrackTab {
         ends
     }
 
+    /// Both ends of each selected tube, rails stretch, profile and branch:
+    /// what, which end, and the two road edges there, a little above the road.
+    /// (On a cut lap, of what is selected on its strip.)
+    fn item_ends(&mut self) -> Vec<(EffectRef, timeline::Grip, [V3; 2])> {
+        if self.doc.layout.open { self.on_raced_lap(|tab| tab.item_ends_here()).unwrap_or_default() } else { self.item_ends_here() }
+    }
+
+    fn item_ends_here(&self) -> Vec<(EffectRef, timeline::Grip, [V3; 2])> {
+        let layout = &self.doc.layout;
+        let Some(track) = self.samples() else { return Vec::new() };
+        let mut ends = Vec::new();
+        for &id in self.doc.selected() {
+            let Some(clip) = crate::items::clip(layout, id).filter(|c| matches!(c, Clip::Section(_) | Clip::Rail(_) | Clip::Profile(_) | Clip::Branch(_))) else { continue };
+            let samples = match id.branch() {
+                None => &track.1,
+                Some(k) => match live_routes(&self.preview.routes, layout).find(|r| r.k == k) {
+                    Some(route) => &route.samples,
+                    None => continue,
+                },
+            };
+            let (from, to) = clip.span();
+            for (grip, d) in [(timeline::Grip::Start, from), (timeline::Grip::End, to)] {
+                // Between the two samples either side of it.
+                let after = samples.partition_point(|s| s.distance < d);
+                if let (Some(a), Some(b)) = (samples.get(after.saturating_sub(1)), samples.get(after).or(samples.last())) {
+                    let part = if b.distance > a.distance { ((d - a.distance) / (b.distance - a.distance)).clamp(0.0, 1.0) } else { 0.0 };
+                    let edge = |side: f32| {
+                        let of = |s: &RoadSample, i: usize| s.centre[i] + s.right[i] * s.half_width * side;
+                        std::array::from_fn(|i| of(a, i) + (of(b, i) - of(a, i)) * part + if i == 1 { 2.0 } else { 0.0 })
+                    };
+                    ends.push((id, grip, [edge(-1.0), edge(1.0)]));
+                }
+            }
+        }
+        ends
+    }
+
+    /// Item `id` of `start` with `grip` dragged from `grab` to `now` along
+    /// its road, on a lap `lap` long: live, inside the drag's undo step.
+    fn drag_item_live(&mut self, start: &Layout, id: EffectRef, grip: timeline::Grip, grab: f32, now: f32, lap: f32) -> Result<(), String> {
+        // Something on a branch's road stays on it (once its length is known).
+        let length = id.branch().map_or(lap, |k| self.route_length(k).unwrap_or(1.0e7));
+        match timeline::dragged(start, id, grip, grab, now, length) {
+            Some(timeline::Edit::Item(id, clip)) => self.doc.set_item_live(id, clip),
+            Some(timeline::Edit::Dash(k, plate)) => self.doc.set_dash_live(k, plate),
+            Some(timeline::Edit::Recover(k, strip)) => self.doc.set_recover_live(k, strip),
+            Some(timeline::Edit::Section(k, section)) => self.doc.set_section_live(k, section),
+            Some(timeline::Edit::Surface(k, patch)) => self.doc.set_surface_live(k, patch),
+            Some(timeline::Edit::Rail(k, stretch)) => self.doc.set_rail_live(k, stretch),
+            Some(timeline::Edit::Profile(k, profile)) => self.doc.set_profile_live(k, profile),
+            Some(timeline::Edit::Branch(k, branch)) => self.doc.set_branch_live(k, branch),
+            None => Ok(()),
+        }
+    }
+
+    /// Run `act` where the items of [`Self::item_ends`] are: here, or on a
+    /// cut lap's raced lap.
+    fn where_items_are(&mut self, act: impl FnOnce(&mut TrackTab)) {
+        if self.doc.layout.open {
+            self.on_raced_lap(act);
+        } else {
+            act(self);
+        }
+    }
+
+    /// Item `id` in words: what it is, where it runs, and the rule it breaks.
+    fn item_words(&self, id: EffectRef) -> String {
+        let Some((from, to)) = crate::items::clip(&self.doc.layout, id).map(|c| c.span()) else { return String::new() };
+        let t = timeline::build_with(&self.doc.layout, self.lap_length(), &self.route_lengths());
+        let item = t.paths.iter().flat_map(|p| &p.lanes).flat_map(|l| &l.items).find(|i| i.id == id);
+        let name = item.map_or("", |i| &i.label);
+        let error = item.and_then(|i| i.error.as_ref()).map_or(String::new(), |e| format!(" · ⚠ {e}"));
+        let along = if id.branch().is_some() { " from the fork" } else { "" };
+        format!("{name}: {from:.0} – {to:.0}{along} · {:.0} long{error}", to - from)
+    }
+
     /// How far along branch `k`'s route B the road centre nearest `mouse` is.
     fn route_distance_near(&self, k: usize, mouse: [f32; 2], size: [f32; 2]) -> Option<f32> {
         let route = live_routes(&self.preview.routes, &self.doc.layout).find(|r| r.k == k)?;
-        route
-            .samples
-            .iter()
-            .filter_map(|sample| {
-                let (px, _) = self.camera.project(sample.centre, size)?;
-                Some(((px[0] - mouse[0]).hypot(px[1] - mouse[1]), sample.distance))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, distance)| distance)
+        distance_near(&self.camera, &route.samples, mouse, size)
     }
 
     /// The gap ends that are not control points (an older layout's): they
@@ -4375,7 +4732,7 @@ impl TrackTab {
             return None;
         }
         let n = layout.points.len();
-        let path = gx_track::layout::road_path(&layout.points, true, layout.spline, layout.width, 4.0)?;
+        let path = layout.path_of(RoadId::Lap, 4.0)?;
         let (before, after) = (path.point_distances[(point + n - 1) % n], path.point_distances[(point + 1) % n]);
         let room = (after - before).rem_euclid(path.length);
         // The gap lies after a near end and before a far one.
@@ -4402,16 +4759,7 @@ impl TrackTab {
     /// The lap distance of the road centre nearest `mouse` on screen (a
     /// gap leaves no road surface to point at).
     fn lap_distance_near(&self, mouse: [f32; 2], size: [f32; 2]) -> Option<f32> {
-        let track = self.samples()?;
-        track
-            .1
-            .iter()
-            .filter_map(|sample| {
-                let (px, _) = self.camera.project(sample.centre, size)?;
-                Some(((px[0] - mouse[0]).hypot(px[1] - mouse[1]), sample.distance))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, distance)| distance)
+        distance_near(&self.camera, &self.samples()?.1, mouse, size)
     }
 
     fn hover_at(&mut self, gizmo: Option<&Gizmo>, points: &[V3], mouse: [f32; 2], size: [f32; 2]) -> Option<Hover> {
@@ -4425,6 +4773,13 @@ impl TrackTab {
         let road_positions: Vec<V3> = roads.iter().map(|r| r.2).collect();
         if let Some(n) = pick_point(&self.camera, size, &road_positions, mouse, 8.0) {
             return Some(Hover::Point(PointRef::Road(roads[n].0, roads[n].1)));
+        }
+        // The ends of what is selected.
+        let item_ends = self.item_ends();
+        let knobs: Vec<V3> = item_ends.iter().flat_map(|end| end.2).collect();
+        if let Some(n) = pick_point(&self.camera, size, &knobs, mouse, 10.0) {
+            let (id, grip, _) = item_ends[n / 2];
+            return Some(Hover::ItemEnd(id, grip));
         }
         // The road ends either side of a gap.
         let gap_ends = self.loose_gap_ends();
@@ -4455,7 +4810,8 @@ impl TrackTab {
             return Some(Hover::Point(PointRef::Road(roads[n].0, roads[n].1)));
         }
         let road = self.samples().and_then(|track| road_hit(origin, direction, &track.1)).map(|(t, _)| t);
-        let object = pick_object(&self.doc.layout, &self.meshes, origin, direction);
+        // (Texture mode shows the road through what stands in front: it is what is meant there.)
+        let object = if road.is_some() && self.mode == commands::Mode::Texture { None } else { self.pick_any(origin, direction) };
         // The nearest of road, effects and objects: effects lie on the road,
         // an object behind the road is hidden by it.
         let nearer = match (road, object) {
@@ -4506,7 +4862,7 @@ impl TrackTab {
                 };
                 self.effects = None;
                 self.status = match home {
-                    Some(k) => format!("moved onto branch {k}'s route B"),
+                    Some(k) => format!("moved onto branch B{}", k + 1),
                     None => "moved onto the lap road".to_string(),
                 };
             }
@@ -4527,8 +4883,8 @@ impl TrackTab {
                 let as_strip = RecoverStrip { from: start.from, to: start.to, side: Side::Both, width: None, lateral: None, hidden: false };
                 Some(Drag::Surface { id: effect, part: recover_part(&as_strip, grab.distance), start, grab })
             }
-            // Sections, rail stretches, profiles and branches are not
-            // picked in 3D; the timeline drags them.
+            // Sections, rail stretches, profiles and branches: their end
+            // handles drag them (`Drag::ItemEnd`), or the lap strip.
             Clip::Section(_) | Clip::Rail(_) | Clip::Profile(_) | Clip::Branch(_) => None,
         }
     }
@@ -4556,19 +4912,23 @@ impl TrackTab {
             .collect()
     }
 
-    /// B starts drawing a branch; while drawing, Esc cancels and Backspace
-    /// (or Delete) drops the last point (then the fork). Not while typing.
+    /// B over the view starts drawing a branch in Track mode; other modes
+    /// use the key themselves. Not while typing.
+    fn draw_branch_key(&mut self, ctx: &egui::Context) {
+        let pressed = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::B) && !i.modifiers.any());
+        if pressed && self.draw.is_none() && self.mode == commands::Mode::Track {
+            self.start_drawing();
+        }
+    }
+
+    /// While a branch is drawn, Esc cancels and Backspace (or Delete) drops
+    /// the last point (then the fork). Not while typing.
     fn draw_keys(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (b, esc, back) = ctx.input(|i| {
-            (i.key_pressed(egui::Key::B) && !i.modifiers.any(), i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete))
-        });
-        // B draws a branch in Track mode; other modes use the key themselves.
-        if b && self.draw.is_none() && self.mode == commands::Mode::Track {
-            self.start_drawing();
-        } else if esc && self.draw.is_some() {
+        let (esc, back) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Backspace) || i.key_pressed(egui::Key::Delete)));
+        if esc && self.draw.is_some() {
             self.draw = None;
             self.status = "branch drawing cancelled".into();
         } else if back && let Some(draw) = &mut self.draw {
@@ -4583,9 +4943,9 @@ impl TrackTab {
     /// its clicks and keys) on the frame after it appeared.
     fn draw_box(&self, painter: &egui::Painter, rect: egui::Rect, step: usize) {
         use crate::branch_edit::{DRAW_KEYS, DRAW_STEPS};
-        let accent = egui::Color32::from_rgb(120, 220, 255);
-        let weak = egui::Color32::from_gray(160);
-        let font = egui::FontId::proportional(14.0);
+        let pal = crate::theme::palette(painter.ctx());
+        let (accent, weak) = (pal.lit, pal.muted);
+        let font = crate::theme::words(painter.ctx());
         let mut lines = vec![("Drawing a branch".to_string(), font.clone(), accent)];
         for (n, text) in DRAW_STEPS.iter().enumerate() {
             let current = n + 1 == step;
@@ -4593,31 +4953,17 @@ impl TrackTab {
             lines.push((line, font.clone(), if current { accent } else { weak }));
         }
         if let Some(refusal) = &self.draw_refusal {
-            lines.push((format!("⚠ {refusal}"), font.clone(), egui::Color32::from_rgb(255, 110, 100)));
+            lines.push((format!("⚠ {refusal}"), font.clone(), pal.bad));
         }
-        lines.push((DRAW_KEYS.to_string(), egui::FontId::proportional(11.0), weak));
-        let galleys: Vec<_> = lines.into_iter().map(|(text, font, color)| painter.layout_no_wrap(text, font, color)).collect();
-        let width = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
-        let height: f32 = galleys.iter().map(|g| g.size().y + 2.0).sum();
-        let top_left = rect.center_top() + egui::vec2(-width / 2.0, 40.0);
-        let frame = egui::Rect::from_min_size(top_left, egui::vec2(width, height)).expand(8.0);
-        painter.rect_filled(frame, 4.0, egui::Color32::from_rgba_unmultiplied(20, 22, 28, 230));
-        let mut y = top_left.y;
-        for galley in galleys {
-            let h = galley.size().y + 2.0;
-            painter.galley(egui::pos2(top_left.x, y), galley, weak);
-            y += h;
-        }
+        lines.push((DRAW_KEYS.to_string(), crate::theme::small(painter.ctx()), weak));
+        crate::kit::view_note(painter, rect, lines);
     }
 
     /// Start drawing a new branch (B over the view, or the Branches group's button).
     fn start_drawing(&mut self) {
-        if self.doc.layout.branches.len() >= gx_track::generate::MAX_BRANCHES {
-            self.status = format!("a lap holds at most {} branches", gx_track::generate::MAX_BRANCHES);
-            return;
-        }
         // Keys that act on a selection (Delete, H, arrows) must not touch
         // the course while drawing.
+        self.put_tools_away();
         self.doc.select_point(None);
         self.doc.select_effect(None);
         self.objects.clear();
@@ -4657,13 +5003,13 @@ impl TrackTab {
                 match check_drawn(&self.doc.layout, &branch, lap).and_then(|_| self.doc.add_branch(*branch)) {
                     Ok(k) => {
                         self.draw_refusal = None;
-                        self.status = format!("branch {k} added");
+                        self.status = format!("branch B{} added", k + 1);
                         self.last_edit = Instant::now();
                         self.reveal_in_timeline(EffectRef::Branch(k));
                         return;
                     }
                     Err(error) => {
-                        self.status = format!("{error} — keep drawing, or Esc");
+                        self.fail(format!("{error} — keep drawing, or Esc"));
                         self.draw_refusal = Some(error);
                     }
                 }
@@ -4689,7 +5035,7 @@ impl TrackTab {
                 .ok_or("no route B preview yet")?;
             let index = route_insert_index(route, samples, at.distance);
             let bank = route.get(index.saturating_sub(1)).map_or(0.0, |p| p.bank);
-            let point = RoutePoint { x: snap_to(s.centre[0], grid), y: snap_to(s.centre[1], grid), z: snap_to(s.centre[2], grid), bank };
+            let point = RoutePoint { x: snap_to(s.centre[0], grid), y: snap_to(s.centre[1], grid), z: snap_to(s.centre[2], grid), bank, width: None };
             return self.doc.add_route_point(k, index, point).map(|_| ());
         }
         // Ctrl+double-click on a plain road (an open lap road or a free
@@ -4700,7 +5046,7 @@ impl TrackTab {
         {
             let (points, _) = self.doc.layout.road(plain.road).ok_or("no such road")?;
             let bank = points.get(plain.span).map_or(0.0, |p| p.bank);
-            let point = LayoutPoint { x: snap_to(plain.centre[0], grid), y: snap_to(plain.centre[1], grid), z: snap_to(plain.centre[2], grid), bank };
+            let point = LayoutPoint { x: snap_to(plain.centre[0], grid), y: snap_to(plain.centre[1], grid), z: snap_to(plain.centre[2], grid), bank, width: None, pitch: None, turn: None };
             return match plain.road {
                 RoadId::Lap => self.doc.insert_point(plain.span, point).map(|_| ()),
                 RoadId::Free(r) => self.doc.insert_road_point(r, plain.span + 1, point),
@@ -4714,7 +5060,7 @@ impl TrackTab {
             Some((d, centre)) if on_road => {
                 let after = self.preview.markers.points.iter().rposition(|&p| p <= d).unwrap_or(n - 1).min(n - 1);
                 let bank = self.doc.layout.points[after].bank;
-                let point = LayoutPoint { x: snap_to(centre[0], grid), y: snap_to(centre[1], grid), z: snap_to(centre[2], grid), bank };
+                let point = LayoutPoint { x: snap_to(centre[0], grid), y: snap_to(centre[1], grid), z: snap_to(centre[2], grid), bank, width: None, pitch: None, turn: None };
                 self.doc.insert_point(after, point).map(|_| ())
             }
             Some(_) => Ok(()),
@@ -4730,7 +5076,7 @@ impl TrackTab {
                     && let Some(p) = road.points.get(i).copied()
                 {
                     let hit = self.plane_spot(size, mouse, [p.x, p.y, p.z]).ok_or("aim at the grid to add a point")?;
-                    let point = LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0 };
+                    let point = LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0, width: None, pitch: None, turn: None };
                     let index = if i == 0 && !road.closed && road.points.len() > 1 { 0 } else { i + 1 };
                     return self.doc.insert_road_point(r, index, point);
                 }
@@ -4738,13 +5084,13 @@ impl TrackTab {
                 if picked == Some(PointRef::Main(0)) && self.doc.layout.open && n > 1 {
                     let p = self.doc.layout.points[0];
                     let hit = self.plane_spot(size, mouse, [p.x, p.y, p.z]).ok_or("aim at the grid to add a point")?;
-                    return self.doc.prepend_point(LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0 });
+                    return self.doc.prepend_point(LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0, width: None, pitch: None, turn: None });
                 }
                 if let Some(PointRef::Route(k, i)) = picked
                     && let Some(p) = self.doc.layout.branches.get(k).and_then(|b| b.points.get(i)).copied()
                 {
                     let hit = self.plane_spot(size, mouse, [p.x, p.y, p.z]).ok_or("aim at the grid to add a point")?;
-                    let point = RoutePoint { x: hit[0], y: hit[1], z: hit[2], bank: p.bank };
+                    let point = RoutePoint { x: hit[0], y: hit[1], z: hit[2], bank: p.bank, width: None };
                     return self.doc.add_route_point(k, i + 1, point).map(|_| ());
                 }
                 let after = match picked {
@@ -4754,7 +5100,7 @@ impl TrackTab {
                 .min(n - 1);
                 let p = self.doc.layout.points[after];
                 let hit = self.plane_spot(size, mouse, [p.x, p.y, p.z]).ok_or("aim at the grid to add a point")?;
-                let point = LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0 };
+                let point = LayoutPoint { x: hit[0], y: hit[1], z: hit[2], bank: 0.0, width: None, pitch: None, turn: None };
                 self.doc.insert_point(after, point).map(|_| ())
             }
         }
@@ -4783,8 +5129,9 @@ impl TrackTab {
             return;
         }
         let centre = self.doc.selection().and_then(|i| self.doc.layout.points.get(i)).map_or(self.camera.target, |p| [p.x, p.y, p.z]);
-        if self.view3d.keys.fly(ctx, &mut self.camera, &mut self.free_camera, self.view3d.fly_speed, centre, self.drag.is_some()) && self.free_camera {
+        if self.view3d.keys.fly(ctx, &mut self.camera, &mut self.free_camera, self.view3d.fly_speed, centre, self.drag.is_some(), self.view3d.flying) && self.free_camera {
             self.view3d.swing = None;
+            view3d::camera_moved(ctx);
         }
     }
 
@@ -4806,9 +5153,88 @@ pub fn outline(tris: &[Tri]) -> Vec<(V3, V3)> {
     edges.into_values().filter(|e| e.2 == 1).map(|(a, b, _)| (a, b)).collect()
 }
 
+/// Rows for the sizes of a tube that grows or narrows along its length (grid
+/// rows of [`fields`]); whether one was changed. A tunnel has none.
+fn size_fields(ui: &mut egui::Ui, section: &mut gx_track::generate::ShapeSection) -> bool {
+    use gx_track::generate::{MAX_RADIUS, Shape, TubeSize};
+    if matches!(section.shape, Shape::Tunnel { .. } | Shape::Road) {
+        return false;
+    }
+    let half = matches!(section.shape, Shape::HalfPipe { .. });
+    let (mut changed, mut remove) = (false, None);
+    for k in 0..section.sizes.len() {
+        // (Each stays between its neighbours.)
+        let least = k.checked_sub(1).map_or(0.0, |j| section.sizes[j].at) * 100.0;
+        let most = section.sizes.get(k + 1).map_or(1.0, |s| s.at) * 100.0;
+        let size = &mut section.sizes[k];
+        ui.label("Size").on_hover_text("How big the tube is at one place of it. It eases from each size to the next; two sizes at one place make a step");
+        ui.horizontal_wrapped(|ui| {
+            let mut at = size.at * 100.0;
+            if ui.add(egui::DragValue::new(&mut at).speed(0.5).range(least..=most).max_decimals(1).prefix("at ").suffix(" %")).on_hover_text("Where, from the tube's start (0) to its end (100)").changed() {
+                size.at = (at / 100.0).clamp(0.0, 1.0);
+                changed = true;
+            }
+            changed |= ui.add(egui::DragValue::new(&mut size.radius).speed(1.0).range(10.0..=MAX_RADIUS).max_decimals(1).prefix("r ")).on_hover_text("Radius there").changed();
+            if half {
+                let mut depth = size.depth.unwrap_or(1.0) * 100.0;
+                if ui.add(egui::DragValue::new(&mut depth).speed(1.0).range(0.0..=150.0).max_decimals(0).prefix("depth ").suffix(" %")).on_hover_text("How deep it is: 100 % is round, 0 % flat road").changed() {
+                    size.depth = (depth != 100.0).then_some(depth / 100.0);
+                    changed = true;
+                }
+                let mut closed = size.closed.unwrap_or(0.5) * 100.0;
+                if ui.add(egui::DragValue::new(&mut closed).speed(1.0).range(50.0..=100.0).max_decimals(0).prefix("closed ").suffix(" %")).on_hover_text("How much of the circle there is: 50 % is half a pipe, 100 % a whole one").changed() {
+                    size.closed = (closed != 50.0).then_some(closed / 100.0);
+                    changed = true;
+                }
+            }
+            changed |= ui.check(&mut size.straight, "straight").on_hover_text("Go straight to the next size, not eased").changed();
+            if ui.small_button("🗑").on_hover_text("Remove this size").clicked() {
+                remove = Some(k);
+            }
+        });
+        ui.end_row();
+    }
+    if let Some(k) = remove {
+        section.sizes.remove(k);
+        changed = true;
+        // One left is one size all along.
+        if let [last] = section.sizes[..]
+            && last.depth.is_none()
+            && last.closed.is_none()
+        {
+            section.shape = section.shape.sized(last.radius);
+            section.sizes.clear();
+        }
+    }
+    ui.label("");
+    if ui.small_button("+ Size").on_hover_text("Let the tube grow, narrow or step along its length").clicked() {
+        let own = TubeSize { at: 0.0, radius: section.shape.radius().unwrap_or(60.0), depth: None, closed: None, straight: false };
+        match section.sizes.last().copied() {
+            None => section.sizes = vec![own, TubeSize { at: 0.5, radius: (own.radius * 1.5).min(MAX_RADIUS), ..own }, TubeSize { at: 1.0, ..own }],
+            // In the middle of the widest space between two.
+            Some(last) => {
+                let mut ends: Vec<TubeSize> = section.sizes.clone();
+                ends.insert(0, TubeSize { at: 0.0, ..section.sizes[0] });
+                ends.push(TubeSize { at: 1.0, ..last });
+                let widest = (0..ends.len() - 1).max_by(|&a, &b| (ends[a + 1].at - ends[a].at).total_cmp(&(ends[b + 1].at - ends[b].at))).unwrap_or(0);
+                let (a, b) = (ends[widest], ends[widest + 1]);
+                section.sizes.insert(widest, TubeSize { at: (a.at + b.at) / 2.0, radius: (a.radius + b.radius) / 2.0, ..a });
+            }
+        }
+        changed = true;
+    }
+    ui.end_row();
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod ease;
+    mod ground;
+    mod share;
+    mod strip;
 
     fn layout() -> Layout {
         serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap()
@@ -4863,7 +5289,11 @@ mod tests {
             tex_mesh_loading: None,
             tex_mesh_failed: HashSet::new(),
             tex_mesh_revision: 0,
-            object_tex_view: crate::tex_view::TexView::over_scene(),
+            object_tex_view: Default::default(),
+            sky: Default::default(),
+            course: Default::default(),
+            road_art: Default::default(),
+            moving_tex_view: Default::default(),
             library: None,
             objects: Vec::new(),
             object_space: crate::object_xform::TransformSpace::World,
@@ -4874,11 +5304,17 @@ mod tests {
             draw: None,
             draw_refusal: None,
             road_draw: None,
+            road_put_away: None,
+            failure: String::new(),
+            first_lap: first_lap::FirstLap { raced: true, ..Default::default() },
             join: None,
             notices_open: false,
+            goals_open: false,
             import: None,
+            to_normal: None,
             bar: None,
             mode: Default::default(),
+            chosen: Default::default(),
             pointer_lap: None,
             pointer: None,
             focus: Default::default(),
@@ -4891,11 +5327,13 @@ mod tests {
             guides_changed: false,
             pack_export: Default::default(),
             object_tris_cache: None,
+            placed: None,
             studio_open: false,
             studio_section: Default::default(),
-            studio_state: Default::default(),
+            studio: Default::default(),
             stamp: None,
             paint_brush: None,
+            placing: None,
             eyedropper: false,
             stamp_align_default: true,
             stamp_rand_default: false,
@@ -4903,6 +5341,7 @@ mod tests {
             array_dialog: None,
             in_course_open: false,
             file_dialog_rx: None,
+            look_rx: None,
             saved_at: None,
             stored_views: [None; 9],
             test_entry: Default::default(),
@@ -4910,6 +5349,7 @@ mod tests {
             side: SideTab::default(),
             side_right: SideTab::Filter,
             folded: [false; 2],
+            open_side: None,
             side_was_auto: false,
             lap_was_open: false,
             patched_profile: None,
@@ -4919,6 +5359,7 @@ mod tests {
             cursor_across: None,
             keep_builds: KEEP_BUILDS,
             rivals: 29,
+            muted: false,
             dock: Default::default(),
             stored_dock: Default::default(),
             settings: None,
@@ -4944,9 +5385,11 @@ mod tests {
             }
         }
         let running = Arc::new(std::sync::Mutex::new((String::new(), Instant::now())));
-        let watched = running.clone();
+        // (It ends with the test: slower ones may still be running after it.)
+        let watched = Arc::downgrade(&running);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
+            let Some(watched) = watched.upgrade() else { return };
             let now = watched.lock().unwrap();
             if now.1.elapsed() > Duration::from_secs(60) {
                 eprintln!("hangs: {}", now.0);
@@ -5057,6 +5500,16 @@ mod tests {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
     }
 
+    #[test]
+    fn a_shifted_key_pressed_within_one_frame_is_not_the_plain_key() {
+        let (ctx, mut tab) = (egui::Context::default(), test_tab(layout()));
+        frame(&ctx, &mut tab, vec![]);
+        let quick = egui::Event::Key { key: egui::Key::P, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+        // (Shift is up again when the frame is drawn.)
+        let _ = ctx.run(egui::RawInput { events: vec![quick], ..Default::default() }, |ctx| tab.ui(ctx));
+        assert!(tab.view3d.sim.is_some() && tab.view3d.play.is_none());
+    }
+
     /// Click at `pos` (press and release in one frame each) with `modifiers`.
     fn click(ctx: &egui::Context, tab: &mut TrackTab, pos: egui::Pos2, modifiers: egui::Modifiers) {
         frame_with(ctx, tab, vec![egui::Event::PointerMoved(pos), button(pos, true)], modifiers);
@@ -5070,8 +5523,8 @@ mod tests {
         }
     }
 
-    /// A tab over a plain lap with no items, its timeline laid out, snap off.
-    fn timeline_tab() -> (egui::Context, TrackTab, timeline::Axis, RowMap) {
+    /// A tab over a plain lap with no items, its strip laid out, snap off.
+    fn timeline_tab() -> (egui::Context, TrackTab) {
         let ctx = egui::Context::default();
         let mut l = layout();
         l.effects = Default::default();
@@ -5079,39 +5532,37 @@ mod tests {
         tab.timeline.snap = false;
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
-        let (axis, map) = tab.timeline_geometry.expect("timeline laid out");
-        (ctx, tab, axis, map)
+        (ctx, tab)
     }
 
     const NONE: egui::Modifiers = egui::Modifiers::NONE;
 
-    #[test]
-    fn double_clicking_a_lane_adds_that_lanes_item_where_clicked() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
-        let at = egui::pos2(axis.x(1000.0), map.y(1)); // Boost lane
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
-        let dash = &tab.doc.layout.effects.dash;
-        assert_eq!(dash.len(), 1, "one boost pad added");
-        assert!((dash[0].at - 1000.0).abs() < 10.0, "{}", dash[0].at);
-        assert_eq!(tab.doc.effect(), Some(EffectRef::Dash(0)));
-        let rails = egui::pos2(axis.x(2500.0), map.y(4));
-        pause(&ctx, &mut tab);
-        click(&ctx, &mut tab, rails, NONE);
-        click(&ctx, &mut tab, rails, NONE);
-        assert_eq!(tab.doc.layout.rails.len(), 1);
-        assert_eq!(tab.doc.layout.rails[0].rails, Rails::None);
-        assert!(tab.doc.undo() && tab.doc.layout.rails.is_empty(), "each add is one undo step");
-        // A single click on empty space only places the cursor.
-        pause(&ctx, &mut tab);
-        click(&ctx, &mut tab, egui::pos2(axis.x(3000.0), map.y(2)), NONE);
-        assert!(tab.doc.layout.effects.recover.is_empty());
-        assert!(tab.timeline.cursor.is_some_and(|c| (c - 3000.0).abs() < 10.0));
+    /// Where the strip is.
+    fn strip(tab: &TrackTab) -> StripMap {
+        tab.timeline_geometry.clone().expect("the strip is laid out")
     }
 
-    /// A tab with one branch (from lap 1000), previewed, with its timeline
-    /// geometry (route B lanes are rows 7 to 9).
-    fn branch_tab() -> (egui::Context, TrackTab, timeline::Axis, RowMap) {
+    /// `d` along item `id`'s road (on a branch's: counted on from its fork),
+    /// at the item's height on the strip.
+    fn on(tab: &TrackTab, id: EffectRef, d: f32) -> egui::Pos2 {
+        let map = strip(tab);
+        let (_, axis, y) = map.items.iter().find(|i| i.0 == id).expect("the item is on the strip");
+        egui::pos2(axis.x(d), *y)
+    }
+
+    /// An empty spot of the strip's pads row (0) or road row (1), `d` along the lap.
+    fn bare(tab: &TrackTab, row: usize, d: f32) -> egui::Pos2 {
+        let map = strip(tab);
+        egui::pos2(map.axis.x(d), map.empty[row])
+    }
+
+    fn ruler(tab: &TrackTab, d: f32) -> egui::Pos2 {
+        let map = strip(tab);
+        egui::pos2(map.axis.x(d), map.ruler)
+    }
+
+    /// A tab with one branch (from lap 1000), previewed.
+    fn branch_tab() -> (egui::Context, TrackTab) {
         let ctx = egui::Context::default();
         let mut l = layout();
         l.effects = Default::default();
@@ -5123,8 +5574,7 @@ mod tests {
         for _ in 0..3 {
             frame(&ctx, &mut tab, vec![]);
         }
-        let (axis, map) = tab.timeline_geometry.expect("timeline laid out");
-        (ctx, tab, axis, map)
+        (ctx, tab)
     }
 
     /// Re-run the preview for the current layout (tests have no worker).
@@ -5133,74 +5583,56 @@ mod tests {
     }
 
     #[test]
-    fn route_b_pads_are_added_dragged_and_removed_in_the_timeline() {
-        let (ctx, mut tab, axis, _) = branch_tab();
+    fn what_is_on_a_branchs_road_is_added_dragged_and_removed_on_its_bar() {
+        let (ctx, mut tab) = branch_tab();
         let length = tab.route_length(0).unwrap();
-        // Route A is shown first, with the lap's lanes only.
-        assert_eq!((tab.timeline.route, axis.lap), (None, tab.samples().unwrap().1.last().unwrap().distance));
-        let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("Route") && text.contains("B1") && !text.contains("route B of branch"), "{text}");
-        // Flip to branch 0's route B: its own timeline, 0 at the fork.
-        tab.show_route(Some(0));
-        frame(&ctx, &mut tab, vec![]);
-        frame(&ctx, &mut tab, vec![]);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        // Still the lap's ruler, zoomed to route B's band (fork to merge).
         let fork = tab.doc.layout.branches[0].from;
-        let lap = tab.samples().unwrap().1.last().unwrap().distance;
-        assert_eq!(axis.lap, lap);
-        assert!(axis.view.0 < fork && axis.view.0 > fork - 400.0 && axis.view.1 > fork + length && axis.view.1 < fork + length + 400.0, "{:?}", axis.view);
-        let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("route B of branch 0") && text.contains("fork") && text.contains("merge"), "{text}");
-        // Outside the band nothing is added: before the fork, past the merge.
-        for off in [fork - 60.0, fork + length + 60.0] {
-            let at = egui::pos2(axis.x(off), map.y(0));
-            click(&ctx, &mut tab, at, NONE);
-            click(&ctx, &mut tab, at, NONE);
-            assert!(tab.doc.layout.branches[0].effects.is_empty() && tab.doc.layout.effects.is_empty(), "nothing added at {off}");
-            assert!(tab.status.contains("off route B"), "{}", tab.status);
-            pause(&ctx, &mut tab);
-        }
-        // Rails and profiles only where the two roads are apart.
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        let apart = tab.preview.routes[0].apart.expect("the roads part");
-        assert!(apart.0 > 20.0 && apart.1 < length - 20.0, "{apart:?}");
-        let at = egui::pos2(axis.x(fork + apart.0 / 2.0), map.y(3));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
-        assert!(tab.doc.layout.branches[0].rails.is_empty() && tab.status.contains("apart"), "{}", tab.status);
-        pause(&ctx, &mut tab);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        // Double-click its Boost lane 150 from the fork.
-        let at = egui::pos2(axis.x(fork + 150.0), map.y(0));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
+        let bar = EffectRef::Branch(0);
+        // The bar runs from fork to merge, whatever the length of the road itself.
+        let scale = strip(&tab).axis.x(tab.doc.layout.branches[0].to) - on(&tab, bar, fork).x;
+        assert!(scale > 20.0 && length > 0.0);
+        let along = |tab: &TrackTab, d: f32| -> egui::Pos2 {
+            let b = &tab.doc.layout.branches[0];
+            on(tab, EffectRef::Branch(0), b.from + d * (b.to - b.from) / length)
+        };
+        // A click on it puts the cursor on that road; the lap's is left alone.
+        let spot = along(&tab, 150.0);
+        click(&ctx, &mut tab, spot, NONE);
+        assert_eq!((tab.timeline.route, tab.timeline.cursor), (Some(0), None));
+        assert_eq!(tab.doc.effect(), Some(bar));
+        assert!(tab.timeline.route_cursor.is_some_and(|c| (c - fork - 150.0).abs() < 10.0), "{:?}", tab.timeline.route_cursor);
+        // So that is where a pad goes.
+        tab.run_command("add.boost").unwrap();
         let dash = tab.doc.layout.branches[0].effects.dash.clone();
         assert_eq!(dash.len(), 1, "{}", tab.status);
         assert!((dash[0].at - 150.0).abs() < 10.0, "{}", dash[0].at);
         assert!(tab.doc.layout.effects.dash.is_empty(), "not a lap pad");
         assert_eq!(tab.doc.effect(), Some(EffectRef::RouteDash(0, 0)));
-        // And a recover strip in B · Recover.
-        pause(&ctx, &mut tab);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        let at = egui::pos2(axis.x(fork + 300.0), map.y(1));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
+        // Off that road nothing is added; rails and profiles only where the two roads are apart.
+        let route = Some((0, fork, length));
+        for off in [fork - 60.0, fork + length + 60.0] {
+            assert!(tab.add_default(timeline::LaneKind::RouteBoost, off, route).unwrap_err().contains("off the branch's road"));
+        }
+        let apart = tab.preview.routes[0].apart.expect("the roads part");
+        assert!(apart.0 > 20.0 && apart.1 < length - 20.0, "{apart:?}");
+        assert!(tab.add_default(timeline::LaneKind::RouteRails, fork + apart.0 / 2.0, route).unwrap_err().contains("apart"));
+        tab.add_default(timeline::LaneKind::RouteRecover, fork + 300.0, route).unwrap();
         assert_eq!(tab.doc.effect(), Some(EffectRef::RouteRecover(0, 0)));
         let strip = tab.doc.layout.branches[0].effects.recover[0].clone();
-        assert!((strip.from - 300.0).abs() < 10.0 && strip.to - strip.from == 150.0, "{strip:?}");
+        assert!((strip.from - 300.0).abs() < 1.0 && strip.to - strip.from == 150.0, "{strip:?}");
         // Drag the boost pad 200 along: its distance from the fork follows.
         pause(&ctx, &mut tab);
-        // (The status line may have moved the timeline.)
-        let (axis, map) = tab.timeline_geometry.unwrap();
+        let pad = EffectRef::RouteDash(0, 0);
         let d0 = tab.doc.layout.branches[0].effects.dash[0].at;
-        let y = map.y(0);
-        drag(&ctx, &mut tab, egui::pos2(axis.x(fork + d0), y), egui::pos2(axis.x(fork + d0 + 200.0), y), NONE);
+        let (press, to) = (on(&tab, pad, fork + d0), on(&tab, pad, fork + d0 + 200.0));
+        drag(&ctx, &mut tab, press, to, NONE);
         let d1 = tab.doc.layout.branches[0].effects.dash[0].at;
         assert!((d1 - d0 - 200.0).abs() < 12.0, "{d0} -> {d1}");
         // Dragged far right it stops at route B's end.
         pause(&ctx, &mut tab);
-        drag(&ctx, &mut tab, egui::pos2(axis.x(fork + d1), y), egui::pos2(axis.x(fork + length) + 400.0, y), NONE);
+        let press = on(&tab, pad, fork + d1);
+        let past = egui::pos2(along(&tab, length).x + 300.0, press.y);
+        drag(&ctx, &mut tab, press, past, NONE);
         let d2 = tab.doc.layout.branches[0].effects.dash[0].at;
         assert!(d2 <= length && d2 > length - 30.0, "{d2} of {length}");
         // The edited layout still builds, with the pads on route B.
@@ -5228,15 +5660,8 @@ mod tests {
         assert_eq!(tab.doc.effect(), Some(EffectRef::RouteDash(0, 2)));
         assert!((tab.doc.layout.branches[0].effects.dash[2].at - 70.0).abs() < 0.01, "its start (centre − 10) at 60 from the fork");
         assert!(tab.doc.layout.effects.dash.is_empty());
-        // The view's cursor is its own: a click on its ruler leaves the lap's.
-        pause(&ctx, &mut tab);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        let fork = tab.doc.layout.branches[0].from;
-        click(&ctx, &mut tab, egui::pos2(axis.x(fork + 200.0), map.top - 30.0), NONE);
-        assert_eq!(tab.timeline.cursor, None, "route A's cursor is untouched");
-        assert!(tab.timeline.route_state.1.is_some_and(|c| (c - fork - 200.0).abs() < 10.0), "{:?}", tab.timeline.route_state);
         // Deleting the branch takes its pads and the selection with it, and
-        // the timeline falls back to route A.
+        // the cursor falls back to the lap.
         tab.doc.remove_items(&[EffectRef::Branch(0)]);
         assert!(tab.doc.layout.branches.is_empty() && tab.doc.selected().is_empty());
         repreview(&mut tab, 10);
@@ -5245,19 +5670,13 @@ mod tests {
     }
 
     #[test]
-    fn route_b_rail_stretches_are_added_and_dragged_in_its_view() {
-        let (ctx, mut tab, _, _) = branch_tab();
+    fn rails_stretches_are_added_and_resized_on_a_branchs_bar() {
+        let (ctx, mut tab) = branch_tab();
         let length = tab.route_length(0).unwrap();
-        tab.show_route(Some(0));
-        frame(&ctx, &mut tab, vec![]);
-        frame(&ctx, &mut tab, vec![]);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        // Double-click the Rails lane (the fourth) in the middle of route B.
         let fork = tab.doc.layout.branches[0].from;
         let middle = (length / 2.0 - 100.0).round();
-        let at = egui::pos2(axis.x(fork + middle), map.y(3));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
+        tab.add_default(timeline::LaneKind::RouteRails, fork + middle, Some((0, fork, length))).unwrap();
+        frame(&ctx, &mut tab, vec![]);
         let rails = tab.doc.layout.branches[0].rails.clone();
         assert_eq!(rails.len(), 1, "{}", tab.status);
         assert!((rails[0].from - middle).abs() < 10.0 && rails[0].to - rails[0].from == 200.0 && rails[0].rails == Rails::None, "{rails:?}");
@@ -5267,12 +5686,13 @@ mod tests {
         repreview(&mut tab, 5);
         assert!(tab.preview.issues.iter().all(|i| i.severity != gx_track::layout::Severity::Error), "{:?}", tab.preview.issues);
         let track = tab.doc.layout.track().unwrap();
-        assert!(track.runs().iter().any(|r| r.stage.route_rails == Rails::None));
+        assert!(track.runs().iter().any(|r| r.stage.routes.iter().flatten().any(|b| b.rails == Rails::None)));
         // Drag its end 40 further.
-        pause(&ctx, &mut tab);
-        let (axis, map) = tab.timeline_geometry.unwrap();
+        let id = EffectRef::RouteRail(0, 0);
         let end = tab.doc.layout.branches[0].rails[0].to;
-        drag(&ctx, &mut tab, egui::pos2(axis.x(fork + end) - 1.0, map.y(3)), egui::pos2(axis.x(fork + end + 40.0) - 1.0, map.y(3)), NONE);
+        frame(&ctx, &mut tab, vec![]);
+        let (press, to) = (on(&tab, id, fork + end) - egui::vec2(1.0, 0.0), on(&tab, id, fork + end + 40.0) - egui::vec2(1.0, 0.0));
+        drag(&ctx, &mut tab, press, to, NONE);
         let after = tab.doc.layout.branches[0].rails[0];
         assert!((after.to - end - 40.0).abs() < 8.0 && after.from == rails[0].from, "{after:?}");
         // Removing the branch's item leaves the branch.
@@ -5281,19 +5701,12 @@ mod tests {
     }
 
     #[test]
-    fn route_b_profiles_are_added_in_its_view_and_previewed_raised() {
-        let (ctx, mut tab, _, _) = branch_tab();
+    fn route_b_profiles_are_added_and_previewed_raised() {
+        let (_, mut tab) = branch_tab();
         let length = tab.route_length(0).unwrap();
-        tab.show_route(Some(0));
-        frame(&ctx, &mut tab, vec![]);
-        frame(&ctx, &mut tab, vec![]);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        // Double-click the Profiles lane (the fifth) in the middle of route B.
         let fork = tab.doc.layout.branches[0].from;
         let from = (length / 2.0 - 150.0).round();
-        let at = egui::pos2(axis.x(fork + from), map.y(4));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
+        tab.add_default(timeline::LaneKind::RouteProfiles, fork + from, Some((0, fork, length))).unwrap();
         let profiles = tab.doc.layout.branches[0].profiles.clone();
         assert_eq!(profiles.len(), 1, "{}", tab.status);
         assert!((profiles[0].from - from).abs() < 10.0 && profiles[0].to - profiles[0].from == 300.0, "{profiles:?}");
@@ -5301,13 +5714,13 @@ mod tests {
         assert!(tab.doc.layout.profiles.is_empty(), "not a lap profile");
         repreview(&mut tab, 5);
         assert!(tab.preview.issues.iter().all(|i| i.severity != gx_track::layout::Severity::Error), "{:?}", tab.preview.issues);
-        assert!(tab.doc.layout.track().unwrap().runs().iter().any(|r| r.stage.route_profile.is_some()));
+        assert!(tab.doc.layout.track().unwrap().runs().iter().any(|r| r.stage.routes.iter().flatten().any(|b| b.profile.is_some())));
         tab.doc.remove_selected();
         assert!(tab.doc.layout.branches[0].profiles.is_empty());
     }
 
     #[test]
-    fn route_b_tube_sections_are_added_in_its_view() {
+    fn route_b_tube_sections_are_added() {
         let ctx = egui::Context::default();
         let mut l: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-branches.json")).unwrap();
         l.branches.truncate(1);
@@ -5316,16 +5729,11 @@ mod tests {
         for _ in 0..3 {
             frame(&ctx, &mut tab, vec![]);
         }
-        tab.show_route(Some(0));
-        frame(&ctx, &mut tab, vec![]);
-        frame(&ctx, &mut tab, vec![]);
-        let (axis, map) = tab.timeline_geometry.unwrap();
         let fork = tab.doc.layout.branches[0].from;
         let apart = tab.preview.routes[0].apart.unwrap();
-        // Double-click the Shape lane (the sixth) a little into the apart part.
-        let at = egui::pos2(axis.x(fork + apart.0 + 60.0), map.y(5));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
+        let route = Some((0, fork, tab.route_length(0).unwrap()));
+        // A little into the part where the roads are apart.
+        tab.add_default(timeline::LaneKind::RouteShape, fork + apart.0 + 60.0, route).unwrap();
         let sections = tab.doc.layout.branches[0].sections.clone();
         assert_eq!(sections.len(), 1, "{}", tab.status);
         assert_eq!(tab.doc.effect(), Some(EffectRef::RouteSection(0, 0)));
@@ -5335,20 +5743,16 @@ mod tests {
         repreview(&mut tab, 5);
         assert!(tab.preview.issues.iter().all(|i| i.severity != gx_track::layout::Severity::Error), "{:?}", tab.preview.issues);
         let track = tab.doc.layout.track().unwrap();
-        assert_eq!(track.runs().iter().filter(|r| r.stage.route_kind != gx_track::generate::StageKind::Road).count(), 5);
+        assert_eq!(track.runs().iter().filter(|r| r.stage.routes.iter().flatten().any(|b| b.kind != gx_track::generate::StageKind::Road)).count(), 5);
         // In the overlap near the fork a tube is refused.
-        pause(&ctx, &mut tab);
-        let (axis, map) = tab.timeline_geometry.unwrap();
-        let at = egui::pos2(axis.x(fork + apart.0 / 2.0), map.y(5));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
+        let refused = tab.add_default(timeline::LaneKind::RouteShape, fork + apart.0 / 2.0, route).unwrap_err();
         assert_eq!(tab.doc.layout.branches[0].sections.len(), 1);
-        assert!(tab.status.contains("apart"), "{}", tab.status);
+        assert!(refused.contains("apart"), "{refused}");
     }
 
     #[test]
     fn route_b_pads_are_picked_dragged_and_added_in_3d() {
-        let (ctx, mut tab, _, _) = branch_tab();
+        let (ctx, mut tab) = branch_tab();
         let length = tab.route_length(0).unwrap();
         // A spot on route B whose screen position is clear of every control
         // point (their handles win over pads).
@@ -5418,20 +5822,6 @@ mod tests {
         assert!(matches!(tab.timeline.menu, Some(timeline_ui::MenuTarget::Route(0, d)) if (d - start - 200.0).abs() < 16.0), "{:?}", tab.timeline.menu);
     }
 
-    #[test]
-    fn double_clicking_the_branch_lane_adds_a_valid_branch() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
-        let at = egui::pos2(axis.x(1000.0), map.y(6));
-        click(&ctx, &mut tab, at, NONE);
-        click(&ctx, &mut tab, at, NONE);
-        let branches = &tab.doc.layout.branches;
-        assert_eq!(branches.len(), 1, "one branch added");
-        assert!((branches[0].from - 1000.0).abs() < 10.0 && branches[0].points.len() == 4, "{:?}", branches[0]);
-        assert_eq!(tab.doc.effect(), Some(EffectRef::Branch(0)));
-        assert!(tab.doc.layout.track().is_ok());
-        assert!(tab.doc.undo() && tab.doc.layout.branches.is_empty(), "one undo step");
-    }
-
     fn route_px(tab: &TrackTab, k: usize, f: f32) -> egui::Pos2 {
         let rect = tab.view_rect.unwrap();
         let samples = &tab.preview.routes.iter().find(|r| r.k == k).expect("route samples").samples;
@@ -5499,17 +5889,17 @@ mod tests {
         let samples = tab.preview.routes[0].samples.clone();
         let along = |f: f32| samples[((samples.len() - 1) as f32 * f) as usize].distance;
         assert_eq!((tab.timeline.route, tab.timeline.cursor), (Some(0), None), "{rect:?} then {:?}", tab.view_rect);
-        let cursor = tab.timeline.route_state.1.expect("a cursor on route B");
+        let cursor = tab.timeline.route_cursor.expect("a cursor on route B");
         assert!((cursor - fork - along(0.36)).abs() < 30.0, "{cursor} against {}", fork + along(0.36));
         // Shift+click further along: a stretch of route B from the cursor.
         pause(&ctx, &mut tab);
         let further = route_px(&tab, 0, 0.65);
         click(&ctx, &mut tab, further, egui::Modifiers::SHIFT);
-        let (from, to) = tab.timeline.route_state.2.expect("a stretch on route B");
+        let (from, to) = tab.timeline.route_range.expect("a stretch on route B");
         assert!((from - cursor).abs() < 1.0 && (to - fork - along(0.65)).abs() < 30.0, "{from}..{to}");
         assert_eq!((tab.timeline.range, tab.doc.effect()), (None, Some(EffectRef::Branch(0))));
         // With the cursor on route B, Add boost puts the pad on that route there.
-        tab.timeline.route_state.2 = None;
+        tab.timeline.route_range = None;
         tab.run_command("add.boost").unwrap();
         let pads = &tab.doc.layout.branches[0].effects.dash;
         assert_eq!((pads.len(), tab.doc.layout.effects.dash.len()), (1, layout().effects.dash.len()), "{}", tab.status);
@@ -5536,12 +5926,12 @@ mod tests {
         let steps = tab.doc.history().len();
         // A stretch marked on route B (the timeline shows that route).
         tab.timeline.route = Some(0);
-        tab.timeline.route_state.1 = Some(fork + middle - 60.0);
-        tab.timeline.route_state.2 = Some((fork + middle - 60.0, fork + middle + 60.0));
+        tab.timeline.route_cursor = Some(fork + middle - 60.0);
+        tab.timeline.route_range = Some((fork + middle - 60.0, fork + middle + 60.0));
         tab.run_command("road.gap").unwrap();
         let gaps = tab.doc.layout.branches[0].gaps.clone();
         assert!(gaps.len() == 1 && (gaps[0].from - (middle - 60.0)).abs() < 0.01 && (gaps[0].to - (middle + 60.0)).abs() < 0.01, "{gaps:?} {}", tab.status);
-        assert!(tab.doc.layout.gaps.is_empty() && tab.doc.history().len() == steps + 1 && tab.status.contains("branch 0"), "{}", tab.status);
+        assert!(tab.doc.layout.gaps.is_empty() && tab.doc.history().len() == steps + 1 && tab.status.contains("branch B1"), "{}", tab.status);
         // It previews and builds; the branch's rows list it.
         let result = compute_preview(2, &tab.doc.layout, None, &[]);
         assert!(result.issues.iter().all(|i| i.severity != gx_track::layout::Severity::Error), "{:?}", result.issues);
@@ -5551,8 +5941,8 @@ mod tests {
         // Refused with the reason, and nothing left behind: at the fork
         // (the roads overlap there), and over the first gap.
         let before = tab.doc.layout.clone();
-        tab.timeline.route_state.2 = None;
-        tab.timeline.route_state.1 = Some(fork);
+        tab.timeline.route_range = None;
+        tab.timeline.route_cursor = Some(fork);
         let refused = tab.run_command("road.gap").unwrap_err();
         assert!(refused.contains("no gap there") && tab.doc.layout == before, "{refused}");
         assert!(tab.doc.add_route_gap(0, middle, middle + 150.0).unwrap_err().contains("overlap"));
@@ -5585,11 +5975,11 @@ mod tests {
         drop(text);
         frame(&ctx, &mut tab, vec![]);
         let text = frame_text(&ctx, &mut tab, vec![]);
-        // The Filter tab is up, the other groups are shut, and the branch is
+        // The Outliner is up, the other groups are shut, and the branch is
         // open on that stretch: the pad and the gap there, not the pad before it.
         assert!(tab.tab_shown(SideTab::Filter) && tab.filter.open == [crate::track_tab::filter::Group::Branches], "{:?}", tab.filter.open);
         assert_eq!(tab.stretch_items(), [EffectRef::Branch(0), EffectRef::RouteDash(0, 1)]);
-        assert!(text.contains("On branch 0's road") && text.contains("· 1 item(s)") && text.contains("Branches · 1 of 1"), "{text}");
+        assert!(text.contains("On branch B1,") && text.contains("· 1 item(s)") && text.contains("Branches · 1 of 1"), "{text}");
         assert!(text.contains("at 3") && !text.contains("at 1") && text.contains("120 long"), "{text}");
         assert!(!text.contains("Route B's points"), "only what lies on the stretch");
         // The stretch put the editor in Surface mode: G is still the gap
@@ -5667,7 +6057,7 @@ mod tests {
         tab.doc.add_route_clip(0, crate::items::Clip::Surface(gx_track::generate::SurfacePatch { layer: gx_formats::coli_layout::SURFACE_JUMP, from: length * 0.6, to: length * 0.6 + 40.0, lateral: 0.0, width: 40.0, hidden: false })).unwrap();
         assert!(tab.route_items_on(0, length * 0.4, length * 0.7).contains(&EffectRef::RouteSurface(0, 0)));
         // Show all: the stretch is cleared and everything is listed again.
-        tab.timeline.route_state.2 = None;
+        tab.timeline.route_range = None;
         assert!(tab.stretch_items().is_empty() && tab.listed_route_stretch(0).is_none());
     }
 
@@ -6013,6 +6403,20 @@ mod tests {
         text
     }
 
+    /// Where a button (or any text) that reads `label` was drawn.
+    fn text_at(ctx: &egui::Context, tab: &mut TrackTab, label: &str) -> egui::Pos2 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+        let output = ctx.run(input, |ctx| tab.ui(ctx));
+        output.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("no {label:?} on screen"))
+    }
+
     #[test]
     fn drawing_shows_a_controls_box_with_the_current_step_and_refusals() {
         let ctx = egui::Context::default();
@@ -6074,14 +6478,15 @@ mod tests {
 
     #[test]
     fn ctrl_shift_and_box_select_then_delete_removes_them_all() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
+        let (ctx, mut tab) = timeline_tab();
         for at in [800.0, 1600.0, 2400.0, 3200.0] {
             tab.doc.add_clip(timeline_ui::default_clip(timeline::LaneKind::Boost, at, 0)).unwrap();
         }
         tab.doc.add_clip(timeline_ui::default_clip(timeline::LaneKind::Recover, 2000.0, 0)).unwrap();
         tab.doc.select_effect(None);
         frame(&ctx, &mut tab, vec![]);
-        let dash = |d: f32| egui::pos2(axis.x(d), map.y(1));
+        let spots: Vec<egui::Pos2> = (0..4).map(|k| on(&tab, EffectRef::Dash(k), 800.0 * (k + 1) as f32)).collect();
+        let dash = |d: f32| spots[(d / 800.0) as usize - 1];
         click(&ctx, &mut tab, dash(800.0), NONE);
         click(&ctx, &mut tab, dash(2400.0), egui::Modifiers::COMMAND);
         assert_eq!(tab.doc.selected(), [EffectRef::Dash(0), EffectRef::Dash(2)]);
@@ -6089,9 +6494,9 @@ mod tests {
         assert_eq!(tab.doc.selected(), [EffectRef::Dash(0)], "Ctrl+click again deselects");
         click(&ctx, &mut tab, dash(3200.0), egui::Modifiers::SHIFT);
         assert_eq!(tab.doc.selected().len(), 4, "Shift+click takes the pads between: {:?}", tab.doc.selected());
-        // Ctrl+drag boxes the Boost and Recover rows around 1500..2500.
+        // Ctrl+drag boxes the pads row around 1500..2500.
         tab.doc.select_effect(None);
-        let (from, to) = (egui::pos2(axis.x(1500.0), map.y(1) - 10.0), egui::pos2(axis.x(2500.0), map.y(2) + 5.0));
+        let (from, to) = (bare(&tab, 0, 1500.0), bare(&tab, 1, 2500.0) - egui::vec2(0.0, 2.0));
         let ctrl = egui::Modifiers::COMMAND;
         frame_with(&ctx, &mut tab, vec![egui::Event::PointerMoved(from), button(from, true)], ctrl);
         for k in 1..=8 {
@@ -6101,7 +6506,8 @@ mod tests {
         let mut boxed = tab.doc.selected().to_vec();
         boxed.sort_by_key(|id| (id.kind(), id.index()));
         assert_eq!(boxed, [EffectRef::Dash(1), EffectRef::Dash(2), EffectRef::Recover(0)]);
-        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(dash(100.0)), key(egui::Key::Delete)]);
+        let off = bare(&tab, 0, 100.0);
+        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(off), key(egui::Key::Delete)]);
         assert_eq!(tab.doc.layout.effects.dash.len(), 2);
         assert!(tab.doc.layout.effects.recover.is_empty());
         assert!(tab.doc.undo() && tab.doc.layout.effects.dash.len() == 4, "one undo step");
@@ -6109,12 +6515,12 @@ mod tests {
 
     #[test]
     fn a_selection_drags_together_and_h_hides_it_off_the_track() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
+        let (ctx, mut tab) = timeline_tab();
         tab.doc.add_clip(timeline_ui::default_clip(timeline::LaneKind::Boost, 1000.0, 0)).unwrap();
         tab.doc.add_clip(timeline_ui::default_clip(timeline::LaneKind::Recover, 2000.0, 0)).unwrap();
         tab.doc.select_all();
         frame(&ctx, &mut tab, vec![]);
-        let (from, to) = (egui::pos2(axis.x(2050.0), map.y(2)), egui::pos2(axis.x(2250.0), map.y(2)));
+        let (from, to) = (on(&tab, EffectRef::Recover(0), 2050.0), on(&tab, EffectRef::Recover(0), 2250.0));
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from), button(from, true)]);
         for k in 1..=8 {
             frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 8.0))]);
@@ -6135,20 +6541,16 @@ mod tests {
         assert!(tab.effect_groups().is_empty(), "hidden items are not drawn in 3D");
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from), key(egui::Key::H)]);
         assert!(!tab.doc.layout.effects.dash[0].hidden);
-        // The lane activator hides a whole lane.
-        click(&ctx, &mut tab, egui::pos2(axis.x0 - timeline_ui::GUTTER + 8.0, map.y(1)), NONE);
-        assert!(tab.doc.layout.effects.dash[0].hidden && !tab.doc.layout.effects.recover[0].hidden);
     }
 
     #[test]
-    fn dragging_empty_space_scrolls_and_leaves_items_alone() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
+    fn dragging_empty_strip_scrolls_and_leaves_items_alone() {
+        let (ctx, mut tab) = timeline_tab();
         tab.doc.add_clip(timeline_ui::default_clip(timeline::LaneKind::Boost, 3000.0, 0)).unwrap();
         tab.doc.select_effect(None);
         tab.timeline.view = Some((1000.0, 2000.0));
         frame(&ctx, &mut tab, vec![]);
-        let (zoomed, _) = tab.timeline_geometry.unwrap();
-        let (from, to) = (egui::pos2(zoomed.x(1500.0), map.y(2)), egui::pos2(zoomed.x(1300.0), map.y(2)));
+        let (from, to) = (bare(&tab, 1, 1500.0), bare(&tab, 1, 1300.0));
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from), button(from, true)]);
         for k in 1..=8 {
             frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 8.0))]);
@@ -6158,20 +6560,14 @@ mod tests {
         assert!((view.0 - 1200.0).abs() < 15.0 && (view.1 - view.0 - 1000.0).abs() < 1e-2, "dragged 200 left scrolls 200 right: {view:?}");
         assert!(tab.doc.selected().is_empty(), "no box selection");
         assert_eq!(tab.doc.layout.effects.dash[0].at, 3000.0);
-        assert_eq!(axis.view, (0.0, axis.lap), "the view was whole before zooming");
     }
 
     #[test]
-    fn branch_nodes_show_on_the_lap_strip_and_take_a_node_after_them() {
-        let (ctx, mut tab, axis, map) = branch_tab();
+    fn a_node_is_added_after_a_branchs_and_a_box_takes_what_it_holds() {
+        let (ctx, mut tab) = branch_tab();
         let branch = tab.doc.layout.branches[0].clone();
         let n = branch.points.len();
         assert!(n >= 2);
-        // Each node has a marker between the fork and the merge; a click selects it.
-        let marker = |i: usize| egui::pos2(axis.x(branch.from + (branch.to - branch.from) * (i as f32 + 1.0) / (n as f32 + 1.0)), map.top - 6.0);
-        click(&ctx, &mut tab, marker(1), NONE);
-        assert_eq!(tab.doc.route_point(), Some((0, 1)), "{}", tab.status);
-        // (A lap node's marker at the same spot wins the click: the lap's nodes come first.)
         tab.doc.select_route_point(0, 0);
         // "Add node after": a node between it and the next, on route B as it is.
         frame(&ctx, &mut tab, vec![]);
@@ -6195,7 +6591,7 @@ mod tests {
 
     #[test]
     fn a_boost_pad_drags_from_the_lap_road_onto_a_branch_road_and_back() {
-        let (ctx, mut tab, _, _) = branch_tab();
+        let (ctx, mut tab) = branch_tab();
         // A pad on the lap road, clear of the control points.
         let nodes = tab.preview.markers.points.clone();
         let home = (nodes[3] + nodes[4]) / 2.0;
@@ -6228,39 +6624,6 @@ mod tests {
         tab.drag = None;
         assert_eq!((tab.doc.layout.effects.dash.len(), tab.doc.layout.branches[0].effects.dash.len()), (1, 0), "{}", tab.status);
         assert!((tab.doc.layout.effects.dash[0].at - home).abs() < 60.0, "{}", tab.doc.layout.effects.dash[0].at);
-    }
-
-    #[test]
-    fn control_points_sit_in_the_points_strip_and_answer_clicks() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
-        let points = tab.preview.markers.points.clone();
-        assert_eq!(points.len(), tab.doc.layout.points.len());
-        let band = map.top - 9.0; // the strip under the ruler
-        let marker = |d: f32| egui::pos2(axis.x(d), band);
-        click(&ctx, &mut tab, marker(points[2]), NONE);
-        assert_eq!(tab.doc.selection(), Some(2), "a click selects the point");
-        assert!(tab.timeline.cursor.is_none(), "not a ruler click");
-        pause(&ctx, &mut tab);
-        let before = tab.camera;
-        click(&ctx, &mut tab, marker(points[3]), NONE);
-        click(&ctx, &mut tab, marker(points[3]), NONE);
-        assert_eq!(tab.doc.selection(), Some(3));
-        assert_ne!(tab.camera, before, "a double-click frames it in 3D");
-        let n = tab.doc.layout.points.len();
-        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(marker(points[3])), key(egui::Key::Delete)]);
-        assert_eq!(tab.doc.layout.points.len(), n - 1, "Delete over the timeline removes the selected point");
-        // Right-click opens the point's menu.
-        let pos = marker(tab.preview.markers.points[1]);
-        let right = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
-        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pos), right(true)]);
-        frame(&ctx, &mut tab, vec![right(false)]);
-        assert_eq!(tab.timeline.menu, Some(timeline_ui::MenuTarget::Point(1)));
-        assert_eq!(tab.doc.selection(), Some(1));
-        frame(&ctx, &mut tab, vec![key(egui::Key::Escape)]);
-        // Between markers the strip still places the cursor.
-        pause(&ctx, &mut tab);
-        click(&ctx, &mut tab, marker((points[0] + points[1]) / 2.0), NONE);
-        assert!(tab.timeline.cursor.is_some());
     }
 
     fn key_down(key: egui::Key, pressed: bool) -> egui::Event {
@@ -6372,6 +6735,80 @@ mod tests {
         frame(ctx, tab, vec![egui::Event::PointerMoved(pos), right(true)]);
         frame(ctx, tab, vec![right(false)]);
         frame(ctx, tab, vec![key(egui::Key::Escape)]);
+    }
+
+    #[test]
+    fn the_goal_and_the_start_go_where_they_are_put() {
+        use gx_track::goal::Goal;
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        frame(&ctx, &mut tab, vec![]);
+        frame(&ctx, &mut tab, vec![]);
+        apply_preview(&mut tab.preview, compute_preview(1, &tab.doc.layout, None, &[]));
+        assert!(tab.run_command("goal.here").is_err() && tab.run_command("goal.start_here").is_err(), "nothing says where");
+        tab.timeline.cursor = Some(1000.0);
+        tab.run_command("goal.here").unwrap();
+        assert_eq!(tab.doc.layout.goal, Some(Goal::Line { at: 1000.0 }));
+        assert_eq!(tab.doc.history().last().unwrap(), "moved the goal");
+        tab.run_command("goal.window").unwrap();
+        frame(&ctx, &mut tab, vec![]);
+        let text = frame_text(&ctx, &mut tab, vec![]);
+        assert!(text.contains("Start line and goals") && text.contains("One goal is 1 lap"), "{text}");
+        // The start line goes to a place with no point: one is put there, and the goal stays where it is on the road.
+        let (steps, before) = (tab.doc.history().len(), tab.doc.layout.clone());
+        tab.timeline.cursor = Some(400.0);
+        tab.run_command("goal.start_here").unwrap();
+        assert_eq!(tab.doc.history().len(), steps + 1, "one undo step");
+        assert_eq!(tab.doc.layout.points.len(), before.points.len() + 1);
+        tab.doc.layout.check_grid_start().unwrap();
+        let Some(Goal::Line { at }) = tab.doc.layout.goal else { panic!("{:?}", tab.doc.layout.goal) };
+        assert!((at - 600.0).abs() < 8.0, "{at}");
+        assert!(tab.doc.undo() && tab.doc.layout == before);
+        // A road beside the lap: its end.
+        let p = |x, z| LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None };
+        tab.doc.add_road(vec![p(5000.0, 0.0), p(5000.0, -900.0)]).unwrap();
+        tab.doc.select_road_point(0, 0);
+        tab.run_command("goal.here").unwrap();
+        assert!(tab.doc.layout.goal.is_none() && tab.doc.layout.goal_road() == Some(0));
+        // What is shown stays the lap without that road.
+        let shown = compute_preview(2, &tab.doc.layout, None, &[]);
+        let plain = compute_preview(3, &before, None, &[]);
+        let lap = |r: &PreviewResult| r.track.as_ref().map(|t| t.1.last().unwrap().distance);
+        assert!(lap(&shown).is_some(), "{:?}", shown.issues);
+        assert_eq!(lap(&shown), lap(&plain));
+        tab.no_goal().unwrap();
+        assert!(!tab.doc.layout.is_one_way());
+        // In an in-game course the start stays.
+        tab.doc.layout.course = Some(gx_track::course::CourseStart { stage: 7, road: None, converted: None, objects: Vec::new(), known: Default::default() });
+        tab.doc.select_point(Some(3));
+        assert!(tab.run_command("goal.start_here").unwrap_err().contains("in-game course"));
+    }
+
+    #[test]
+    fn an_imported_road_takes_the_place_of_the_whole_road_only() {
+        let mut mine = layout();
+        mine.scenery.push(gx_track::layout::Scenery { model: "rock.glb".into(), position: [1.0, 2.0, 3.0], yaw: 0.0, pitch: 0.0, roll: 0.0, scale: 1.0, scale_xyz: None, bake_collision: false, behavior: Default::default() });
+        mine.goal = Some(gx_track::goal::Goal::Line { at: 900.0 });
+        mine.gaps.push(gx_track::generate::GapSection { from: 700.0, to: 800.0 });
+        let mut road = crate::new_track::loop_layout(1600.0, 2600.0, 77.0);
+        road.looks.push(gx_track::layout::RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 0.0, reversed: false, hidden: false, laid: None, marks: Vec::new() });
+        road.max_nodes = Some(19);
+        road.course = Some(gx_track::course::CourseStart { stage: 25, road: None, converted: None, objects: Vec::new(), known: Default::default() });
+        let next = road_import::with_road_of(&mine, road.clone(), true);
+        assert_eq!((&next.points, next.width, next.looks.len()), (&road.points, 77.0, 1));
+        assert_eq!(next.max_nodes, None, "the limit of the slot it came from");
+        assert!(next.gaps.is_empty() && next.goal.is_none() && next.course.is_none() && next.effects.is_empty());
+        assert_eq!(next.scenery, mine.scenery);
+        assert!(road_import::with_road_of(&mine, road.clone(), false).looks.is_empty());
+        // A chapter that ends elsewhere brings its goal; one without road
+        // models has no look to bring.
+        let mut chapter = road.clone();
+        chapter.goal = Some(gx_track::goal::Goal::Line { at: 2000.0 });
+        chapter.looks[0].stage = 49;
+        let next = road_import::with_road_of(&mine, chapter.clone(), true);
+        assert!(next.goal == chapter.goal && next.looks.is_empty());
+        mine.course = Some(gx_track::course::CourseStart { stage: 7, road: None, converted: None, objects: Vec::new(), known: Default::default() });
+        assert_eq!(road_import::with_road_of(&mine, road, true).course.unwrap().stage, 7, "it stands in the surroundings it was in");
     }
 
     #[test]
@@ -6526,7 +6963,7 @@ mod tests {
         // The wheel sets the flying speed while free.
         tab.free_camera = true;
         let distance = tab.camera.distance;
-        frame(&ctx, &mut tab, vec![over, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 120.0), modifiers: Default::default() }]);
+        frame(&ctx, &mut tab, vec![over, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, 3.0), modifiers: Default::default() }]);
         pause(&ctx, &mut tab);
         assert!(tab.view3d.fly_speed > 1.0 && tab.camera.distance == distance, "{}", tab.view3d.fly_speed);
     }
@@ -6752,9 +7189,8 @@ mod tests {
         let mut tab = test_tab(layout());
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
-        let (axis, map) = tab.timeline_geometry.unwrap();
         let strip = tab.doc.layout.effects.recover[0].clone();
-        let over = egui::pos2(axis.x((strip.from + strip.to) / 2.0), map.y(2));
+        let over = on(&tab, EffectRef::Recover(0), (strip.from + strip.to) / 2.0);
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(over)]);
         assert_eq!(tab.view3d.timeline_hover, Some(EffectRef::Recover(0)), "the timeline's hover reaches 3D");
         // Zoomed far from dash plate 0, clicking it in 3D brings it into view.
@@ -6773,44 +7209,43 @@ mod tests {
 
     #[test]
     fn shift_clicking_the_ruler_marks_a_stretch_from_the_cursor() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
-        let ruler = |d: f32| egui::pos2(axis.x(d), map.top - POINTS_TEST - 6.0);
-        click(&ctx, &mut tab, ruler(1000.0), NONE);
+        let (ctx, mut tab) = timeline_tab();
+        let at = ruler(&tab, 1000.0);
+        click(&ctx, &mut tab, at, NONE);
         pause(&ctx, &mut tab);
-        click(&ctx, &mut tab, ruler(1800.0), egui::Modifiers::SHIFT);
+        let at = ruler(&tab, 1800.0);
+        click(&ctx, &mut tab, at, egui::Modifiers::SHIFT);
         let (from, to) = tab.timeline.range.expect("a stretch");
         assert!((from - 1000.0).abs() < 10.0 && (to - 1800.0).abs() < 10.0);
         pause(&ctx, &mut tab);
-        click(&ctx, &mut tab, ruler(3000.0), NONE);
+        let at = ruler(&tab, 3000.0);
+        click(&ctx, &mut tab, at, NONE);
         assert_eq!(tab.timeline.range, None, "a plain click clears it");
     }
 
-    const POINTS_TEST: f32 = 18.0;
-
     #[test]
     fn the_timeline_zooms_scrolls_and_edits_at_the_cursor() {
-        let (ctx, mut tab, axis, map) = timeline_tab();
-        let lap = axis.lap;
-        let pointer = egui::pos2(axis.x(2000.0), map.y(0));
-        // Ctrl+wheel zooms in about the pointer.
-        frame_with(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 120.0), modifiers: egui::Modifiers::COMMAND }], egui::Modifiers::COMMAND);
+        let (ctx, mut tab) = timeline_tab();
+        let lap = strip(&tab).axis.lap;
+        let pointer = bare(&tab, 1, 2000.0);
+        // The wheel zooms in about the pointer.
+        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 120.0), modifiers: NONE }]);
         pause(&ctx, &mut tab); // egui smooths the zoom over a few frames
         let view = tab.timeline.view.expect("zoomed");
         assert!(view.1 - view.0 < lap && view.0 < 2000.0 && view.1 > 2000.0, "{view:?}");
         frame(&ctx, &mut tab, vec![]);
-        let (zoomed, _) = tab.timeline_geometry.unwrap();
-        assert!((zoomed.x(2000.0) - pointer.x).abs() < 3.0, "2000 stays under the pointer");
+        assert!((strip(&tab).axis.x(2000.0) - pointer.x).abs() < 3.0, "2000 stays under the pointer");
         // Z with nothing selected shows the whole lap again.
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(pointer), key(egui::Key::Z)]);
         assert_eq!(tab.timeline.view, None);
         // Click the ruler to place the cursor; split and duplicate act there.
         tab.doc.add_clip(timeline_ui::default_clip(timeline::LaneKind::Recover, 1000.0, 0)).unwrap();
         frame(&ctx, &mut tab, vec![]);
-        let (axis, _) = tab.timeline_geometry.unwrap();
-        click(&ctx, &mut tab, egui::pos2(axis.x(1075.0), map.top - 8.0), NONE);
+        let at = ruler(&tab, 1075.0);
+        click(&ctx, &mut tab, at, NONE);
         assert!(tab.timeline.cursor.is_some_and(|c| (c - 1075.0).abs() < 10.0), "{:?}", tab.timeline.cursor);
         assert_eq!(tab.doc.selected(), [EffectRef::Recover(0)], "the ruler keeps the selection");
-        let over = egui::pos2(axis.x(500.0), map.y(2));
+        let over = bare(&tab, 0, 500.0);
         frame_with(&ctx, &mut tab, vec![egui::Event::PointerMoved(over), key(egui::Key::E)], egui::Modifiers::COMMAND);
         assert_eq!(tab.doc.layout.effects.recover.len(), 2, "split at the cursor");
         frame_with(&ctx, &mut tab, vec![egui::Event::PointerMoved(over), key(egui::Key::D)], egui::Modifiers::COMMAND);
@@ -6863,32 +7298,33 @@ mod tests {
             from: 1500.0,
             to: 3200.0,
             shape: gx_track::generate::Shape::Pipe { radius: 60.0 },
-            transition: 150.0, hidden: false,
+            transition: 150.0,
+            hidden: false,
+            sizes: Vec::new(),
         }];
         let mut tab = test_tab(l);
         // Two frames: egui sizes the panels on the first.
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
-        let (axis, row) = tab.timeline_geometry.expect("timeline laid out");
-        let y = row.y(0); // Shape lane centre
-        let start = egui::pos2(axis.x(2300.0), y);
+        let axis = strip(&tab).axis;
+        let start = on(&tab, EffectRef::Section(0), 2300.0);
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(start), button(start, true)]);
-        let to = egui::pos2(axis.x(2400.0), y);
+        let to = on(&tab, EffectRef::Section(0), 2400.0);
         for k in 1..=10 {
             frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(start + (to - start) * (k as f32 / 10.0))]);
         }
         frame(&ctx, &mut tab, vec![button(to, false)]);
-        let s = tab.doc.layout.sections[0];
+        let s = tab.doc.layout.sections[0].clone();
         let grid = axis.grid();
         assert!((s.from - 1600.0).abs() <= grid / 2.0 + 10.0, "moved by about 100: {s:?}");
         assert_eq!(s.from % grid, 0.0, "snapped to the {grid} grid: {s:?}");
         assert_eq!(tab.doc.effect(), Some(EffectRef::Section(0)));
         assert!(tab.doc.undo() && !tab.doc.can_undo(), "one undo step");
-        // Collapsing hides the lanes.
-        tab.set_timeline_open(&ctx, false);
+        // Folded away, only its arrow is left.
+        tab.set_strip_open(&ctx, false);
         frame(&ctx, &mut tab, vec![]);
         assert!(tab.timeline_geometry.is_none());
-        tab.set_timeline_open(&ctx, true);
+        tab.set_strip_open(&ctx, true);
         frame(&ctx, &mut tab, vec![]);
         assert!(tab.timeline_geometry.is_some());
     }
@@ -6902,11 +7338,9 @@ mod tests {
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
         assert!(tab.preview.issues.iter().all(|i| i.severity != Severity::Error), "{:?}", tab.preview.issues);
-        let (axis, row) = tab.timeline_geometry.expect("timeline laid out");
-        let y = row.y(4); // Rails lane centre
-        let start = egui::pos2(axis.x(2100.0), y);
+        let start = on(&tab, EffectRef::Rail(1), 2100.0);
         frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(start), button(start, true)]);
-        let to = egui::pos2(axis.x(2300.0), y);
+        let to = on(&tab, EffectRef::Rail(1), 2300.0);
         for k in 1..=10 {
             frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(start + (to - start) * (k as f32 / 10.0))]);
         }
@@ -7094,6 +7528,164 @@ mod tests {
         assert_eq!(tab.doc.layout, original, "two undo steps");
     }
 
+    /// The Road look panel marks a part by itself, a look goes on that part
+    /// only, and the view shows it in the other modes too.
+    #[test]
+    fn a_part_of_the_road_gets_a_look_of_its_own() {
+        let mut tab = test_tab(crate::presets::demo());
+        assert!(!tab.road_is_textured());
+        tab.set_mode(commands::Mode::Texture);
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut tab, vec![]);
+        let whole = tab.look_target().unwrap();
+        assert!(whole.2);
+        let at = text_at(&ctx, &mut tab, "One part");
+        click(&ctx, &mut tab, at, NONE);
+        let (from, to, all) = tab.look_target().unwrap();
+        assert!(!all && to - from > 100.0 && to < whole.1, "{from} {to}");
+        assert!(crate::camera::norm_len(crate::camera::sub(tab.camera.eye(), tab.samples().unwrap().1[0].centre)) < 200.0, "the camera is there");
+        let design = tab.road_design().unwrap();
+        let name = tab.draw_stretch(Some(design), from, to).unwrap();
+        assert!(name.is_some());
+        let used = &tab.doc.layout.design_uses;
+        assert_eq!((used.len(), used[0].from, used[0].to), (1, from, to));
+        tab.set_mode(commands::Mode::Track);
+        assert!(tab.road_is_textured(), "seen in Track mode too");
+        tab.run_command("view.textured_road").unwrap();
+        assert!(!tab.road_is_textured(), "and can be switched off");
+    }
+
+    #[test]
+    fn the_first_lap_goes_from_an_open_field_to_a_race() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(crate::presets::Starter::draw_your_own().layout);
+        frame(&ctx, &mut tab, vec![]);
+        assert!(!frame_text(&ctx, &mut tab, vec![]).contains("Your first lap"), "a track that was raced has no guide");
+        // Help → First lap guide.
+        tab.run_command("help.first_lap").unwrap();
+        frame(&ctx, &mut tab, vec![]);
+        let text = frame_text(&ctx, &mut tab, vec![]);
+        assert!(text.contains("Your first lap") && text.contains("Draw the road"), "{text}");
+        let press = |ctx: &egui::Context, tab: &mut TrackTab, label: &str| {
+            let at = text_at(ctx, tab, label);
+            click(ctx, tab, at, NONE);
+            pause(ctx, tab);
+        };
+        // Its button goes on from the road's end, seen from above.
+        press(&ctx, &mut tab, "✏ Draw");
+        assert_eq!(tab.road_draw.as_ref().and_then(|d| d.from), Some((RoadId::Lap, End::Last)), "{}", tab.status);
+        let steps = tab.doc.history().len();
+        let px = |tab: &TrackTab, x: f32, z: f32| {
+            let view = tab.view_rect.unwrap();
+            let (p, _) = tab.camera.project([x, 600.0, z], [view.width(), view.height()]).unwrap();
+            view.min + egui::vec2(p[0], p[1])
+        };
+        for (x, z) in [(300.0, -900.0), (800.0, -900.0), (1000.0, -300.0), (800.0, 400.0), (300.0, 600.0)] {
+            let at = px(&tab, x, z);
+            click(&ctx, &mut tab, at, NONE);
+            pause(&ctx, &mut tab);
+        }
+        assert_eq!(tab.road_draw.as_ref().unwrap().points.len(), 5, "{}", tab.status);
+        // A click on the road's other end closes the lap: one undo step for all of it.
+        let end = px(&tab, 0.0, 300.0);
+        click(&ctx, &mut tab, end, NONE);
+        assert!(tab.road_draw.is_none() && !tab.doc.layout.open && tab.doc.layout.points.len() == 8, "{}", tab.status);
+        assert_eq!(tab.doc.history().len(), steps + 1);
+        assert_eq!((tab.doc.layout.points[0].x, tab.doc.layout.points[0].z), (0.0, 0.0), "the start line stays");
+        let revision = tab.doc.revision();
+        repreview(&mut tab, revision);
+        assert!(!tab.has_errors(), "{:?}", tab.preview.issues);
+        frame(&ctx, &mut tab, vec![]);
+        // The next steps, each known from the track.
+        assert!(frame_text(&ctx, &mut tab, vec![]).contains("Give it some speed"));
+        press(&ctx, &mut tab, "Add them");
+        assert_eq!((tab.doc.layout.effects.dash.len(), tab.doc.layout.effects.recover.len(), tab.doc.history().len()), (2, 1, steps + 2), "{}", tab.status);
+        press(&ctx, &mut tab, "Show me");
+        assert_eq!(tab.mode, commands::Mode::Texture);
+        press(&ctx, &mut tab, "Later");
+        press(&ctx, &mut tab, "Show me");
+        assert!(tab.studio_open);
+        press(&ctx, &mut tab, "Later");
+        assert!(frame_text(&ctx, &mut tab, vec![]).contains("Race it"));
+        // Raced: a last word, then it is gone.
+        tab.first_lap.race_started();
+        assert!(frame_text(&ctx, &mut tab, vec![]).contains("your own track, raced"));
+        press(&ctx, &mut tab, "×");
+        assert!(!frame_text(&ctx, &mut tab, vec![]).contains("Your first lap"));
+    }
+
+    #[test]
+    fn the_guide_is_for_tracks_that_begin_empty() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(crate::presets::Starter::draw_your_own().layout);
+        tab.first_lap.raced = false;
+        frame(&ctx, &mut tab, vec![]);
+        assert!(tab.first_lap_shown(&ctx));
+        tab.doc.layout.course = Some(gx_track::course::CourseStart { stage: 5, road: None, converted: None, objects: Vec::new(), known: Default::default() });
+        assert!(!tab.first_lap_shown(&ctx), "made from an in-game course");
+        // The Help menu still shows it.
+        tab.run_command("help.first_lap").unwrap();
+        frame(&ctx, &mut tab, vec![]);
+        assert!(tab.first_lap_shown(&ctx));
+    }
+
+    #[test]
+    fn what_could_not_be_done_reads_as_such() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        tab.fail("no such road");
+        assert!(frame_text(&ctx, &mut tab, vec![]).contains("⚠ no such road"));
+        tab.status = "road 1 added".into();
+        assert!(!frame_text(&ctx, &mut tab, vec![]).contains("⚠ road 1 added"));
+    }
+
+    #[test]
+    fn a_drawing_put_away_comes_back_with_undo() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        frame(&ctx, &mut tab, vec![]);
+        frame(&ctx, &mut tab, vec![]);
+        let view = tab.view_rect.unwrap();
+        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(view.center()), key(egui::Key::N)]);
+        for k in 0..4 {
+            click(&ctx, &mut tab, view.left_bottom() + egui::vec2(60.0 + 70.0 * k as f32, -60.0), NONE);
+            pause(&ctx, &mut tab);
+        }
+        let low = tab.doc.layout.points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        assert!(tab.road_draw.as_ref().unwrap().points.iter().all(|p| (p.y - low).abs() < 1e-3), "as high as the track's floor");
+        // Undo while drawing takes the last point, not an edit of the track.
+        tab.run_command("edit.undo").unwrap();
+        let drawn = tab.road_draw.clone().unwrap();
+        assert_eq!(drawn.points.len(), 3);
+        frame(&ctx, &mut tab, vec![key(egui::Key::Escape)]);
+        assert!(tab.road_draw.is_none() && tab.status.contains("Ctrl+Z brings its 3 points back"), "{}", tab.status);
+        tab.run_command("edit.undo").unwrap();
+        assert_eq!(tab.road_draw.as_ref(), Some(&drawn));
+        // Not once the track was changed: then undo is that change's.
+        frame(&ctx, &mut tab, vec![key(egui::Key::Escape)]);
+        tab.doc.set_width(77.0).unwrap();
+        tab.run_command("edit.undo").unwrap();
+        assert!(tab.road_draw.is_none() && tab.doc.layout.width != 77.0);
+    }
+
+    #[test]
+    fn a_road_of_its_own_is_picked_whole_from_the_list_and_is_as_wide_as_its_points_say() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        let point = |x: f32| LayoutPoint { x, y: 0.0, z: 900.0, bank: 0.0, width: None, pitch: None, turn: None };
+        let r = tab.doc.add_road(vec![point(0.0), point(200.0), point(400.0)]).unwrap();
+        tab.doc.select_point(None);
+        frame(&ctx, &mut tab, vec![]);
+        frame(&ctx, &mut tab, vec![]);
+        let row = text_at(&ctx, &mut tab, "Road 1 · 400 · 2 ends");
+        click(&ctx, &mut tab, row, NONE);
+        assert_eq!(tab.whole_road, Some(r), "{}", tab.status);
+        tab.doc.set_road_point_width(r, 1, Some(210.0)).unwrap();
+        assert_eq!(tab.doc.layout.roads[r].points.iter().map(|p| p.width).collect::<Vec<_>>(), [None, Some(210.0), None]);
+        assert!(tab.doc.set_road_point_width(r, 1, Some(-4.0)).is_err() && tab.doc.set_road_point_width(r, 9, None).is_err());
+        assert_eq!(tab.doc.layout.roads[r].points[1].width, Some(210.0));
+    }
+
     #[test]
     fn a_road_is_drawn_with_n_and_its_points_drag_and_delete() {
         let ctx = egui::Context::default();
@@ -7171,8 +7763,8 @@ mod tests {
         // Open the lap at its closing span and put a road beside its last end.
         tab.doc.cut(RoadId::Lap, tab.doc.layout.points.len() - 1).unwrap();
         let end = *tab.doc.layout.points.last().unwrap();
-        let far = LayoutPoint { x: end.x + 300.0, y: end.y, z: end.z + 500.0, bank: 0.0 };
-        let near = LayoutPoint { x: end.x + 150.0, y: end.y, z: end.z + 200.0, bank: 0.0 };
+        let far = LayoutPoint { x: end.x + 300.0, y: end.y, z: end.z + 500.0, bank: 0.0, width: None, pitch: None, turn: None };
+        let near = LayoutPoint { x: end.x + 150.0, y: end.y, z: end.z + 200.0, bank: 0.0, width: None, pitch: None, turn: None };
         tab.doc.add_road(vec![far, near]).unwrap();
         let revision = tab.doc.revision();
         repreview(&mut tab, revision);
@@ -7206,11 +7798,11 @@ mod tests {
         let mut tab = test_tab(layout());
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
-        let p = |x, y, z, bank| LayoutPoint { x, y, z, bank };
+        let p = |x, y, z, bank| LayoutPoint { x, y, z, bank, width: None, pitch: None, turn: None };
         // An L: 300 along +x, then 300 along +z, climbing 40, banked at the corner.
         let stretch = || gx_track::refit::Stretch { points: vec![p(5000.0, 10.0, 5000.0, 0.0), p(5300.0, 20.0, 5000.0, 15.0), p(5300.0, 50.0, 5300.0, 0.0)], width: 60.0, length: 600.0 };
         // Nothing selected, dropped at a spot: a new road there, same shape and heading, its own width.
-        let look = || Some(gx_track::layout::RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 0.0, reversed: false, hidden: false });
+        let look = || Some(gx_track::layout::RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 0.0, reversed: false, hidden: false, laid: None, marks: Vec::new() });
         tab.add_stretch(stretch(), Some([200.0, 700.0, -100.0]), look()).unwrap();
         assert_eq!(tab.whole_road, Some(0), "selected whole, ready to move");
         let road = tab.doc.layout.roads[0].clone();
@@ -7251,37 +7843,6 @@ mod tests {
     }
 
     #[test]
-    fn an_imported_stretch_goes_straight_into_the_lap_at_the_cursor() {
-        let ctx = egui::Context::default();
-        let mut tab = test_tab(layout());
-        frame(&ctx, &mut tab, vec![]);
-        frame(&ctx, &mut tab, vec![]);
-        apply_preview(&mut tab.preview, compute_preview(1, &tab.doc.layout, None, &[]));
-        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0 };
-        // An S-bend in its course's own far-away coordinates.
-        let stretch = gx_track::refit::Stretch { points: vec![p(9000.0, 10.0, 9000.0), p(9300.0, 10.0, 9080.0), p(9600.0, 10.0, 9000.0)], width: 60.0, length: 620.0 };
-        tab.timeline.cursor = Some(1000.0);
-        let (at, spot, heading) = tab.lap_entry().expect("a closed lap with a cursor");
-        assert!((at - 1000.0).abs() < 10.0);
-        let (lap, steps) = (tab.doc.layout.points.clone(), tab.doc.history().len());
-        let look = gx_track::layout::RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 0.0, reversed: false, hidden: false };
-        let said = tab.add_stretch_into_lap(stretch, spot, heading, Some(look)).unwrap();
-        let layout = tab.doc.layout.clone();
-        assert!(said.contains("part of the lap") && layout.roads.is_empty() && !layout.open, "{said}");
-        assert!(layout.points[0] == lap[0] && layout.check().is_ok() && layout.clone().track().is_ok(), "the start line stays and the lap builds");
-        // The lap passes the cursor spot, and its look starts there.
-        assert!(layout.points.iter().any(|q| (q.x - spot[0]).hypot(q.z - spot[2]) < 1.0), "a node where it leaves the lap");
-        assert!(layout.looks.len() == 1 && (layout.looks[0].at - 1000.0).abs() < 60.0, "{:?}", layout.looks);
-        assert_eq!(tab.doc.history().len(), steps + 1, "one undo step");
-        assert!(tab.doc.undo() && tab.doc.layout.points == lap && tab.doc.layout.roads.is_empty());
-        // No cursor: the lap spot nearest the middle of the view; an open lap: none.
-        tab.timeline.cursor = None;
-        assert!(tab.lap_entry().is_some());
-        tab.doc.split(RoadId::Lap, 2).unwrap();
-        assert!(tab.lap_entry().is_none());
-    }
-
-    #[test]
     fn texture_mode_is_entered_and_left_by_hand_and_holds_the_designs() {
         use commands::Mode;
         use gx_track::layout::{Design, DesignPart, MaterialRef, SectionPoint};
@@ -7297,34 +7858,26 @@ mod tests {
         frame(&ctx, &mut tab, vec![]);
         assert_eq!(tab.mode, Mode::Texture);
         let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("TEXTURE") && text.contains("Designs") && text.contains("New from a course's road") && !text.contains("Look at it"), "{text}");
-        // It opens on Inspect with the preview of what the road is drawn with; a
-        // spot picked on another course is looked at without a button.
+        assert!(text.contains("TEXTURE") && text.contains("Looks like") && text.contains("The whole lap") && text.contains("On the road · 0"), "{text}");
+        // It opens on Inspect with the preview of what the road is drawn with.
         assert!(tab.side == SideTab::Inspect && text.contains("Preview · this road") && text.contains("Driving surface · Left barrier"), "{text}");
-        tab.designer.at = 300.0;
-        tab.designer.looking = true;
-        let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("at 300 (not added yet)"), "{text}");
-        tab.designer.looking = false;
         // A design, used on a marked stretch: outlined, listed, one undo step each.
         let point = |across: f32| SectionPoint { across, above: 0.0, normal: [0.0, 1.0, 0.0], tail: vec![across, 0.0] };
         let design = Design { name: "Plain".into(), parts: vec![DesignPart { name: "surface".into(), material: MaterialRef { stage: 1, model: "C01_ROAD01".into(), submesh: 1 }, points: vec![point(-0.5), point(0.5)], along: vec![0.0, 0.03], textures: Vec::new(), adjust: Vec::new(), barrier: false, hidden: false }] };
         tab.doc.add_design(design.clone()).unwrap();
         assert!(tab.doc.add_design(design).is_err(), "a design needs a name of its own");
-        tab.designer.selected = Some(0);
-        assert!(tab.use_design(false).is_err(), "nothing marked");
         tab.timeline.range = Some((1000.0, 1400.0));
-        tab.use_design(false).unwrap();
+        let kept = tab.doc.layout.designs[0].clone();
+        tab.draw_stretch(Some(kept), 1000.0, 1400.0).unwrap();
+        assert_eq!((tab.look_target(), tab.designer.piece), (Ok((1000.0, 1400.0, false)), Some(sections::Piece::Use(0))));
         apply_preview(&mut tab.preview, compute_preview(1, &tab.doc.layout, None, &[]));
         assert!(tab.doc.layout.design_uses.len() == 1 && !tab.design_lines().is_empty());
-        tab.timeline.range = Some((1300.0, 1600.0));
-        assert!(tab.use_design(false).unwrap_err().contains("already"), "two designs do not share a stretch");
-        let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("Meshes of Plain") && text.contains("lap road 1000 – 1400"), "{text}");
+        let text = frame_text_in(&ctx, &mut tab, vec![], 2400.0);
+        assert!(text.contains("Preview · Plain") && text.contains("One part") && text.contains("1000") && text.contains("1400") && text.contains("This track's looks · 1"), "{text}");
         // A picked mesh shows its fields; a change is one undo step.
-        assert!(text.contains("Select a mesh to edit") && !text.contains("Texture along"), "{text}");
+        assert!(text.contains("Click a mesh to change it") && !text.contains("Texture along"), "{text}");
         tab.designer.mesh = Some((0, 0));
-        let text = frame_text(&ctx, &mut tab, vec![]);
+        let text = frame_text_in(&ctx, &mut tab, vec![], 2400.0);
         assert!(text.contains("Across") && text.contains("Width") && text.contains("Texture along") && text.contains("Texture across"), "{text}");
         let steps = tab.doc.history().len();
         tab.doc.edit_design_part(0, 0, |p| p.place(0.25, 0.5)).unwrap();
@@ -7349,17 +7902,15 @@ mod tests {
         // Sections: everything that textures the road is listed, picked (in the list
         // or by a click's spot), recoloured on its own, duplicated and deleted.
         use sections::Piece;
-        assert!(dock::Place::Right == tab.dock.of(tab.mode).place(SideTab::Sections));
         tab.doc.add_paint(vec![(None, gx_track::layout::Paint { from: 1100.0, to: 1200.0, left: 0.0, right: 1.0, texture: gx_track::layout::TextureRef::Png("stripe.png".into()), tile: None, adjust: None, hidden: false })]).unwrap();
         assert_eq!(tab.pieces(), [Piece::Use(0), Piece::Paint(None, 0)]);
         assert_eq!(tab.piece_at(None, 1150.0, 0.5), Some(Piece::Paint(None, 0)), "the painted area lies on top");
         assert_eq!(tab.piece_at(None, 1150.0, -0.5), Some(Piece::Use(0)), "beside it: the design drawn there");
         assert_eq!(tab.piece_at(None, 3000.0, 0.0), None, "plain road");
         tab.select_piece(Some(Piece::Paint(None, 0)));
-        tab.show_tab(SideTab::Sections);
         assert!(!tab.piece_lines().is_empty(), "the picked section is outlined");
         let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("Sections · 2") && text.contains("Painted area · stripe.png") && text.contains("Design · Plain") && text.contains("Colours of this area") && text.contains("Repeats every") && text.contains("Duplicate") && text.contains("Everywhere else"), "{text}");
+        assert!(text.contains("On the road · 2") && text.contains("Painted area · stripe.png") && text.contains("Look · Plain") && text.contains("Colours of this area") && text.contains("Repeats every") && text.contains("Duplicate") && text.contains("The plain road everywhere else"), "{text}");
         // Its colours are its own (the texture file and other areas are untouched); out of range is refused.
         tab.doc.edit_paint(None, 0, |p| p.adjust = Some(gx_track::layout::Adjust { hue: 90.0, ..Default::default() })).unwrap();
         assert!(tab.doc.edit_paint(None, 0, |p| p.adjust = Some(gx_track::layout::Adjust { hue: 900.0, ..Default::default() })).is_err());
@@ -7376,7 +7927,7 @@ mod tests {
         // A design's stretch: resized, recoloured for that stretch alone, not over another use.
         tab.select_piece(Some(Piece::Use(0)));
         let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("Colours on this stretch") && text.contains("Edit the design's meshes"), "{text}");
+        assert!(text.contains("Colours on this stretch"), "{text}");
         tab.doc.edit_design_use(0, |u| (u.to, u.adjust) = (1300.0, Some(gx_track::layout::Adjust { saturation: 0.0, ..Default::default() }))).unwrap();
         tab.duplicate_piece(Piece::Use(0)).unwrap();
         assert_eq!(tab.doc.layout.design_uses[1].from, 1300.0);
@@ -7387,7 +7938,7 @@ mod tests {
         assert!(tab.pieces() == [Piece::Use(0)] && tab.doc.layout.design_uses[0].to == 1400.0);
         tab.select_piece(None);
         // A stretch marked on a design: the Inspect module stays, says what is drawn
-        // there and shows that design (elsewhere a stretch brings up the Filter module).
+        // there and shows that design (elsewhere a stretch brings up the Outliner).
         tab.designer.selected = None;
         tab.side = SideTab::Inspect;
         tab.doc.select_point(None);
@@ -7396,12 +7947,12 @@ mod tests {
         frame(&ctx, &mut tab, vec![]);
         let text = frame_text(&ctx, &mut tab, vec![]);
         assert_eq!((tab.side, tab.designer.selected, tab.mode), (SideTab::Inspect, Some(0), Mode::Texture));
-        assert!(text.contains("Road 1100 – 1200") && text.contains("drawn with the design"), "{text}");
+        assert!(text.contains("One part") && text.contains("1100") && text.contains("1200") && text.contains("Looks like") && text.contains("Plain"), "{text}");
         // Off the design: the plain road, with its texture fields.
         tab.timeline.cursor = Some(3000.0);
         tab.timeline.range = None;
         let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("Road at 3000") && text.contains("drawn as the plain road"), "{text}");
+        assert!(text.contains("The whole lap") && text.contains("Preview · this road"), "{text}");
         // The Textures module is its own tab; the mesh is named for what it is.
         assert!(dock::Place::Right == tab.dock.of(tab.mode).place(SideTab::Textures));
         assert_eq!(tab.doc.layout.designs[0].parts[0].describe(), "Driving surface");
@@ -7422,9 +7973,9 @@ mod tests {
         let mut tab = test_tab(layout());
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
-        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0 };
+        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0, width: None, pitch: None, turn: None };
         let stretch = gx_track::refit::Stretch { points: vec![p(9000.0, 10.0, 9000.0), p(9300.0, 10.0, 9000.0), p(9600.0, 10.0, 9000.0)], width: 60.0, length: 600.0 };
-        tab.add_stretch(stretch, None, Some(gx_track::layout::RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 0.0, reversed: false, hidden: false })).unwrap();
+        tab.add_stretch(stretch, None, Some(gx_track::layout::RoadLook { stage: 25, source_from: 300.0, source_to: 900.0, at: 0.0, reversed: false, hidden: false, laid: None, marks: Vec::new() })).unwrap();
         apply_preview(&mut tab.preview, compute_preview(1, &tab.doc.layout, None, &[]));
         assert!(tab.look_lines().len() > 4, "{}", tab.look_lines().len());
         assert_eq!((tab.look_at(RoadId::Free(0), 300.0), tab.look_at(RoadId::Free(0), 700.0), tab.look_at(RoadId::Lap, 300.0)), (Some(0), None, None), "600 of look on the road's first 600");
@@ -7441,7 +7992,7 @@ mod tests {
         let mut tab = test_tab(layout());
         frame(&ctx, &mut tab, vec![]);
         frame(&ctx, &mut tab, vec![]);
-        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0 };
+        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0, width: None, pitch: None, turn: None };
         // A stretch in its course's own far-away coordinates.
         let stretch = gx_track::refit::Stretch { points: vec![p(9000.0, 10.0, 9000.0), p(9300.0, 10.0, 9000.0), p(9600.0, 10.0, 9000.0)], width: 60.0, length: 600.0 };
         tab.add_stretch(stretch, None, None).unwrap();
@@ -7563,7 +8114,7 @@ mod tests {
         let text = frame_text(&ctx, &mut tab, vec![]);
         assert!(text.contains("saved just now") && !text.contains("unsaved"), "{text}");
         // The toolbar is the mode's tools; undo, redo and save stay.
-        assert!(text.contains("Draw") && (text.contains("Save") || text.contains("💾")), "{text}");
+        assert!(text.contains("Draw") && text.contains("F1 Track"), "{text}");
         tab.set_mode(Mode::Decorate);
         let text = frame_text(&ctx, &mut tab, vec![]);
         assert!(text.contains("Stamp") && text.contains("Pick") && (text.contains("F3 Decorate") || text.contains("F3Decorate")) && !text.contains("Drawn"), "{text}");
@@ -7617,7 +8168,7 @@ mod tests {
         let files = gx_project::scenery::StageFiles::read(std::path::Path::new(&iso), 1).unwrap();
         let (map1, _) = roads_ui::read_course(std::path::Path::new(&iso), 1).unwrap();
         let mut found = 0;
-        for model in files.catalog().unwrap().iter().filter(|m| crate::categories::CATEGORIES[0].matches(&m.name)) {
+        for model in files.catalog().unwrap().iter().filter(|m| crate::categories::is_road(&m.name)) {
             let vertices: Vec<[f32; 3]> = files.preview(&model.name).unwrap().iter().flat_map(|t| t.0).collect();
             if let Some((from, to)) = roads_ui::model_stretch(&map1, &vertices) {
                 found += 1;
@@ -7665,9 +8216,9 @@ mod tests {
         assert!(moved.position[0] > home[0] + 50.0 && moved.position[1] == home[1], "{:?} ({})", moved.position, tab.status);
         assert_eq!(tab.objects, vec![ObjectId::Glb(0)]);
         assert_eq!(tab.doc.history().len(), steps + 1);
-        // Ctrl+drag up: it rises and stays where it was on the ground.
+        // Alt+drag up: it rises and stays where it was on the ground.
         let from = px(&tab, [moved.position[0], moved.position[1], moved.position[2] - 10.0]);
-        drag(&ctx, &mut tab, from, from + egui::vec2(0.0, -80.0), egui::Modifiers::COMMAND);
+        drag(&ctx, &mut tab, from, from + egui::vec2(0.0, -80.0), egui::Modifiers::ALT);
         let raised = at(&tab, 0);
         assert!(raised.position[1] > moved.position[1] + 10.0 && raised.position[0] == moved.position[0], "{:?}", raised.position);
         // Shift+drag: it turns.
@@ -7676,9 +8227,9 @@ mod tests {
         let from = px(&tab, [here[0], here[1], here[2] - 10.0]);
         drag(&ctx, &mut tab, from, from + egui::vec2(50.0, 0.0), egui::Modifiers::SHIFT);
         assert!(at(&tab, 0).yaw > 20.0 && at(&tab, 0).position == here, "{:?}", at(&tab, 0));
-        // Alt+drag: the original stays, a copy goes with the pointer.
+        // Ctrl+drag: the original stays, a copy goes with the pointer.
         let from = px(&tab, [here[0], here[1], here[2] - 10.0]);
-        drag(&ctx, &mut tab, from, from + egui::vec2(-150.0, 0.0), egui::Modifiers::ALT);
+        drag(&ctx, &mut tab, from, from + egui::vec2(-150.0, 0.0), egui::Modifiers::COMMAND);
         assert_eq!(tab.doc.layout.scenery.len(), 2, "{}", tab.status);
         assert_eq!(at(&tab, 0).position, here, "the original did not move");
         assert!(at(&tab, 1).position[0] < here[0] - 50.0 && at(&tab, 1).yaw == at(&tab, 0).yaw);
@@ -7776,7 +8327,7 @@ mod tests {
                 assert!(!reason.is_empty() && reason != "There is no such command", "{}", command.id);
             }
         }
-        assert_eq!(tab.command_state("add.boost").unwrap_err(), "Click the road first: the cursor says where it goes");
+        assert_eq!(tab.command_state("road.gap").unwrap_err(), "Click the road first: the cursor says where it goes");
         assert_eq!(tab.command_state("object.bigger").unwrap_err(), "Select an object first");
         // `;` opens the bar; typing filters; Enter runs the picked command.
         let pads = tab.doc.layout.effects.dash.len();
@@ -7875,7 +8426,7 @@ mod tests {
         assert_eq!((tab.doc.layout.points.len(), tab.doc.selection()), (points + 1, Some(3)), "{}", tab.status);
         assert!(tab.status.contains("node 3 added"), "{}", tab.status);
         tab.doc.undo();
-        // The mode follows what is selected: a point or a spot on the road → Track; a pad or a
+        // With Track chosen: a point or a spot on the road → Track; a pad or a
         // marked stretch → Surface; an object → Decorate.
         tab.doc.select_point(Some(2));
         frame(&ctx, &mut tab, vec![]);
@@ -7890,7 +8441,7 @@ mod tests {
         tab.timeline.cursor = Some(432.0);
         frame(&ctx, &mut tab, vec![]);
         assert!(tab.mode == Mode::Track && tab.tab_shown(SideTab::Inspect), "clicking the road");
-        // A stretch: Surface, and the Filter tab comes up by itself with what lies on it.
+        // A stretch: Surface, and the Outliner comes up by itself with what lies on it.
         tab.timeline.range = Some((400.0, 1300.0));
         frame(&ctx, &mut tab, vec![]);
         assert!(tab.mode == Mode::Surface && tab.tab_shown(SideTab::Filter), "marking a stretch");
@@ -7926,6 +8477,53 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_the_road_stays_in_the_mode_that_was_chosen() {
+        use commands::Mode;
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        frame(&ctx, &mut tab, vec![]);
+        frame(&ctx, &mut tab, vec![]);
+        apply_preview(&mut tab.preview, compute_preview(1, &tab.doc.layout, None, &[]));
+        frame(&ctx, &mut tab, vec![key(egui::Key::F2)]);
+        // The road's body, clicked again and again: the pads stay at hand.
+        for at in [900.0, 1500.0] {
+            let pos = road_px(&tab, at);
+            click(&ctx, &mut tab, pos, egui::Modifiers::NONE);
+            let text = frame_text(&ctx, &mut tab, vec![]);
+            assert!(tab.mode == Mode::Surface && text.contains("Add boost pad") && !text.contains("Split road here"), "{at}: {:?} {text}", tab.mode);
+        }
+        // A point: pads go there.
+        tab.doc.select_point(Some(3));
+        frame(&ctx, &mut tab, vec![]);
+        assert_eq!((tab.mode, tab.timeline.cursor), (Mode::Surface, tab.doc.lap_distance_of(3)));
+        let pads = tab.doc.layout.effects.dash.len();
+        tab.run_command("add.boost").unwrap();
+        assert!(tab.doc.layout.effects.dash.len() == pads + 1 && (tab.doc.layout.effects.dash.iter().any(|p| (p.at - tab.timeline.cursor.unwrap()).abs() < 60.0)));
+        // A branch and a stretch are road too.
+        tab.doc.select_effect(Some(EffectRef::Branch(0)));
+        frame(&ctx, &mut tab, vec![]);
+        assert_eq!(tab.mode, Mode::Surface);
+        // An object brings its own tools, and the road brings Surface back.
+        tab.doc.add_object(&crate::objects::Asset::Glb("tree.glb".into()), [0.0, 600.0, 300.0]).unwrap();
+        tab.objects = vec![crate::objects::ObjectId::Glb(0)];
+        frame(&ctx, &mut tab, vec![]);
+        assert_eq!(tab.mode, Mode::Decorate);
+        tab.objects.clear();
+        tab.doc.select_effect(None);
+        tab.timeline.cursor = Some(700.0);
+        frame(&ctx, &mut tab, vec![]);
+        assert_eq!(tab.mode, Mode::Surface);
+        // Track chosen: a pad shows Surface for as long as it is selected.
+        tab.set_mode(Mode::Track);
+        tab.doc.select_effect(Some(EffectRef::Dash(0)));
+        frame(&ctx, &mut tab, vec![]);
+        assert_eq!(tab.mode, Mode::Surface);
+        tab.doc.select_effect(None);
+        frame(&ctx, &mut tab, vec![]);
+        assert_eq!(tab.mode, Mode::Track);
+    }
+
+    #[test]
     fn the_inspector_shows_the_selection_and_the_modes_tools_for_it() {
         use commands::Mode;
         let ctx = egui::Context::default();
@@ -7944,11 +8542,11 @@ mod tests {
         frame(&ctx, &mut tab, vec![]);
         let text = frame_text(&ctx, &mut tab, vec![]);
         assert!(text.contains("Add boost pad") && text.contains("Add ice") && !text.contains("Split road here"), "{text}");
-        // In Decorate mode: the road's look.
+        // In Decorate mode: what models do; the road's look is Texture mode's.
         tab.set_mode(Mode::Decorate);
         frame(&ctx, &mut tab, vec![]);
         let text = frame_text(&ctx, &mut tab, vec![]);
-        assert!(text.contains("Road and barrier look"), "{text}");
+        assert!(text.contains("Drag a model from Assets") && !text.contains("Add ice"), "{text}");
         // A pad: named with its span, with what can be done to it.
         tab.doc.select_effect(Some(EffectRef::Dash(0)));
         frame(&ctx, &mut tab, vec![]);
@@ -7985,7 +8583,7 @@ mod tests {
 
     #[test]
     fn dropped_assets_are_placed_selected_replaced_and_drawn() {
-        use crate::assets_tab::LibraryDrag;
+        use crate::library::LibraryDrag;
         use crate::objects::{Asset, ObjectId};
         let mut tab = test_tab(layout());
         let gate = Asset::Retail { stage: 25, model: "SAN_BIG_GATE".into() };
@@ -8115,7 +8713,7 @@ mod tests {
         l.effects = Default::default();
         (l.sections, l.rails, l.profiles, l.branches) = Default::default();
         let mut tab = test_tab(l);
-        let p3 = |x: f32, y: f32, z: f32| LayoutPoint { x, y, z, bank: 0.0 };
+        let p3 = |x: f32, y: f32, z: f32| LayoutPoint { x, y, z, bank: 0.0, width: None, pitch: None, turn: None };
         frame(&ctx, &mut tab, vec![]);
         assert!(tab.command_state("road.next_end").is_err() && tab.end_gaps().is_empty(), "a closed lap has no ends");
         // Cutting the lap opens it right inside Track mode, and its ends are listed.
@@ -8354,13 +8952,13 @@ mod tests {
         assert!(!tab.has_errors() && tab.preview.track.is_some(), "{:?}", tab.preview.issues);
         // Refused: over another gap, too short, on the grid.
         assert!(tab.doc.add_gap(3200.0, 3400.0, lap).unwrap_err().contains("overlap"));
-        assert!(tab.doc.add_gap(4000.0, 4050.0, lap).unwrap_err().contains("at least"));
+        assert!(tab.doc.add_gap(4000.0, 4040.0, lap).unwrap_err().contains("at least"));
         assert!(tab.doc.add_gap(lap - 300.0, lap - 100.0, lap).unwrap_err().contains("grid"));
         assert!(tab.doc.add_gap(10.0, 200.0, lap).unwrap_err().contains("start line"));
         // Refused, with the reason, where the track could no longer be built
         // (the view would keep the old road and the gap would seem to do
         // nothing); nothing of it is left behind.
-        tab.doc.add_clip(crate::items::Clip::Section(gx_track::generate::ShapeSection { from: 3600.0, to: 5000.0, shape: gx_track::generate::Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false })).unwrap();
+        tab.doc.add_clip(crate::items::Clip::Section(gx_track::generate::ShapeSection { from: 3600.0, to: 5000.0, shape: gx_track::generate::Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() })).unwrap();
         let before = tab.doc.layout.clone();
         let refused = tab.doc.add_gap(4000.0, 4300.0, lap).unwrap_err();
         assert!(refused.contains("no gap there") && tab.doc.layout == before, "{refused}");
@@ -8455,7 +9053,7 @@ mod tests {
         let (race, notes) = tab.doc.layout.drivable().unwrap();
         assert_eq!(race.effects.surfaces.len(), plain + 2, "{notes:?}");
         assert!(race.effects.surfaces.iter().any(|p| (p.to - 1495.0).abs() < 6.0));
-        // The Filter tab lists them; editing and closing.
+        // The Outliner lists them; editing and closing.
         tab.side = SideTab::Filter;
         tab.filter.open = vec![filter::Group::Gaps];
         tab.filter.started = true;
@@ -8489,7 +9087,7 @@ mod tests {
         assert!(text.contains("tree.glb and 1 more") && text.contains("Position") && text.contains("Turned") && text.contains("Size"), "{text}");
         // A whole road: its size and width.
         tab.objects.clear();
-        let p = |x, z| LayoutPoint { x, y: 600.0, z, bank: 0.0 };
+        let p = |x, z| LayoutPoint { x, y: 600.0, z, bank: 0.0, width: None, pitch: None, turn: None };
         let road = tab.doc.add_road(vec![p(3000.0, 0.0), p(3300.0, 0.0), p(3600.0, 100.0)]).unwrap();
         tab.select_whole_road(road);
         let revision = tab.doc.revision();
@@ -8621,17 +9219,18 @@ mod tests {
         frame(&ctx, &mut tab, vec![]);
         assert_eq!(tab.doc.layout, cut);
         assert!(!bent || tab.lens.as_ref().unwrap().refused.as_deref().is_some_and(|r| r.contains("3D view")));
-        // In the window: the timeline is laid out on the raced lap, and a
-        // double click on the boost lane over the free road adds a pad there.
+        // In the window: the strip is laid out on the raced lap, and a pad
+        // pasted at a click over the free road goes there.
         tab.timeline.snap = false;
         tab.timeline_geometry = None;
         let text = frame_text(&ctx, &mut tab, vec![]);
         assert!(text.contains("Lap road open") && !text.contains("no lap yet"), "{text}");
-        let (axis, map) = tab.timeline_geometry.expect("the cut lap's timeline is laid out");
         let over_road = tab.lens.as_ref().unwrap().doc.layout.effects.dash[k].at + 80.0;
-        let spot = egui::pos2(axis.x(over_road), map.y(1));
+        tab.lens.as_mut().unwrap().doc.select_effect(Some(EffectRef::Dash(k)));
+        tab.lens.as_mut().unwrap().doc.copy_selected();
+        let spot = ruler(&tab, over_road);
         click(&ctx, &mut tab, spot, NONE);
-        click(&ctx, &mut tab, spot, NONE);
+        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(spot), egui::Event::Paste(String::new())]);
         frame(&ctx, &mut tab, vec![]);
         let now = &tab.doc.layout;
         assert_eq!((now.effects.dash.len(), now.roads[0].items.effects.dash.len()), (cut.effects.dash.len(), cut.roads[0].items.effects.dash.len() + 1), "{}", tab.status);
@@ -8650,7 +9249,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut tab = test_tab(layout());
         frame(&ctx, &mut tab, vec![]);
-        let p = |x, z| LayoutPoint { x, y: 600.0, z, bank: 0.0 };
+        let p = |x, z| LayoutPoint { x, y: 600.0, z, bank: 0.0, width: None, pitch: None, turn: None };
         // Two roads off to the side: one heading +x, the other further on, heading +z, 30 higher.
         let a = tab.doc.add_road(vec![p(4000.0, 0.0), p(4300.0, 0.0)]).unwrap();
         let b = tab.doc.add_road(vec![LayoutPoint { y: 630.0, ..p(4900.0, 400.0) }, LayoutPoint { y: 630.0, ..p(4900.0, 800.0) }]).unwrap();
@@ -8724,9 +9323,80 @@ mod tests {
         assert_eq!(tab.doc.layout.points[2].x, x);
     }
 
+    /// Where the top of object 0 leans, and where its front points.
+    fn top_and_front(tab: &TrackTab) -> [V3; 2] {
+        let mut pose = crate::objects::object_pose(&tab.doc.layout, crate::objects::ObjectId::Glb(0), None).unwrap();
+        (pose.position, pose.scale) = ([0.0; 3], [1.0; 3]);
+        let put = pose.transform();
+        [put([0.0, 1.0, 0.0]), put([0.0, 0.0, -1.0])]
+    }
+
+    #[test]
+    fn alt_arrows_tip_and_lean_objects_as_the_camera_sees_them() {
+        use crate::objects::{Asset, ObjectId};
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        frame(&ctx, &mut tab, vec![]);
+        let hover = egui::Event::PointerMoved(tab.view_rect.unwrap().center());
+        let press = |tab: &mut TrackTab, key: egui::Key, modifiers: egui::Modifiers| {
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            frame_with(&ctx, tab, vec![hover.clone(), event], modifiers);
+        };
+        let (alt, big) = (egui::Modifiers::ALT, egui::Modifiers::ALT | egui::Modifiers::SHIFT);
+        tab.doc.add_object(&Asset::Glb("tree.glb".into()), [10.0, 0.0, 10.0]).unwrap();
+        tab.objects = vec![ObjectId::Glb(0)];
+        let (s, c) = 15f32.to_radians().sin_cos();
+        let near = |a: V3, b: V3| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+        // From the south and from the east; whichever way the object is turned.
+        for (eye, ahead, right) in [([0.0, 100.0, 500.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]), ([500.0, 100.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, -1.0])] {
+            tab.camera = Camera::looking(eye, [0.0; 3], 0.8);
+            for yaw in [0.0, 37.0, 90.0, 180.0, 250.0] {
+                for (key, way) in [(egui::Key::ArrowUp, ahead), (egui::Key::ArrowDown, ahead.map(|v: f32| -v)), (egui::Key::ArrowRight, right), (egui::Key::ArrowLeft, right.map(|v: f32| -v))] {
+                    tab.doc.edit_objects(&[ObjectId::Glb(0)], |_, y, _| *y = yaw).unwrap();
+                    let before = tab.doc.layout.scenery[0].clone();
+                    press(&mut tab, key, big);
+                    let top = top_and_front(&tab)[0];
+                    assert!(near(top, [way[0] * s, c, way[2] * s]), "{key:?} at yaw {yaw}: the top goes to {top:?}");
+                    assert_eq!(tab.doc.layout.scenery[0].position, before.position, "it stays where it is");
+                    // Back again: as it was.
+                    let back = match key { egui::Key::ArrowUp => egui::Key::ArrowDown, egui::Key::ArrowDown => egui::Key::ArrowUp, egui::Key::ArrowRight => egui::Key::ArrowLeft, _ => egui::Key::ArrowRight };
+                    press(&mut tab, back, big);
+                    let [top, front] = top_and_front(&tab);
+                    let (sy, cy) = yaw.to_radians().sin_cos();
+                    assert!(near(top, [0.0, 1.0, 0.0]) && near(front, [-sy, 0.0, -cy]), "{key:?} at yaw {yaw}: {front:?}");
+                    tab.doc.edit_objects_pitch(&[(ObjectId::Glb(0), 0.0)]).unwrap();
+                    tab.doc.edit_objects_roll(&[(ObjectId::Glb(0), 0.0)]).unwrap();
+                }
+            }
+        }
+        // Alone 1 degree, a round number; a tipped object still turns about the vertical.
+        tab.camera = Camera::looking([0.0, 100.0, 500.0], [0.0; 3], 0.8);
+        tab.doc.edit_objects(&[ObjectId::Glb(0)], |_, y, _| *y = 0.0).unwrap();
+        press(&mut tab, egui::Key::ArrowUp, alt);
+        assert_eq!((tab.doc.layout.scenery[0].pitch, tab.doc.layout.scenery[0].roll), (-1.0, 0.0));
+        press(&mut tab, egui::Key::ArrowLeft, big);
+        let height = top_and_front(&tab)[0][1];
+        press(&mut tab, egui::Key::CloseBracket, egui::Modifiers::SHIFT);
+        assert!((top_and_front(&tab)[0][1] - height).abs() < 1e-4, "turning does not change how far it leans");
+    }
+
+    #[test]
+    fn buttons_nudge_an_objects_turn_tip_and_lean() {
+        use crate::objects::{Asset, ObjectId};
+        let mut tab = test_tab(layout());
+        tab.camera = Camera::looking([0.0, 100.0, 500.0], [0.0; 3], 0.8);
+        tab.doc.add_object(&Asset::Glb("tree.glb".into()), [10.0, 0.0, 10.0]).unwrap();
+        tab.objects = vec![ObjectId::Glb(0)];
+        for (id, angles) in [("object.tip_away", [-15.0, 0.0, 0.0]), ("object.tip_toward", [0.0; 3]), ("object.lean_right", [0.0, 0.0, -15.0]), ("object.lean_left", [0.0; 3]), ("object.turn_right", [0.0, 15.0, 0.0]), ("object.turn_left", [0.0; 3])] {
+            tab.run_command(id).unwrap();
+            let s = &tab.doc.layout.scenery[0];
+            assert_eq!([s.pitch, s.yaw, s.roll], angles, "{id}");
+        }
+    }
+
     #[test]
     fn a_right_drag_released_outside_the_view_changes_nothing() {
-        use crate::assets_tab::LibraryDrag;
+        use crate::library::LibraryDrag;
         use crate::objects::{Asset, ObjectId};
         let ctx = egui::Context::default();
         let mut tab = test_tab(layout());
@@ -8758,7 +9428,7 @@ mod tests {
 
     #[test]
     fn undo_clears_the_object_selection() {
-        use crate::assets_tab::LibraryDrag;
+        use crate::library::LibraryDrag;
         use crate::objects::{Asset, ObjectId};
         let mut tab = test_tab(layout());
         let gate = Asset::Retail { stage: 25, model: "SAN_BIG_GATE".into() };
@@ -8792,7 +9462,7 @@ mod tests {
 
     #[test]
     fn a_model_dropped_from_a_place_is_copied_into_the_track() {
-        use crate::assets_tab::LibraryDrag;
+        use crate::library::LibraryDrag;
         use crate::objects::Asset;
         let mut tab = test_tab(layout());
         let place = tempfile::tempdir().unwrap();
@@ -8804,7 +9474,7 @@ mod tests {
     }
     #[test]
     fn textures_drop_onto_the_road_or_barriers_and_clear() {
-        use crate::assets_tab::TextureDrag;
+        use crate::library::TextureDrag;
         use crate::scene::Surface;
         use gx_track::layout::TextureRef;
         let mut tab = test_tab(layout());
@@ -8851,7 +9521,7 @@ mod tests {
 
     #[test]
     fn a_texture_dropped_with_an_area_marked_on_a_branchs_road_paints_that_road() {
-        use crate::assets_tab::TextureDrag;
+        use crate::library::TextureDrag;
         use crate::scene::Surface;
         use gx_track::layout::TextureRef;
         let ctx = egui::Context::default();
@@ -8881,12 +9551,53 @@ mod tests {
         tab.areas.clear();
         let fork = tab.doc.layout.branches[0].from;
         tab.timeline.route = Some(0);
-        tab.timeline.route_state.2 = Some((fork + 200.0, fork + 260.0));
+        tab.timeline.route_range = Some((fork + 200.0, fork + 260.0));
         tab.drop_texture(TextureDrag::Retail { stage: 25, texture: 9 }, Some(Surface::Road));
         let last = tab.doc.layout.branches[0].paint.last().expect("painted").clone();
         assert!((last.from - 200.0).abs() < 0.01 && (last.to - 260.0).abs() < 0.01 && (last.left, last.right) == (-1.0, 1.0), "{last:?}");
         // A branch that is not there is refused.
         assert!(tab.doc.add_paint(vec![(Some(7), last)]).is_err());
+    }
+
+    /// Marked with a building in front: a texture let go over the building
+    /// goes on the marked part, not on the area picked before it, and
+    /// nowhere else.
+    #[test]
+    fn a_texture_let_go_over_a_building_goes_on_the_marked_part() {
+        use crate::library::TextureDrag;
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        frame(&ctx, &mut tab, vec![]);
+        tab.set_mode(commands::Mode::Texture);
+        let old = gx_track::layout::Paint { from: 100.0, to: 200.0, left: -1.0, right: 1.0, texture: gx_track::layout::TextureRef::Retail { stage: 1, texture: 1 }, tile: None, adjust: None, hidden: false };
+        tab.doc.add_paint(vec![(None, old.clone())]).unwrap();
+        tab.designer.piece = Some(sections::Piece::Paint(None, 0));
+        tab.timeline.range = Some((1000.0, 1200.0));
+        // The pointer is over the sky: neither road nor barrier under it.
+        tab.camera = Camera::looking([0.0, 5000.0, 0.0], [0.0, 9000.0, 1.0], 0.8);
+        let at = tab.view_rect.unwrap().center();
+        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(at)]);
+        let target = tab.texture_target(&ctx).expect("over the view");
+        assert_eq!(target, Some(crate::scene::Surface::Road));
+        tab.drop_texture(TextureDrag::Retail { stage: 25, texture: 9 }, target);
+        let paint = &tab.doc.layout.paint;
+        assert_eq!((paint.len(), &paint[0]), (2, &old), "{}", tab.status);
+        assert_eq!((paint[1].from, paint[1].to), (1000.0, 1200.0));
+        // And it is there to be seen: drawn with its texture.
+        let green = gx_formats::texture::RgbaImage { width: 1, height: 1, rgba: vec![0, 255, 0, 255] };
+        tab.designer.images.insert(format!("paint {:?}", paint[1].texture), Some(green));
+        let drawn = |tab: &mut TrackTab| tab.road_meshes().iter().any(|m| m.textures.iter().flatten().any(|t| t.rgba == [0, 255, 0, 255]) && !m.triangles.is_empty());
+        assert!(drawn(&mut tab));
+        assert!(tab.doc.layout.gaps.is_empty() && tab.road_is_textured());
+        // On a branch's road too.
+        tab.doc.add_branch_at(1000.0).unwrap();
+        let on_branch = tab.doc.layout.paint[1].clone();
+        tab.doc.remove_paint(&[(None, 1)]).unwrap();
+        tab.doc.add_paint(vec![(Some(0), gx_track::layout::Paint { from: 100.0, to: 180.0, ..on_branch })]).unwrap();
+        apply_preview(&mut tab.preview, compute_preview(1, &tab.doc.layout, None, &[]));
+        assert!(drawn(&mut tab), "{:?}", tab.preview.routes.len());
+        tab.doc.layout.branches.clear();
+        assert!(!drawn(&mut tab));
     }
 
     #[test]
@@ -8911,6 +9622,51 @@ mod tests {
     }
 
     #[test]
+    fn a_look_takes_the_place_of_what_was_there_in_one_undo_step() {
+        use gx_track::layout::{Design, DesignPart, MaterialRef, SectionPoint};
+        let look = |above: f32, from: f32, to: f32| {
+            let point = |across: f32| SectionPoint { across, above, normal: [0.0, 1.0, 0.0], tail: vec![0.0, 0.0] };
+            let part = DesignPart { name: "surface".into(), material: MaterialRef { stage: 1, model: "C01_ROAD01".into(), submesh: 1 }, points: vec![point(-0.5), point(0.5)], along: vec![0.0, 0.03], textures: Vec::new(), adjust: Vec::new(), barrier: false, hidden: false };
+            designer::CourseLook { design: Design { name: "Aero Dive".into(), parts: vec![part] }, stage: 8, at: 200.0 + above, from, to }
+        };
+        let spans = |tab: &TrackTab| tab.doc.layout.design_uses.iter().map(|u| (u.design.clone(), u.from, u.to)).collect::<Vec<_>>();
+        let named = |name: &str, from: f32, to: f32| (name.to_string(), from, to);
+        let mut tab = test_tab(layout());
+        let before = tab.doc.layout.clone();
+        let steps = tab.doc.history().len();
+        tab.draw_course_look(look(0.0, 100.0, 400.0)).unwrap();
+        assert_eq!((tab.doc.history().len(), spans(&tab)), (steps + 1, vec![named("Aero Dive", 100.0, 400.0)]));
+        // Another over the middle of it: the first stays on both sides.
+        tab.draw_course_look(look(5.0, 200.0, 300.0)).unwrap();
+        assert_eq!(spans(&tab), [named("Aero Dive", 100.0, 200.0), named("Aero Dive", 300.0, 400.0), named("Aero Dive 2", 200.0, 300.0)]);
+        assert_eq!(tab.doc.history().len(), steps + 2, "one undo step each");
+        // Trying another there: the one tried before is not left in the track's looks.
+        tab.draw_course_look(look(7.0, 200.0, 300.0)).unwrap();
+        assert_eq!(tab.doc.layout.designs.iter().map(|d| (d.name.as_str(), d.parts[0].points[0].above)).collect::<Vec<_>>(), [("Aero Dive", 0.0), ("Aero Dive 2", 7.0)]);
+        // One that was changed is kept, used or not.
+        tab.doc.edit_design_part(1, 0, |p| p.raise(1.0)).unwrap();
+        tab.draw_stretch(None, 0.0, 1000.0).unwrap();
+        assert!(spans(&tab).is_empty() && tab.designer.piece.is_none(), "the plain road again");
+        assert_eq!(tab.doc.layout.designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Aero Dive 2"]);
+        // The same look elsewhere is not added twice; too short a stretch changes nothing.
+        let changed = tab.doc.layout.designs[0].clone();
+        tab.draw_stretch(Some(changed), 500.0, 600.0).unwrap();
+        assert_eq!((tab.doc.layout.designs.len(), spans(&tab)), (1, vec![named("Aero Dive 2", 500.0, 600.0)]));
+        let drawn = tab.doc.layout.clone();
+        assert!(tab.draw_course_look(look(9.0, 500.0, 502.0)).is_err() && tab.doc.layout == drawn);
+        // The picked look's stretch is what the next choice is for.
+        tab.designer.piece = Some(sections::Piece::Use(0));
+        tab.timeline.range = None;
+        if tab.lap_length() > 600.0 {
+            assert_eq!(tab.look_target(), Ok((500.0, 600.0, false)));
+        }
+        while tab.doc.history().len() > steps {
+            tab.doc.undo();
+        }
+        assert_eq!(tab.doc.layout, before);
+    }
+
+    #[test]
     fn the_textures_group_shows_a_retail_source_and_clear_empties_it() {
         let ctx = egui::Context::default();
         let mut tab = test_tab(layout());
@@ -8924,5 +9680,422 @@ mod tests {
         let depth = tab.doc.history().len();
         tab.doc.set_road_texture_ref(None).unwrap();
         assert_eq!((tab.doc.layout.road_texture.clone(), tab.doc.history().len()), (None, depth + 1));
+    }
+
+    /// Every module in every mode, with each kind of thing selected, keeps
+    /// to its panel: nothing is cut off at the panel's edge.
+    fn panels_hold_their_contents(mode: commands::Mode) {
+        use crate::objects::Asset;
+        let selections: [(&str, fn(&mut TrackTab)); 9] = [
+            ("nothing", |_| {}),
+            ("nothing (the lap open, the guide shown)", |tab| {
+                tab.doc = LayoutDoc::new(crate::presets::Starter::draw_your_own().layout);
+                tab.first_lap.raced = false;
+            }),
+            ("a point", |tab| tab.doc.select_point(Some(2))),
+            ("points together", |tab| {
+                tab.run_command("edit.lap_points").unwrap();
+            }),
+            ("a pad", |tab| tab.doc.select_effect(Some(EffectRef::Dash(0)))),
+            ("a model", |tab| {
+                let id = tab.doc.add_object(&Asset::Retail { stage: 25, model: "SAN_BIG_GATE_WITH_A_LONG_NAME_INDEED".into() }, [10.0, 0.0, 10.0]).unwrap();
+                tab.objects = vec![id];
+            }),
+            ("a file's model", |tab| {
+                let id = tab.doc.add_object(&Asset::Glb("assets/a_rather_long_file_name_for_a_model_of_a_tree.glb".into()), [10.0, 0.0, 10.0]).unwrap();
+                tab.objects = vec![id];
+            }),
+            ("a branch", |tab| {
+                tab.doc.add_branch_at(1000.0).unwrap();
+            }),
+            ("a stretch", |tab| tab.timeline.range = Some((1000.0, 1200.0))),
+        ];
+        let mut over: Vec<String> = Vec::new();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::fonts());
+        crate::theme::apply(&ctx);
+        for (what, select) in selections {
+            for module in SideTab::ALL {
+                let mut tab = test_tab(layout());
+                tab.dock = dock::Dock::all_left();
+                frame(&ctx, &mut tab, vec![]);
+                select(&mut tab);
+                tab.set_mode(mode);
+                for _ in 0..4 {
+                    (tab.side, tab.side_was_auto) = (module, false);
+                    frame(&ctx, &mut tab, vec![]);
+                }
+                crate::kit::overflow::take(&ctx);
+                frame(&ctx, &mut tab, vec![]);
+                for (place, by) in crate::kit::overflow::take(&ctx) {
+                    over.push(format!("{} · {} with {what} selected: {by:.0} too wide ({place})", mode.name(), module.name()));
+                }
+            }
+        }
+        assert!(over.is_empty(), "{} panels cut their contents off:\n{}", over.len(), over.join("\n"));
+    }
+
+    #[test]
+    fn panels_hold_their_contents_in_track_mode() {
+        panels_hold_their_contents(commands::Mode::Track);
+    }
+
+    #[test]
+    fn panels_hold_their_contents_in_surface_mode() {
+        panels_hold_their_contents(commands::Mode::Surface);
+    }
+
+    #[test]
+    fn panels_hold_their_contents_in_decorate_mode() {
+        panels_hold_their_contents(commands::Mode::Decorate);
+    }
+
+    #[test]
+    fn panels_hold_their_contents_in_texture_mode() {
+        panels_hold_their_contents(commands::Mode::Texture);
+    }
+
+    /// The Studio's cards hold their contents too, in a small window as in a
+    /// large one.
+    #[test]
+    fn studio_cards_hold_their_contents() {
+        use crate::objects::Asset;
+        let mut over = Vec::new();
+        for width in [1100.0, 1400.0, 1900.0] {
+            for section in studio::Section::ALL {
+                let ctx = egui::Context::default();
+                ctx.set_fonts(crate::theme::fonts());
+                crate::theme::apply(&ctx);
+                // (With the cards for what is not in a built track too.)
+                crate::settings::set(&ctx, studio::UNBUILT, true).unwrap();
+                let mut tab = test_tab(layout());
+                tab.doc.add_object(&Asset::Retail { stage: 5, model: "TOW_BUILDING03_A_LOD".into() }, [10.0, 0.0, 10.0]).unwrap();
+                (tab.studio_open, tab.studio_section) = (true, section);
+                for _ in 0..4 {
+                    crate::kit::overflow::take(&ctx);
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0)));
+                    let _ = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| tab.ui(ctx));
+                }
+                over.extend(crate::kit::overflow::take(&ctx).into_iter().map(|(card, by)| format!("{width}: {by:.0} too wide ({card})")));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
+    }
+
+    /// The sky's layers are changed in the Studio, each change one step back.
+    #[test]
+    fn a_sky_layer_is_raised_in_one_undo_step_and_back_to_the_venues() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::fonts());
+        crate::theme::apply(&ctx);
+        let mut tab = test_tab(layout());
+        let mut sky = tab.doc.layout.atmosphere.clone();
+        sky.venue = gx_track::atmosphere::Venue::PhantomRoad;
+        tab.doc.set_atmosphere(sky.clone()).unwrap();
+        (tab.studio_open, tab.studio_section) = (true, studio::Section::World);
+        (0..3).for_each(|_| frame(&ctx, &mut tab, vec![]));
+        // (Looking at the panel changes nothing.)
+        assert_eq!(tab.doc.layout.atmosphere, sky);
+        drag_field(&ctx, &mut tab, "up 0");
+        let layers = tab.doc.layout.atmosphere.sky.clone().expect("its own layers now");
+        assert!(layers[0].offset[1] > 0.0 && layers[1..] == sky.layers(tab.slot)[1..], "{layers:?}");
+        tab.doc.undo();
+        assert_eq!(tab.doc.layout.atmosphere, sky);
+    }
+
+    /// Drag the field that reads `value` in the side panel by 40 px over
+    /// ten frames, and let go.
+    fn drag_field(ctx: &egui::Context, tab: &mut TrackTab, value: &str) {
+        fn find(shape: &egui::Shape, text: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        // (High enough for a whole panel.)
+        let mut frame = |events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1800.0)));
+            ctx.run(egui::RawInput { screen_rect, events, ..Default::default() }, |ctx| tab.ui(ctx)).shapes
+        };
+        (0..3).for_each(|_| drop(frame(vec![])));
+        let at = frame(vec![]).iter().find_map(|s| find(&s.shape, value)).unwrap_or_else(|| panic!("no field reads {value}"));
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(at, true)]);
+        for step in 1..=10 {
+            frame(vec![egui::Event::PointerMoved(at + egui::vec2(4.0 * step as f32, 0.0))]);
+        }
+        frame(vec![button(at + egui::vec2(40.0, 0.0), false)]);
+        frame(vec![]);
+    }
+
+    #[test]
+    fn dragging_a_field_is_one_undo_step() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        tab.dock = dock::Dock::all_left();
+        for _ in 0..3 {
+            frame(&ctx, &mut tab, vec![]);
+        }
+        let (width, steps) = (tab.doc.layout.width, tab.doc.history().len());
+        drag_field(&ctx, &mut tab, &format!("{width} u"));
+        assert!(tab.doc.layout.width > width, "it moved");
+        assert_eq!(tab.doc.history().len(), steps + 1, "one step for one drag");
+        // A slider that previews as it moves: a step of its own, closed when
+        // it is let go, so that the next edit is another.
+        (tab.studio_open, tab.studio_section) = (true, studio::Section::World);
+        let near = tab.doc.layout.atmosphere.resolve(tab.slot).fog_start;
+        drag_field(&ctx, &mut tab, &format!("near {near}"));
+        assert!(tab.doc.layout.atmosphere.fog_start.is_some_and(|v| v > near));
+        assert_eq!(tab.doc.history().len(), steps + 2);
+        tab.doc.set_node_spacing(77.0).unwrap();
+        assert_eq!(tab.doc.history().len(), steps + 3);
+        for _ in 0..3 {
+            tab.doc.undo();
+        }
+        assert_eq!((tab.doc.layout.width, tab.doc.layout.atmosphere.fog_start), (width, None));
+    }
+
+    #[test]
+    fn the_studio_keeps_undo_and_leaves_the_selection_alone() {
+        let ctx = egui::Context::default();
+        let mut tab = test_tab(layout());
+        frame(&ctx, &mut tab, vec![]);
+        let before = tab.doc.layout.clone();
+        tab.doc.select_effect(Some(EffectRef::Dash(0)));
+        tab.studio_open = true;
+        tab.doc.set_width(123.0).unwrap();
+        let press = |ctx: &egui::Context, tab: &mut TrackTab, key: egui::Key, modifiers: egui::Modifiers| {
+            for pressed in [true, false] {
+                frame_with(ctx, tab, vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }], modifiers);
+            }
+        };
+        press(&ctx, &mut tab, egui::Key::H, egui::Modifiers::NONE);
+        assert_eq!(tab.doc.undo_depth(), 1, "H hides nothing behind the Studio");
+        press(&ctx, &mut tab, egui::Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::CTRL);
+        assert_eq!(tab.doc.layout, before);
+        assert!(tab.studio_open);
+        press(&ctx, &mut tab, egui::Key::F3, egui::Modifiers::NONE);
+        assert!(!tab.studio_open && tab.mode == commands::Mode::Decorate);
+        press(&ctx, &mut tab, egui::Key::F6, egui::Modifiers::NONE);
+        assert!(tab.studio_open);
+    }
+
+    /// A box of 80 × 16 × 52 round the origin.
+    fn box_mesh() -> Vec<gx_project::scenery::PreviewTriangle> {
+        let (x, y, z) = (40.0_f32, 8.0_f32, 26.0_f32);
+        let c = [[-x, -y, -z], [x, -y, -z], [x, y, -z], [-x, y, -z], [-x, -y, z], [x, -y, z], [x, y, z], [-x, y, z]];
+        [[3, 2, 6, 7], [0, 4, 5, 1], [0, 1, 2, 3], [4, 7, 6, 5], [0, 3, 7, 4], [1, 5, 6, 2]]
+            .into_iter()
+            .flat_map(|[p, q, r, s]| [([c[p], c[q], c[r]], [95, 200, 255]), ([c[p], c[r], c[s]], [95, 200, 255])])
+            .collect()
+    }
+
+    /// A tab with the Studio open and a box of 40 at `at` that rises by 100
+    /// after half of its 120 frames, its mesh loaded.
+    fn studio_tab(at: V3) -> TrackTab {
+        use gx_track::stage_studio::{AnimKeyframe, ObjectAnimation};
+        let mut tab = test_tab(layout());
+        let asset = Asset::Retail { stage: 5, model: "TOW_BUILDING03_A_LOD".into() };
+        tab.doc.add_object(&asset, at).unwrap();
+        let mut item = tab.doc.layout.retail_scenery[0].clone();
+        let key = |frame, y| AnimKeyframe { frame, offset: [0.0, y, 0.0], ..Default::default() };
+        item.behavior.animation = ObjectAnimation { enabled: true, duration_frames: 120.0, looping: true, keyframes: vec![key(0.0, 0.0), key(60.0, 100.0), key(120.0, 0.0)] };
+        tab.doc.set_retail_scenery(0, item).unwrap();
+        tab.meshes.insert(asset, Arc::new(box_mesh()));
+        tab.set_studio(Some(studio::Section::Zones));
+        tab.studio.playing = false;
+        tab
+    }
+
+    /// Where `at` is on the screen.
+    fn on_screen(tab: &TrackTab, at: V3) -> egui::Pos2 {
+        let rect = tab.view_rect.unwrap();
+        let (px, _) = tab.camera.project(at, [rect.width(), rect.height()]).unwrap();
+        rect.min + egui::vec2(px[0], px[1])
+    }
+
+    #[test]
+    fn a_click_in_the_view_picks_what_the_studio_animates() {
+        let ctx = egui::Context::default();
+        let far = [900.0, 60.0, 900.0];
+        let mut tab = studio_tab(far);
+        frame(&ctx, &mut tab, vec![]);
+        tab.camera.target = far;
+        tab.camera.distance = 600.0;
+        frame(&ctx, &mut tab, vec![]);
+        // Half way through its motion it is picked where it is drawn, not where it was put.
+        tab.studio.clock = 60.0;
+        let (rest, now) = (on_screen(&tab, far), on_screen(&tab, [far[0], far[1] + 100.0, far[2]]));
+        click(&ctx, &mut tab, rest, Default::default());
+        assert!(tab.objects.is_empty(), "it is not there now");
+        click(&ctx, &mut tab, now, Default::default());
+        assert_eq!(tab.studio_target(), Some(studio::Target::Object(ObjectId::Retail(0))));
+        assert_eq!(tab.studio_section, studio::Section::Animate);
+        assert!(tab.studio_open);
+        // What is drawn moved with it.
+        let top = |tab: &mut TrackTab| tab.object_tris().iter().flat_map(|t| t.v).map(|v| v[1]).fold(f32::MIN, f32::max);
+        let high = top(&mut tab);
+        tab.studio.clock = 0.0;
+        assert_eq!(high - top(&mut tab), 100.0);
+        let layout = tab.doc.layout.clone();
+        assert_eq!(layout.retail_scenery[0].position, far, "looking at a motion moves nothing");
+    }
+
+    #[test]
+    fn a_zones_marker_is_dragged_in_the_view_in_one_step() {
+        let ctx = egui::Context::default();
+        let mut tab = studio_tab([900.0, 60.0, 900.0]);
+        let mut studio = tab.doc.layout.studio.clone();
+        let at = [-700.0, 0.0, -700.0];
+        studio.gates.push(gx_track::stage_studio::CourseGateDef { name: "g".into(), position: at, angles_deg: [0.0; 3], width: 120.0, height: 60.0, round: 1 });
+        tab.doc.set_studio(studio).unwrap();
+        frame(&ctx, &mut tab, vec![]);
+        tab.camera.target = at;
+        tab.camera.distance = 900.0;
+        frame(&ctx, &mut tab, vec![]);
+        let (from, steps, points) = (on_screen(&tab, at), tab.doc.history().len(), tab.doc.layout.points.clone());
+        frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from)]);
+        frame(&ctx, &mut tab, vec![button(from, true)]);
+        for step in 1..=8 {
+            frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from + egui::vec2(10.0 * step as f32, 0.0))]);
+        }
+        frame(&ctx, &mut tab, vec![button(from + egui::vec2(80.0, 0.0), false)]);
+        frame(&ctx, &mut tab, vec![]);
+        let moved = tab.doc.layout.studio.gates[0].position;
+        let end = on_screen(&tab, moved);
+        assert!((end - (from + egui::vec2(80.0, 0.0))).length() < 2.0, "it follows the pointer: {end:?} from {from:?}");
+        assert_eq!(tab.doc.history().len(), steps + 1);
+        assert_eq!(tab.doc.layout.points, points, "no road is edited in the Studio");
+        assert_eq!(tab.studio.picked, Some(studio::Item::Gate(0)));
+        for pressed in [true, false] {
+            frame(&ctx, &mut tab, vec![egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat: false, modifiers: Default::default() }]);
+        }
+        assert!(tab.doc.layout.studio.gates.is_empty());
+    }
+
+    #[test]
+    fn fog_over_time_plays_in_the_studio_and_stands_at_its_first_key_elsewhere() {
+        use gx_track::stage_studio::FogKeyframe;
+        let mut tab = studio_tab([0.0; 3]);
+        let mut studio = tab.doc.layout.studio.clone();
+        let key = |frame, end| FogKeyframe { frame, start: 100.0, end, color: [10, 20, 30] };
+        studio.fog_curves.keyframes = vec![key(0.0, 1000.0), key(100.0, 3000.0)];
+        studio.fog_curves.enabled = true;
+        tab.doc.set_studio(studio).unwrap();
+        tab.studio.clock = 50.0;
+        let sky = tab.live_atmosphere().unwrap();
+        assert_eq!((sky.fog_end, sky.fog_type), (2000.0, 4));
+        tab.set_studio(None);
+        assert_eq!(tab.live_atmosphere().unwrap().fog_end, 1000.0);
+    }
+
+    #[test]
+    fn a_courses_road_is_offered_normal_points_and_takes_what_was_asked_for() {
+        let Some(iso) = std::env::var_os("GX_RETAIL_ISO").map(PathBuf::from) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = TrackWorkspace::create_from_course(&iso, &dir.path().join("track"), 15).unwrap();
+        let mut tab = TrackTab::new(workspace, iso).unwrap();
+        let ctx = egui::Context::default();
+        let until = |tab: &mut TrackTab, done: &dyn Fn(&TrackTab) -> bool| {
+            for _ in 0..1500 {
+                frame(&ctx, tab, vec![]);
+                if done(tab) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("{} {:?}", tab.status, tab.course.problem);
+        };
+        until(&mut tab, &|tab| tab.course.is_as_built() && tab.preview.track.is_some());
+        let own = tab.doc.layout.clone();
+        tab.timeline.cursor = Some(500.0);
+        tab.run_command("add.boost").unwrap();
+        assert_eq!(tab.doc.layout, own, "nothing changes before the answer");
+        until(&mut tab, &|tab| tab.to_normal.as_ref().is_some_and(|offer| offer.is_ready()));
+        let text = frame_text(&ctx, &mut tab, vec![]);
+        assert!(text.contains("Add boost pad") && text.contains("goes without") && text.contains("Use normal points"), "{text}");
+        let pads = tab.to_normal.as_ref().unwrap().pads();
+        tab.answer_normal_points(true);
+        until(&mut tab, &|tab| tab.to_normal.is_none());
+        assert!(!tab.doc.layout.is_course_road() && tab.doc.layout.course.is_some(), "{}", tab.status);
+        assert_eq!(tab.doc.layout.effects.dash.len(), pads + 1, "and the pad is on it: {}", tab.status);
+        assert!(tab.command_state("road.normal_points").is_err());
+        // Only the road round the pad is new; the rest is the course's.
+        until(&mut tab, &|tab| tab.preview_rx.is_none() && tab.preview.revision == tab.doc.revision());
+        assert!((0.5..0.99).contains(&tab.preview.own.share), "{} {:?}", tab.preview.own.share, tab.preview.issues);
+        // Its surroundings are still drawn and can be changed.
+        until(&mut tab, &|tab| tab.course.is_as_built() && tab.preview_rx.is_none());
+        assert!(tab.doc.layout.course.as_ref().unwrap().known.0.len() > 100);
+        // The pad is one step, the road another.
+        assert!(tab.doc.undo() && tab.doc.undo());
+        assert_eq!(tab.doc.layout, own);
+        // The answer may be no; and an edit that the road cannot take asks too.
+        until(&mut tab, &|tab| tab.preview_rx.is_none());
+        let refused = tab.doc.add_rail_at(500.0, gx_track::generate::Rails::None).map(|_| ());
+        tab.edited(refused);
+        assert!(tab.to_normal.is_some(), "{}", tab.status);
+        tab.answer_normal_points(false);
+        assert!(tab.to_normal.is_none());
+        assert_eq!(tab.doc.layout, own);
+    }
+
+    #[test]
+    fn a_courses_own_object_is_clicked_deleted_put_back_and_copied() {
+        let Some(iso) = std::env::var_os("GX_RETAIL_ISO").map(PathBuf::from) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = TrackWorkspace::create_from_course(&iso, &dir.path().join("track"), 15).unwrap();
+        let mut tab = TrackTab::new(workspace, iso).unwrap();
+        let ctx = egui::Context::default();
+        let settle = |tab: &mut TrackTab| {
+            for _ in 0..600 {
+                frame(&ctx, tab, vec![]);
+
+                if tab.course.is_as_built() && tab.preview_rx.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(tab.course.is_as_built(), "{:?}", tab.course.problem);
+        };
+        settle(&mut tab);
+        let untouched = tab.doc.layout.clone();
+        // A spot in the view with one of the course's objects under it.
+        let spot = |tab: &TrackTab| {
+            let rect = tab.view_rect.unwrap();
+            (0..400)
+                .map(|n| rect.min + egui::vec2(rect.width() * ((n % 20) as f32 + 0.5) / 20.0, rect.height() * ((n / 20) as f32 + 0.5) / 20.0))
+                .find(|&at| {
+                    let (size, mouse) = ([rect.width(), rect.height()], [at.x - rect.min.x, at.y - rect.min.y]);
+                    matches!(tab.studio_hit(mouse, size).0, Some(ObjectId::Course(_)))
+                })
+                .expect("something of the course is in the view")
+        };
+        let at = spot(&tab);
+        click(&ctx, &mut tab, at, Default::default());
+        let [picked @ ObjectId::Course(k)] = tab.objects[..] else { panic!("{:?}", tab.objects) };
+        tab.run_command("edit.delete").unwrap();
+        assert!(tab.doc.layout.course_object(k).unwrap().1.hidden && tab.objects.is_empty());
+        settle(&mut tab);
+        pause(&ctx, &mut tab);
+        assert!(tab.doc.undo());
+        assert_eq!(tab.doc.layout, untouched);
+        settle(&mut tab);
+        let at = spot(&tab);
+        click(&ctx, &mut tab, at, Default::default());
+        assert!(matches!(tab.objects[..], [ObjectId::Course(_)]), "it can be chosen again: {:?}", tab.objects);
+        // Moved and put back; a copy is a placed model in the same pose.
+        tab.doc.nudge_objects(&[picked], [50.0, 0.0, 0.0], 30.0).unwrap();
+        assert!(tab.doc.layout.course_object_changed(k));
+        tab.doc.end_gesture();
+        tab.doc.put_back_objects(&[picked]).unwrap();
+        assert_eq!(tab.doc.layout, untouched);
+        let copy = tab.doc.duplicate_objects(&[picked], [0.0; 3]).unwrap()[0];
+        let (own, copied) = (crate::objects::object_pose(&tab.doc.layout, picked, None).unwrap(), crate::objects::object_pose(&tab.doc.layout, copy, None).unwrap());
+        assert_eq!((own.angles, own.scale), (copied.angles, copied.scale));
+        // Replaced: the course keeps it hidden, another stands there.
+        let made = tab.doc.replace_objects(&[picked], &Asset::Retail { stage: 15, model: "FIR_ELV_A_LOD".into() }).unwrap();
+        assert!(tab.doc.layout.course_object(k).unwrap().1.hidden);
+        assert_eq!(crate::objects::object_asset(&tab.doc.layout, made[0]).unwrap().1, own.position);
     }
 }

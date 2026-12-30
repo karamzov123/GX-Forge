@@ -324,6 +324,51 @@ pub fn bg_archive_for_slot(slot: u8) -> Option<&'static str> {
     *BG_FILE_NAMES.get(idx)?
 }
 
+/// Whether the game has a second fog for `slot`'s background, which a fog
+/// zone changes to (`stage_fog_presets`); without one the fog clears there.
+pub fn slot_has_zone_fog(slot: u8) -> bool {
+    BG_INDEX_BY_COURSE.get(usize::from(slot)).is_some_and(|i| matches!(i, 4 | 7 | 8 | 12))
+}
+
+/// What the game lights a course's models with: `ambient` everywhere, and
+/// `color` as far as a face is turned toward the light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CourseLight {
+    pub ambient: [u8; 3],
+    pub color: [u8; 3],
+    /// Where the light goes (any length); for a lamp, where it hangs.
+    pub place: [f32; 3],
+    /// A lamp's fading: at distance `d` it has 1 / (1 + `d` × this) of its
+    /// light. `None`: a sun.
+    pub lamp: Option<f32>,
+}
+
+/// The light of the course in `slot`: the slot decides it, not the sky
+/// (`game_get_course_light_data` and `light.c` in `fzgx`).
+pub fn light_for_slot(slot: u8) -> CourseLight {
+    let sun = |place, ambient, color| CourseLight { ambient, color, place, lamp: None };
+    let white = [0xFF; 3];
+    if matches!(slot, 5 | 21) {
+        return sun([35.0, -30.0, 9.0], [0x78; 3], white);
+    }
+    match BG_INDEX_BY_COURSE.get(usize::from(slot)).copied().unwrap_or(0) {
+        2 => sun([-4.0, -6.0, 1.0], [0x55, 0x55, 0x5A], [0xFF, 0xEB, 0xC8]),
+        3 => sun([-4.0, 5.0, -1.0], [0x55, 0x46, 0x37], [0x64, 0x6E, 0x78]),
+        6 => sun([-2.5, 3.0, -2.5], [0x1C, 0x15, 0x23], [0xFF, 0x32, 0x00]),
+        7 => sun([-2.5, 3.0, -2.5], [0x1C, 0x15, 0x4B], [0xFF, 0x32, 0x00]),
+        8 => sun([-22.5, -30.8, 31.5], [0x9B, 0x87, 0x50], white),
+        9 => sun([-35.0, -50.0, -30.0], [0x64; 3], white),
+        10 => sun([0.5, -1.5, 0.5], [0x5F, 0x69, 0x4A], white),
+        11 => sun([-1.0, -1.0, -1.0], [0xB4, 0x69, 0x50], [0x55, 0x46, 0x40]),
+        12 => sun([3.0, 4.5, -1.0], [0x73, 0x69, 0x4B], [0x8C, 0x46, 0x40]),
+        13 => CourseLight { ambient: [0xA0, 0xA0, 0xAC], color: [0xC0, 0xF0, 0x90], place: [0.0, 250.0, 0.0], lamp: Some(0.001) },
+        14 => sun([-2.5, -5.0, -2.5], [0x50, 0x5A, 0x50], [0xBE, 0x78, 0x5A]),
+        15 => sun([35.0, -30.0, 9.0], [0x46; 3], white),
+        19 => CourseLight { ambient: [0x3C; 3], color: [0x5A; 3], place: [0.0; 3], lamp: Some(0.05 / 950.0) },
+        _ => sun([-1.0; 3], [0x64; 3], white),
+    }
+}
+
 /// The retail [`Venue`] that `slot` natively belongs to.
 pub fn venue_for_slot(slot: u8) -> Venue {
     let idx = BG_INDEX_BY_COURSE.get(usize::from(slot)).copied().unwrap_or(1);
@@ -361,6 +406,10 @@ pub struct VenueAtmosphere {
     /// Selected retail venue skybox/background (or `SlotDefault` to inherit the course slot).
     #[serde(default)]
     pub venue: Venue,
+    /// The track's own sky, layer by layer; `None` is the venue's
+    /// ([`crate::sky`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky: Option<Vec<crate::sky::SkyLayer>>,
     /// Enable distance fog in the editor viewport and built COLI.
     #[serde(default = "default_true")]
     pub fog_enabled: bool,
@@ -379,7 +428,8 @@ pub struct VenueAtmosphere {
     /// Optional ambient lighting tint RGB override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ambient_tint: Option<[u8; 3]>,
-    /// Optional custom panoramic PNG skybox (path relative to track folder).
+    /// A panorama PNG as the whole sky, as older layouts say it (now a layer:
+    /// [`crate::sky::Made::Picture`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_skybox: Option<String>,
     /// Optional custom distant skyline `.glb` backdrop (path relative to track folder).
@@ -394,6 +444,7 @@ impl Default for VenueAtmosphere {
     fn default() -> Self {
         Self {
             venue: Venue::SlotDefault,
+            sky: None,
             fog_enabled: true,
             fog_color: None,
             fog_start: None,
@@ -455,6 +506,14 @@ impl VenueAtmosphere {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_slot_decides_the_light() {
+        assert_eq!(light_for_slot(1).ambient, [100; 3]);
+        assert_eq!((light_for_slot(9).color, light_for_slot(9).place[1] > 0.0), ([255, 50, 0], true), "Lightning is lit red from below");
+        assert_ne!(light_for_slot(5), light_for_slot(31), "two courses have their own");
+        assert!(light_for_slot(16).lamp.is_some() && light_for_slot(200).lamp.is_none());
+    }
 
     #[test]
     fn retail_slots_map_to_expected_bg_archives_and_venues() {

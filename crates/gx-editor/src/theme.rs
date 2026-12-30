@@ -48,8 +48,27 @@ pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
     pub amber: Color32,
+    /// Something to look at; something wrong; something done.
+    pub warn: Color32,
+    pub bad: Color32,
+    pub good: Color32,
+    /// The fill of the one button that goes on (Build & Test, Play).
+    pub go: Color32,
+    /// Drawn over the 3D view: the thing in hand, and the box behind words.
+    pub lit: Color32,
+    pub shade: Color32,
     pub radius: u8,
 }
+
+impl Palette {
+    /// Corners of a box in a panel.
+    pub fn corners(&self) -> CornerRadius {
+        CornerRadius::same(self.radius)
+    }
+}
+
+/// Something wrong, in either theme.
+pub const BAD: Color32 = Color32::from_rgb(255, 110, 100);
 
 pub const EDITORIAL: Palette = Palette {
     bg: Color32::from_rgb(0, 0, 0),
@@ -64,6 +83,12 @@ pub const EDITORIAL: Palette = Palette {
     text: Color32::from_rgb(238, 238, 238),        // #eeeeee
     muted: Color32::from_rgb(170, 170, 170),       // #aaaaaa
     amber: Color32::from_rgb(214, 119, 78),        // #d6774e
+    warn: Color32::from_rgb(240, 190, 60),
+    bad: BAD,
+    good: Color32::from_rgb(110, 210, 135),
+    go: Color32::from_rgb(40, 90, 60),
+    lit: Color32::from_rgb(120, 220, 255),
+    shade: Color32::from_rgba_premultiplied(0, 0, 0, 230),
     radius: 0,
 };
 
@@ -80,22 +105,14 @@ pub const SLATE: Palette = Palette {
     text: Color32::from_rgb(232, 238, 248),
     muted: Color32::from_rgb(142, 154, 176),
     amber: Color32::from_rgb(245, 190, 75),
+    warn: Color32::from_rgb(240, 190, 60),
+    bad: BAD,
+    good: Color32::from_rgb(110, 210, 135),
+    go: Color32::from_rgb(40, 90, 60),
+    lit: Color32::from_rgb(120, 220, 255),
+    shade: Color32::from_rgba_premultiplied(18, 20, 25, 230),
     radius: 5,
 };
-
-// Backwards-compatible constants for callers that haven't switched to `palette(ctx)`.
-pub const SURFACE_BG: Color32 = EDITORIAL.bg;
-#[allow(dead_code)]
-pub const SURFACE_WIDGET: Color32 = EDITORIAL.widget;
-#[allow(dead_code)]
-pub const SURFACE_WIDGET_HOVER: Color32 = EDITORIAL.widget_hover;
-#[allow(dead_code)]
-pub const SURFACE_WIDGET_ACTIVE: Color32 = EDITORIAL.widget_active;
-#[allow(dead_code)]
-pub const BORDER_SUBTLE: Color32 = EDITORIAL.border;
-pub const ACCENT_AMBER: Color32 = EDITORIAL.amber;
-#[allow(dead_code)]
-pub const TEXT_PRIMARY: Color32 = EDITORIAL.text;
 
 /// Return the currently selected theme from settings (defaults to `EditorialBlack`).
 pub fn current(ctx: &egui::Context) -> AppTheme {
@@ -108,6 +125,16 @@ pub fn palette(ctx: &egui::Context) -> Palette {
         AppTheme::EditorialBlack => EDITORIAL,
         AppTheme::SlateStudio => SLATE,
     }
+}
+
+/// Words painted by hand, in the theme's own text sizes.
+pub fn words(ctx: &egui::Context) -> FontId {
+    egui::TextStyle::Body.resolve(&ctx.style())
+}
+
+/// [`words`], small: numbers on a ruler, letters in a marker.
+pub fn small(ctx: &egui::Context) -> FontId {
+    egui::TextStyle::Small.resolve(&ctx.style())
 }
 
 /// Persist `theme` and apply it immediately to `ctx`.
@@ -166,7 +193,8 @@ pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
             v.window_corner_radius = CornerRadius::ZERO;
             v.menu_corner_radius = CornerRadius::ZERO;
             v.selection.bg_fill = EDITORIAL.accent_fill;
-            v.selection.stroke = Stroke::new(1.0_f32, EDITORIAL.accent);
+            // (The accent on its own fill is 3.1 : 1, too close to read.)
+            v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
             v.slider_trailing_fill = true;
 
             // Normal text & static frames: pure black, sharp corners, crisp white text.
@@ -177,7 +205,8 @@ pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
             v.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
 
             // Interactive boxes/buttons: black fill, crisp 1px white border, white text.
-            v.widgets.inactive.bg_fill = Color32::BLACK;
+            // (Also the rail of a slider: black on black, a slider in the middle looks full.)
+            v.widgets.inactive.bg_fill = Color32::from_rgb(52, 52, 52);
             v.widgets.inactive.weak_bg_fill = Color32::BLACK;
             v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, EDITORIAL.text);
             v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, EDITORIAL.text);
@@ -261,14 +290,11 @@ pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
 }
 
 /// Procedural vector icons drawn with `egui::Painter` for crisp chrome controls.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Undo,
     Redo,
     Save,
-    Play,
-    Stop,
     Gear,
     Search,
     Help,
@@ -312,18 +338,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 Pos2::new(box_r.right() - r * 0.35, box_r.top() + r * 0.65),
             );
             painter.rect_stroke(top, CornerRadius::ZERO, Stroke::new(1.2_f32, color), StrokeKind::Inside);
-        }
-        Icon::Play => {
-            let tri = vec![
-                Pos2::new(c.x - r * 0.55, c.y - r * 0.8),
-                Pos2::new(c.x + r * 0.85, c.y),
-                Pos2::new(c.x - r * 0.55, c.y + r * 0.8),
-            ];
-            painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
-        }
-        Icon::Stop => {
-            let sq = Rect::from_center_size(c, Vec2::splat(r * 1.35));
-            painter.rect_filled(sq, CornerRadius::ZERO, color);
         }
         Icon::Gear => {
             painter.circle_stroke(c, r * 0.55, stroke);
@@ -376,7 +390,7 @@ pub fn icon_button(
         ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     }
     let fg = if !enabled {
-        Color32::from_gray(85)
+        Color32::from_gray(120)
     } else if resp.hovered() && editorial {
         Color32::BLACK
     } else if let Some(ac) = accent {
@@ -403,6 +417,44 @@ pub fn bar_divider(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How far apart two colours are in lightness (WCAG: 4.5 for text).
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let part = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b())
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn words_can_be_read_in_both_themes() {
+        for theme in AppTheme::ALL {
+            let ctx = egui::Context::default();
+            set_theme(&ctx, theme);
+            let (pal, visuals) = (palette(&ctx), ctx.style().visuals.clone());
+            // (A see-through fill lies on the panel.)
+            let fill = visuals.selection.bg_fill;
+            let over = |a: u8, b: u8| (f32::from(a) + f32::from(b) * (1.0 - f32::from(fill.a()) / 255.0)) as u8;
+            let picked = Color32::from_rgb(over(fill.r(), pal.panel.r()), over(fill.g(), pal.panel.g()), over(fill.b(), pal.panel.b()));
+            let words = visuals.override_text_color.unwrap_or(visuals.selection.stroke.color);
+            for (what, a, b) in [
+                ("a picked tab", words, picked),
+                ("text", pal.text, pal.panel),
+                ("weak text", pal.muted, pal.panel),
+                ("a warning", pal.warn, pal.panel),
+                ("an error", pal.bad, pal.panel),
+                ("good news", pal.good, pal.panel),
+                ("a main button", Color32::WHITE, pal.go),
+            ] {
+                assert!(contrast(a, b) >= 4.5, "{theme:?}: {what}: {:.2}", contrast(a, b));
+            }
+        }
+    }
 
     /// Every symbol the editor shows has a shape in the fonts it carries
     /// (else a player sees an empty box).

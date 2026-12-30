@@ -355,6 +355,11 @@ pub fn import_cmpr(destination: &[u8], texture: &crate::texture::CmprTexture) ->
     Ok((out, indices[0]))
 }
 
+/// A stage TPL of `chains` alone, and where each is in it.
+pub fn of_chains(chains: &[Chain<'_>]) -> Result<(Vec<u8>, Vec<u32>)> {
+    append_chains(&[0; ALIGNMENT], chains)
+}
+
 /// Append distinct `chains` to `destination`, deduplicating each chain
 /// individually against both existing textures in `destination` and earlier
 /// entries in `chains`; returns each chain's final index.

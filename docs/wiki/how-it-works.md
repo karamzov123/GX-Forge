@@ -49,8 +49,10 @@ sized from file data is capped by the input that remains.
 | `lib` | `ProjectFolder`: one imported course on disk; import from ISO, patch into ISO, node caps per slot |
 | `workspace` | `TrackWorkspace`: the track folder (template, layout, builds, traces, pruning) |
 | `build` | the generated-track build shared by the CLI and the editor |
+| `replace` | writing over a file or folder: built beside it and swapped in when whole, never over the disc it reads |
 | `custom` | your PNGs and `.glb` models |
 | `scenery`, `looks`, `designs` | retail models, retail road looks, designs |
+| `road_art` | models with all their texture layers, and the looks, boards, lanes and patches a build makes, as triangles for the 3D view |
 | `follow`, `lens` | scenery following a reshaped retail course |
 
 ### gx-editor
@@ -63,12 +65,18 @@ sized from file data is capped by the input that remains.
 | `work_plane` | the work plane (floor or a wall) that drags, new points and the grid keep to |
 | `track_tab/commands` | every command, menus, toolbar, modes, keymaps, the `;` bar |
 | `track_tab/prefs`, `dock`, `settings` | Preferences, where modules sit, the settings file |
-| `track_tab/timeline_ui`, `timeline`, `items` | the timeline and the items on it |
+| `track_tab/timeline_ui`, `timeline`, `items` | the lap strip and the items on it |
 | `track_tab/roads_ui`, `branch_edit`, `area` | open roads, branches, areas of road |
-| `track_tab/filter`, `designer` | the Filter module; Texture mode |
-| `layout_doc` | the document: the layout with undo history, every edit as one named step |
-| `view3d`, `camera`, `gizmo`, `pick`, `scene`, `gl_view`, `tex_view` | the 3D view: camera and keyboard camera (`view3d::KeyCamera`, shared with the Reshape tab), handles, picking, flat-colour and textured drawing |
-| `assets_tab`, `asset_browser`, `retail_tree`, `places`, `categories`, `objects` | the libraries and placed objects |
+| `track_tab/filter`, `designer` | the Outliner module; Texture mode (the Road look panel) |
+| `layout_doc` | the document: the layout with undo history, every edit as one step; everything edited during one press of the pointer is one step (`hold` / `release`) |
+| `view3d`, `camera`, `gizmo`, `pick`, `scene`, `gl_view`, `tex_view`, `game_view` | the 3D view: camera and keyboard camera (`view3d::KeyCamera`, shared with the Reshape tab), handles, picking, flat-colour and textured drawing |
+| `kit` | the pieces every panel is made of: contents that never widen their panel, folding headers, split panes, a list with a measured footer, wrapping tiles, cards. Start here for a new panel |
+| `library` (`load`, `browse`, `uses`, `preview`) | the Assets and Textures modules: reading files and the disc, the lists, the tables of what can be done with a pick, the previews |
+| `road_art` | the imported looks, boost boards, lanes and patches in the 3D view, made on a thread and drawn by `game_view` with the game's material rules (three texture layers, reflections, blends) |
+| `jobs` | work on a thread: start it, ask each frame whether it is over; a crashed one ends too |
+| `grand_prix` | several tracks as one mod folder or disc image |
+| `atmosphere_ui`, `sky_view` | the sky, its layers and fog; reading the skies from the disc, drawing them and their pictures |
+| `asset_browser`, `retail_tree`, `places`, `categories`, `objects` | the libraries and placed objects |
 | `dolphin`, `direct` | starting and stopping Dolphin; the straight-into-the-race game patch |
 | `refit_tab` | the Reshape tab |
 
@@ -87,7 +95,8 @@ course) and replaces parts of it. In order:
    chain per contiguous run of nodes: a path segment (the centre line), a
    roll child (the bank), and a leaf whose flags say what the road is —
    plain road, pipe, cylinder, half-pipe ramp, tunnel, profiled road — and
-   which rails it has. A branch is a fork flag with two routes under it.
+   which rails it has. A branch is a fork flag with a route
+   under it for each road, three at most.
 4. **Checkpoints and grid.** From those curves the build compiles the
    checkpoint records the game uses for position, lap progress and the
    grid of which nodes are near each point. This matches what retail
@@ -102,8 +111,9 @@ course) and replaces parts of it. In order:
    and your models go in as further models or submeshes, their textures
    imported into the stage's texture archive.
 7. **Maps.** The course-select preview is a copy of the course in world
-   space; the in-race minimap is an image rendered from the slot's fixed
-   camera.
+   space; the in-race minimap is an image rendered from the slot's
+   camera. If that does not frame the track, a disc image gets a camera of its
+   own in the game's `main.rel`; FZGX-Native has the cameras built in.
 8. **Packaging.** The course, model and texture files are recompressed and
    patched into a copy of the ISO at the destination slot. A file that
    outgrows its place is moved into unused space on the disc (only its
@@ -125,8 +135,15 @@ Each was proven by a race or by reading the game's code.
   `0x01000000`, cylinder `0x01000001`, tunnel `0x00400000`, profiled road
   `0x00200c00`, fork `0x04000000`. A tube leaf's scale is its diameter.
 - Every route that tracks a machine applies its own surface, so two
-  overlapping closed tubes trap a machine at their overlap: branches
-  inside pipes and tunnels are refused; inside a cylinder they work.
+  overlapping closed tubes trap a machine at their overlap: branches that
+  leave or end inside pipes and tunnels are refused; inside a cylinder they
+  work.
+- The game keeps four course records for each machine, and one of them is the
+  path itself: three roads at one place are the most it can follow. The game's
+  own courses 21 and 24 have three. The number of branches round a lap is free.
+- A fourth road at one place is laid as fixed collision (layer 0, "ground"), as
+  parts of courses 3, 5, 17 and 41 are. It has no rails and no lap position of
+  its own.
 - Some slots have game code tied to node numbers (node caps: slots 1, 3,
   7, 8, 10, 16, 28, 29, 35). The other slots have no cap.
 - Night venues draw most road unlit; the build matches the venue so a road
@@ -139,29 +156,34 @@ Each was proven by a race or by reading the game's code.
 - Built ISOs load `main.rel` a little higher than retail, so the game
   patch reads section addresses from the game's module list.
 
+- A machine hovers over solid ground only while the game thinks it is on the
+  course, which it asks of the lap's road alone. Under the road near ground the
+  build therefore lays a wide, unseen piece of raised road, 1600 below, that
+  has everything above it. It is not laid under tubes.
+- Moving road and platforms are collision parts of their own with a model and
+  a movement each (the file has room for 33 parts, the course itself is one).
+
 ## Limits
 
 | What | Limit |
 |---|---|
-| Control points per road | 512 |
-| Roads | 32 |
-| Tube sections per lap | 4 |
-| Rail stretches | 16 |
-| Profiles | 8, up to 60 high |
-| Bank | ±720° |
-| Models placed | 32 retail + 32 your own |
-| Boost boards | 240 |
-| Designs / uses | 16 / 32 |
-| Looks | 8 |
-| Painted areas | 32 |
-| PNG texture | fitted to 8–256 a side |
-| Checkpoint nodes | the slot's cap, where it has one |
+| Points, roads, branches, tubes, rails, profiles, models, designs, looks, painted areas | none of our own: the stage's size decides |
+| Roads the game follows at one place | 3 (it has room for no more); further ones, and any road you choose, are [solid ground](roads.md#solid-ground) |
+| Moving roads and platforms | 32 together |
+| Shortest stretch of anything | 50 units (one checkpoint node); a branch 300 |
+| Profile height, tube radius, bank | 250, 1000, ±7200° (against mistyped numbers) |
+| Coordinates, lap length | ±50,000, 100,000 (the longest original lap is about half that) |
+| Checkpoint nodes | 32,767 (the file's numbers) |
+| Boost boards | 1000 drawn (800 were raced); pads work without one |
+| Triangles in one `.glb` | 200,000 |
+| PNG texture | fitted to 8–256 a side, as the game's own are: bigger ones cost memory for nothing seen at speed |
+| Checkpoint nodes in slots with their own game code | the slot's cap |
 | Stage size | the largest any retail stage uses |
 
 ## Not built
 
 New course slots (a track replaces one); collision for placed models;
-rebuilding an ISO from loose files (`gx repack` refuses); real-hardware runs.
+real-hardware runs.
 
 ## Clean room
 

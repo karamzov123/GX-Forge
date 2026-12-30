@@ -22,9 +22,12 @@ enum Cmd {
         input_project: PathBuf,
         output_project: PathBuf,
     },
-    /// Rebuilding GameCube discs is not implemented yet.
+    /// Make a plain ISO again from the folder `unpack` made of it: files may be
+    /// changed, bigger, added or gone. The boot program and the game's code
+    /// come from the ISO, which is only read.
     Repack {
-        input_project: PathBuf,
+        iso: PathBuf,
+        folder: PathBuf,
         output_iso: PathBuf,
     },
     /// Amusement Vision LZ (.lz) files
@@ -57,6 +60,22 @@ enum Cmd {
         #[command(subcommand)]
         op: TestOp,
     },
+    /// Make a track folder from an in-game course, exactly as it is: open it
+    /// in the editor, or build it with `course-pack export`.
+    CourseStart {
+        /// The course's number (1 is Twist Road).
+        course: u8,
+        /// The new track's folder (it must not exist yet).
+        folder: PathBuf,
+        #[arg(long)]
+        iso: PathBuf,
+    },
+    /// Give a track made from an in-game course a road of normal points, which
+    /// anything can be added to; prints what new road goes without.
+    CoursePoints {
+        /// The track's folder.
+        folder: PathBuf,
+    },
     /// Course packs (.fzcourse): a track as a recipe over the player's own
     /// disc, for apps that run the game from it (docs/wiki/course-packs.md)
     CoursePack {
@@ -87,6 +106,10 @@ enum PackOp {
         /// Where to write the pack (NAME.fzcourse)
         #[arg(long)]
         out: PathBuf,
+        /// Also write a course bigger than any of the game's own: it races on
+        /// a PC, but may not fit in a GameCube's memory
+        #[arg(long)]
+        any_size: bool,
     },
     /// Rebuild a pack's files from a disc into a folder (files/... paths)
     Apply {
@@ -574,7 +597,7 @@ fn apply_generated_track(
     let mut project = load_project(project_dir)?;
     if let Some(iso) = retail_iso {
         project.add_dash_board(iso)?;
-        for look in &custom.looks {
+        for look in custom.looks.iter().chain(custom.ground_looks.iter().map(|(_, look)| look)) {
             project.add_library_look(iso, look)?;
         }
         for item in custom.retail_scenery.iter().filter(|item| !item.hidden) {
@@ -598,6 +621,9 @@ fn apply_generated_track(
         surface_art: visuals.surface_art.or_else(|| retail_iso.map(Path::to_path_buf)),
         custom,
         allow_over_budget: false,
+        own_map_camera: false,
+        kept_surfaces: Vec::new(),
+        kept_road: Vec::new(),
     };
     let report = project.build_generated_track(track, effects, &visuals, minimap_slot)?;
     let e = report.minimap_extent;
@@ -622,6 +648,15 @@ fn apply_generated_track(
     }
     if let Some(bake) = &report.scenery {
         println!("retail scenery: {} objects of {} models ({}); stage GMA {} bytes, TPL {} bytes", bake.objects, bake.models.len(), bake.models.join(", "), bake.gma, bake.tpl);
+    }
+    if let Some(sky) = &report.sky {
+        println!("sky: {} layer(s), {} object(s), {:.2} times its own size", sky.layers, sky.objects, sky.scale);
+        if let Some(side) = sky.pictures_at {
+            println!("the sky's own pictures are at most {side} pixels a side");
+        }
+    }
+    if let Some(why) = &report.sky_left_out {
+        println!("warning: the course's own sky was left out: {why}");
     }
     if let Some(custom) = &report.custom {
         for (index, width, height) in &custom.textures {
@@ -862,12 +897,12 @@ fn read_racer_frames(telemetry: &std::path::Path) -> Result<Vec<gx_test::telemet
 fn course_pack(op: PackOp) -> Result<()> {
     use gx_project::pack::{CoursePack, PackInfo};
     match op {
-        PackOp::Export { workspace, iso, slot, name, author, about, out } => {
+        PackOp::Export { workspace, iso, slot, name, author, about, out, any_size } => {
             let workspace = gx_project::TrackWorkspace::open(&workspace)?;
             let layout = workspace.load_layout()?;
             let slot = gx_track::CourseSlot::new(slot)?;
             let visuals = gx_project::TrackVisuals { surface_art: Some(iso.clone()), ..gx_project::TrackVisuals::course01_default() };
-            let pack = workspace.export_pack(&layout, slot, &iso, &visuals, &PackInfo { name, author, about })?;
+            let pack = workspace.export_pack_with_options(&layout, slot, &iso, &visuals, &PackInfo { name, author, about }, any_size)?;
             write(&out, &serde_json::to_vec_pretty(&pack)?)?;
             println!("{}: course {} \"{}\", {} files, fingerprint {}", out.display(), pack.course, pack.name, pack.files.len(), pack.fingerprint);
         }
@@ -900,6 +935,19 @@ fn course_pack(op: PackOp) -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::CourseStart { course, folder, iso } => {
+            gx_project::TrackWorkspace::create_from_course(&iso, &folder, course)?;
+            println!("{}: course {course}, as it is on the disc", folder.display());
+        }
+        Cmd::CoursePoints { folder } => {
+            let workspace = gx_project::TrackWorkspace::open(&folder)?;
+            let (layout, left) = gx_project::course::convert(&workspace.load_layout()?, &workspace.template()?)?;
+            workspace.save_layout(&layout)?;
+            println!("{}: {} normal points", folder.display(), layout.points.len());
+            for what in left {
+                println!("new road goes without: {what}");
+            }
+        }
         Cmd::CoursePack { op } => course_pack(op)?,
         Cmd::Unpack { iso, output_dir } => unpack(&iso, &output_dir)?,
         Cmd::Roundtrip {
@@ -908,11 +956,14 @@ fn main() -> Result<()> {
         } => {
             roundtrip(&input_project, &output_project)?;
         }
-        Cmd::Repack {
-            input_project: _,
-            output_iso: _,
-        } => {
-            anyhow::bail!("repack is unsupported: safe GameCube disc rebuilding is not implemented")
+        Cmd::Repack { iso, folder, output_iso } => {
+            let done = gx_formats::disc_rebuild::rebuild(&iso, &folder, &output_iso).with_context(|| format!("making {}", output_iso.display()))?;
+            for (what, paths) in [("changed", &done.in_place), ("moved", &done.moved), ("added", &done.added), ("removed", &done.removed)] {
+                for path in paths {
+                    println!("{what}: {path}");
+                }
+            }
+            println!("{}: {} files as they were, {} KB free", output_iso.display(), done.unchanged, done.free >> 10);
         }
         Cmd::Lz {
             op: LzOp::Decompress { input, output },
@@ -1457,6 +1508,9 @@ fn main() -> Result<()> {
                     layout.max_nodes = Some(layout.max_nodes.map_or(limit, |own| own.min(limit)));
                 }
                 layout.check_grid_start()?;
+                if layout.goal.is_some() || layout.goal_road().is_some() {
+                    anyhow::bail!("this command builds a plain lap, without the layout's goals: use `gx course-pack export` or the editor's Build");
+                }
                 // An incomplete track (open lap, extra roads) is raced with gaps.
                 let (layout, notes) = layout.active().drivable()?;
                 for note in notes {

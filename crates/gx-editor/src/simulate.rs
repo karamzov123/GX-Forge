@@ -75,7 +75,7 @@ const PACK_BASE_LANES: [f32; 5] = [-0.18, 0.22, -0.52, 0.54, 0.0];
 
 #[derive(Clone, Copy, Debug)]
 struct MachineProfile {
-    spec: &'static MachineSpec,
+    spec: MachineSpec,
     color: [u8; 3],
     ai_lane: Option<usize>,
     base_lane: f32,
@@ -84,7 +84,7 @@ struct MachineProfile {
 impl MachineProfile {
     fn from_pack_slot(pack: MachinePack, slot: usize) -> Self {
         let id = pack.machine_ids()[slot];
-        let spec = gx_track::machines::machine_by_id(id)
+        let spec = *gx_track::machines::machine_by_id(id)
             .expect("pack references valid retail machine index");
         Self {
             spec,
@@ -120,8 +120,6 @@ pub enum SimHudAction {
     Stop,
     /// Commit a discrete AI racing line change (one undo step).
     SetAiLine(AiLineSettings),
-    /// Update AI racing line during a live slider drag.
-    SetAiLineLive(AiLineSettings),
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +194,19 @@ pub struct SimState {
 }
 
 impl SimState {
+    /// Race the machines as they are tuned on Home's Machines page (at the
+    /// speed they have now).
+    pub fn tune(&mut self, tuned: &crate::machines_page::Tuned) {
+        for car in &mut self.cars {
+            let id = car.profile.spec.id;
+            let Some(spec) = tuned.get(&id).or_else(|| gx_track::machines::machine_by_id(id.into())) else { continue };
+            if car.profile.spec != *spec {
+                car.mom_fwd *= spec.weight / car.profile.spec.weight;
+                car.profile.spec = *spec;
+            }
+        }
+    }
+
     /// Spawn the default 5-car Classic pack staggered behind the start line.
     pub fn spawn(samples: &[RoadSample]) -> Option<Self> {
         Self::spawn_pack(samples, MachinePack::Classic)
@@ -303,6 +314,7 @@ impl SimState {
             sampler,
             lap,
             &layout.effects,
+            &layout.rails,
             &layout.ai_line,
         ));
         self.ai_lines_rev = revision;
@@ -403,8 +415,8 @@ impl SimState {
             let frame = sample_at(samples, car.distance);
             let ahead = sample_at(samples, (car.distance + 55.0).rem_euclid(lap));
 
-            // Signed horizontal turn rate (`frame.right` points driver's left, so
-            // `curvature > 0` = left turn -> inside apex is `-lateral`, centrifugal `+lateral`).
+            // Signed horizontal turn rate (`curvature > 0`: to the right; the
+            // inside is `+lateral`, the centrifugal push `-lateral`).
             let df = [
                 ahead.forward[0] - frame.forward[0],
                 ahead.forward[1] - frame.forward[1],
@@ -648,7 +660,7 @@ impl SimState {
                     }
                 }
             } else {
-                (car.profile.base_lane - curvature * 0.40).clamp(-0.78, 0.78)
+                (car.profile.base_lane + curvature * 0.40).clamp(-0.78, 0.78)
             };
             // Retail `enemy_ctrl.c:1389-1425`: steer into an upcoming recover strip
             // within 150.0 world units when shield energy is below 95%.
@@ -685,10 +697,9 @@ impl SimState {
             }
             desired_lat = (desired_lat + overtake_nudge).clamp(-0.84, 0.84);
 
-            // Centrifugal force pushes toward the outside (`+lateral` on left turn),
+            // Centrifugal force pushes toward the outside,
             // scaled by `(v / v_ref)^2` and countered by road banking.
-            let v_ratio = (car.speed_upf / 4.8).powi(2);
-            let centrifugal = curvature * v_ratio * 0.0085 + bank_sin * 0.0072;
+            let centrifugal = slide(curvature, bank_sin, car.speed_upf);
             let base_grip = car.profile.lateral_grip();
             let grip = if on_ice {
                 base_grip * 0.28
@@ -717,8 +728,8 @@ impl SimState {
                 continue;
             }
 
-            // Visual slip yaw angle (`right` points driver's left).
-            let target_slip = (curvature * 0.24 - car.lat_vel * 8.5).clamp(-0.44, 0.44);
+            // Visual slip yaw angle, toward the road's right.
+            let target_slip = (curvature * 0.24 + car.lat_vel * 8.5).clamp(-0.44, 0.44);
             car.slip_angle += (target_slip - car.slip_angle) * 0.16;
 
             // --- Advance along lap (units/frame) ---
@@ -918,8 +929,14 @@ fn sample_at(samples: &[RoadSample], d: f32) -> SampledFrame {
     }
 }
 
+/// The push across the road (to its right) in a bend and on a bank.
+fn slide(curvature: f32, bank_sin: f32, speed: f32) -> f32 {
+    let v_ratio = (speed / 4.8).powi(2);
+    -(curvature * v_ratio * 0.0085 + bank_sin * 0.0072)
+}
+
 fn road_point(frame: &SampledFrame, lateral: f32, above: f32) -> V3 {
-    let across = -lateral * frame.half_width;
+    let across = lateral * frame.half_width;
     add(
         add(frame.centre, scale(frame.right, across)),
         scale(frame.up, above),
@@ -1156,13 +1173,11 @@ pub fn paint_sim_hud(
 ) -> SimHudAction {
     let mut action = SimHudAction::None;
     let standings = sim.standings();
+    let pal = crate::theme::palette(ctx);
     let frame = egui::Frame::NONE
-        .fill(egui::Color32::from_rgba_unmultiplied(16, 22, 33, 224))
-        .stroke(egui::Stroke::new(
-            1.0_f32,
-            egui::Color32::from_rgba_unmultiplied(70, 210, 255, 190),
-        ))
-        .corner_radius(5.0)
+        .fill(pal.shade)
+        .stroke(egui::Stroke::new(1.0_f32, pal.lit))
+        .corner_radius(pal.corners())
         .inner_margin(egui::Margin::symmetric(8, 6));
 
     egui::Area::new(egui::Id::new("ghost_sim_hud"))
@@ -1177,8 +1192,8 @@ pub fn paint_sim_hud(
                         egui::RichText::new("SIM")
                             .monospace()
                             .strong()
-                            .size(11.5)
-                            .color(egui::Color32::from_rgb(70, 210, 255)),
+                            .small()
+                            .color(pal.lit),
                     );
                     if ui
                         .small_button(if sim.paused { "▶" } else { "⏸" })
@@ -1282,21 +1297,21 @@ pub fn paint_sim_hud(
                         ui.label(
                             egui::RichText::new(format!("P{}", rank + 1))
                                 .monospace()
-                                .size(11.0)
-                                .color(egui::Color32::from_gray(175)),
+                                .small()
+                                .color(pal.muted),
                         );
                         ui.label(
                             egui::RichText::new("■")
-                                .size(11.0)
+                                .small()
                                 .color(egui::Color32::from_rgb(r, g, b)),
                         );
                         let name_text = egui::RichText::new(format!("{:<15}", car.profile.spec.name))
                             .monospace()
-                            .size(11.0)
+                            .small()
                             .color(if is_followed {
                                 egui::Color32::WHITE
                             } else {
-                                egui::Color32::from_gray(225)
+                                pal.text
                             });
                         if ui
                             .selectable_label(is_followed, name_text)
@@ -1320,27 +1335,27 @@ pub fn paint_sim_hud(
                         ui.label(
                             egui::RichText::new(format!("{kmh:>4} km/h"))
                                 .monospace()
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(210, 235, 250)),
+                                .small()
+                                .color(pal.text),
                         );
                         ui.label(
                             egui::RichText::new(format!("{:>3.0}%", car.energy))
                                 .monospace()
-                                .size(10.0)
+                                .small()
                                 .color(energy_col),
                         );
                         ui.label(
                             egui::RichText::new(format!("{best:>5}"))
                                 .monospace()
-                                .size(10.5)
-                                .color(egui::Color32::from_gray(165)),
+                                .small()
+                                .color(pal.muted),
                         );
                         if !badge.0.is_empty() {
                             ui.label(
                                 egui::RichText::new(badge.0)
                                     .monospace()
                                     .strong()
-                                    .size(10.0)
+                                    .small()
                                     .color(badge.1),
                             );
                         }
@@ -1358,7 +1373,7 @@ pub fn paint_sim_hud(
                             ui.label(
                                 egui::RichText::new(format!("Best {}", format_lap_time(b)))
                                     .monospace()
-                                    .size(10.5)
+                                    .small()
                                     .color(egui::Color32::from_rgb(130, 235, 175)),
                             );
                         }
@@ -1366,7 +1381,7 @@ pub fn paint_sim_hud(
                             ui.label(
                                 egui::RichText::new(format!("Wall hits: {hits}"))
                                     .monospace()
-                                    .size(10.5)
+                                    .small()
                                     .color(egui::Color32::from_rgb(255, 200, 90)),
                             );
                         }
@@ -1374,8 +1389,8 @@ pub fn paint_sim_hud(
                             ui.label(
                                 egui::RichText::new(format!("Fall-offs: {falls}"))
                                     .monospace()
-                                    .size(10.5)
-                                    .color(egui::Color32::from_rgb(255, 100, 100)),
+                                    .small()
+                                    .color(pal.bad),
                             );
                         }
                     });
@@ -1385,15 +1400,14 @@ pub fn paint_sim_hud(
                 if sim.edit_ai_line {
                     ui.separator();
                     let mut next = ai_line.clone();
-                    let mut changed_live = false;
-                    let mut changed_discrete = false;
+                    let mut changed = false;
 
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("AI LINE")
                                 .monospace()
                                 .strong()
-                                .size(10.5)
+                                .small()
                                 .color(egui::Color32::from_rgb(255, 210, 80)),
                         );
                         if ui.selectable_label(sim.edit_lane.is_none(), "All").clicked() {
@@ -1411,7 +1425,7 @@ pub fn paint_sim_hud(
                     });
 
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Apex").size(10.5));
+                        ui.label(egui::RichText::new("Apex").small());
                         if ui
                             .add(
                                 egui::DragValue::new(&mut next.config.apex_strength)
@@ -1421,9 +1435,9 @@ pub fn paint_sim_hud(
                             )
                             .changed()
                         {
-                            changed_live = true;
+                            changed = true;
                         }
-                        ui.label(egui::RichText::new("Dash").size(10.5));
+                        ui.label(egui::RichText::new("Dash").small());
                         if ui
                             .add(
                                 egui::DragValue::new(&mut next.config.dash_pull_window)
@@ -1433,9 +1447,9 @@ pub fn paint_sim_hud(
                             )
                             .changed()
                         {
-                            changed_live = true;
+                            changed = true;
                         }
-                        ui.label(egui::RichText::new("Margin").size(10.5));
+                        ui.label(egui::RichText::new("Margin").small());
                         if ui
                             .add(
                                 egui::DragValue::new(&mut next.config.edge_margin)
@@ -1445,9 +1459,24 @@ pub fn paint_sim_hud(
                             )
                             .changed()
                         {
-                            changed_live = true;
+                            changed = true;
                         }
                     });
+
+                    // Else the settings above would seem to do nothing.
+                    if !next.laid.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Follows the imported course's own line").small().color(pal.muted));
+                            if ui
+                                .small_button("Drop")
+                                .on_hover_text("Make a line from Apex, Dash and Margin instead. Undo brings the course's line back")
+                                .clicked()
+                            {
+                                next.laid.clear();
+                                changed = true;
+                            }
+                        });
+                    }
 
                     if let Some(sel) = sim.selected_ai_point
                         && sel < next.points.len()
@@ -1459,10 +1488,10 @@ pub fn paint_sim_hud(
                                 ui.label(
                                     egui::RichText::new(format!("Pt #{sel}"))
                                         .monospace()
-                                        .size(10.5)
+                                        .small()
                                         .color(egui::Color32::from_rgb(255, 220, 90)),
                                 );
-                                ui.label(egui::RichText::new("Lat").size(10.5));
+                                ui.label(egui::RichText::new("Lat").small());
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut pt.lateral)
@@ -1472,9 +1501,9 @@ pub fn paint_sim_hud(
                                     )
                                     .changed()
                                 {
-                                    changed_live = true;
+                                    changed = true;
                                 }
-                                ui.label(egui::RichText::new("Rad").size(10.5));
+                                ui.label(egui::RichText::new("Rad").small());
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut pt.radius)
@@ -1484,7 +1513,7 @@ pub fn paint_sim_hud(
                                     )
                                     .changed()
                                 {
-                                    changed_live = true;
+                                    changed = true;
                                 }
                                 if ui.small_button("Del").on_hover_text("Delete waypoint").clicked() {
                                     delete_sel = true;
@@ -1494,7 +1523,7 @@ pub fn paint_sim_hud(
                         if delete_sel {
                             next.points.remove(sel);
                             sim.selected_ai_point = None;
-                            changed_discrete = true;
+                            changed = true;
                         }
                     }
 
@@ -1504,35 +1533,31 @@ pub fn paint_sim_hud(
                                 "{} pts · click road to add, drag handle to move",
                                 next.points.len()
                             ))
-                            .size(10.0)
-                            .color(egui::Color32::from_gray(175)),
+                            .small()
+                            .color(pal.muted),
                         );
                         if !next.points.is_empty()
                             && ui.small_button("Clear").on_hover_text("Remove all waypoints").clicked()
                         {
                             next.points.clear();
                             sim.selected_ai_point = None;
-                            changed_discrete = true;
+                            changed = true;
                         }
-                        if !next.is_default()
+                        if !(next.config.is_default() && next.points.is_empty())
                             && ui
                                 .small_button("Reset")
                                 .on_hover_text("Reset AI config and waypoints to defaults")
                                 .clicked()
                         {
-                            next = AiLineSettings {
-                                config: AiLineConfig::default(),
-                                points: Vec::new(),
-                            };
+                            next.config = AiLineConfig::default();
+                            next.points.clear();
                             sim.selected_ai_point = None;
-                            changed_discrete = true;
+                            changed = true;
                         }
                     });
 
-                    if changed_discrete {
+                    if changed {
                         action = SimHudAction::SetAiLine(next);
-                    } else if changed_live {
-                        action = SimHudAction::SetAiLineLive(next);
                     }
                 }
             });
@@ -1663,6 +1688,22 @@ mod tests {
     }
 
     #[test]
+    fn cars_and_line_points_lie_on_the_side_that_pads_do() {
+        let layout = oval_layout();
+        let track = layout.track().unwrap();
+        let samples = track.road_samples();
+        for lateral in [-0.6f32, 0.6] {
+            let frame = sample_at(&samples, 300.0);
+            let pad = track.surface_sampler().point(300.0, lateral * frame.half_width).0;
+            let car = road_point(&frame, lateral, 0.0);
+            assert!((0..3).all(|k| (pad[k] - car[k]).abs() < 1.0), "{pad:?} {car:?}");
+        }
+        // A bend to the right pushes them left, and so does a bank whose right
+        // side is up.
+        assert!(slide(0.5, 0.0, 9.0) < 0.0 && slide(0.0, 0.3, 1.0) < 0.0);
+    }
+
+    #[test]
     fn user_ai_line_waypoint_pulls_generated_lines_and_cars() {
         let mut layout = oval_layout();
         layout.ai_line.points.push(AiLinePoint {
@@ -1701,6 +1742,27 @@ mod tests {
             "pack should complete at least one lap"
         );
         assert_eq!(sim.total_fall_offs(), 0, "railed oval should have zero fall-offs");
+    }
+
+    #[test]
+    fn tuned_machines_race_as_tuned_and_go_back() {
+        let layout = oval_layout();
+        let samples = layout.track().unwrap().surface_sampler().road_samples();
+        let lead = |tuned: &crate::machines_page::Tuned| {
+            let mut sim = SimState::spawn(&samples).unwrap();
+            let speed = sim.cars[0].mom_fwd / sim.cars[0].profile.spec.weight;
+            sim.tune(tuned);
+            assert!((sim.cars[0].mom_fwd / sim.cars[0].profile.spec.weight - speed).abs() < 1e-4);
+            for _ in 0..600 {
+                sim.step(&samples, &layout, FRAME_DT);
+            }
+            sim.cars[0].total_distance
+        };
+        let falcon = gx_track::machines::MACHINES[6];
+        let plain = lead(&Default::default());
+        let quick = lead(&[(6, MachineSpec { accel: 1.0, max_speed: 0.6, ..falcon })].into());
+        assert!(quick > plain + 50.0, "{quick} {plain}");
+        assert_eq!(lead(&Default::default()), plain);
     }
 
     #[test]

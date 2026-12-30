@@ -19,7 +19,7 @@ const LEAST_ACROSS: f32 = 0.04;
 /// pads about this big.
 const PAD: f32 = 20.0;
 /// The most boost pads one fill adds (a bigger area gets bigger pads).
-const MOST_PADS: usize = 64;
+const MOST_PADS: usize = 256;
 
 /// A rectangle of road: `from`..`to` along the lap road (or along branch
 /// `route`'s road from its fork), `left`..`right` across it (−1 the left
@@ -78,7 +78,7 @@ impl TrackTab {
         samples.iter().min_by(|a, b| (a.distance - middle).abs().total_cmp(&(b.distance - middle).abs())).map(|s| s.half_width)
     }
 
-    /// The marked areas' outlines on the road, with a few lines across each.
+    /// The marked areas' outlines on the road.
     pub(super) fn area_lines(&self) -> Vec<Line> {
         self.areas.iter().flat_map(|area| self.one_area_lines(area)).collect()
     }
@@ -101,7 +101,7 @@ impl TrackTab {
 
     /// The outlines of `areas`, bright: where a dragged texture would land.
     pub(super) fn target_lines(&self, areas: &[Area]) -> Vec<Line> {
-        areas.iter().flat_map(|area| self.outline(area, [255, 240, 120])).collect()
+        areas.iter().flat_map(|area| self.hatched(area, [255, 240, 120])).collect()
     }
 
     /// The retail road looks on `road`, and how far along it from its
@@ -156,8 +156,7 @@ impl TrackTab {
             let (looks, origin) = self.road_looks(plain.road);
             for look in looks.iter().filter(|l| !l.hidden) {
                 let (from, to) = (look.span().0 + origin, look.span().1 + origin);
-                let half = plain.path.width / 2.0;
-                let edge = |s: &gx_track::layout::PathSample, side: f32| -> [f32; 3] { std::array::from_fn(|k| s.position[k] + s.right[k] * half * side + s.up[k] * 1.2) };
+                let edge = |s: &gx_track::layout::PathSample, side: f32| -> [f32; 3] { std::array::from_fn(|k| s.position[k] + s.right[k] * s.width / 2.0 * side + s.up[k] * 1.2) };
                 let inside: Vec<&gx_track::layout::PathSample> = plain.path.samples.iter().filter(|s| (from..=to).contains(&s.distance)).collect();
                 let color = [COLOUR[0], COLOUR[1], COLOUR[2], 255];
                 for pair in inside.windows(2) {
@@ -182,7 +181,7 @@ impl TrackTab {
     }
 
     /// The painted areas of the lap road and of the shown branches' roads,
-    /// outlined (their textures are drawn in the game).
+    /// outlined.
     pub(super) fn paint_lines(&self) -> Vec<Line> {
         let shown = self.doc.layout.branches.iter().enumerate().filter(|(_, b)| !b.hidden).map(|(k, _)| Some(k));
         std::iter::once(None)
@@ -202,7 +201,17 @@ impl TrackTab {
         self.outline(area, [255, 90, 200])
     }
 
+    /// The border of `area` only: what is painted there stays in sight.
     pub(super) fn outline(&self, area: &Area, rgb: [u8; 3]) -> Vec<Line> {
+        self.area_border(area, rgb, false)
+    }
+
+    /// The border of `area` with a few lines across: it reads as a filled patch.
+    fn hatched(&self, area: &Area, rgb: [u8; 3]) -> Vec<Line> {
+        self.area_border(area, rgb, true)
+    }
+
+    fn area_border(&self, area: &Area, rgb: [u8; 3], hatch: bool) -> Vec<Line> {
         let Some(samples) = self.area_samples(area.route) else { return Vec::new() };
         let color = [rgb[0], rgb[1], rgb[2], 255];
         let at = |s: &RoadSample, lateral: f32| {
@@ -216,10 +225,9 @@ impl TrackTab {
                 lines.push(Line { a: at(pair[0], lateral), b: at(pair[1], lateral), color });
             }
         }
-        // Its two ends, and a line across every few samples: the area reads as a filled patch.
         let every = (inside.len() / 12).max(1);
         for (n, s) in inside.iter().enumerate() {
-            if n == 0 || n + 1 == inside.len() || n % every == 0 {
+            if n == 0 || n + 1 == inside.len() || (hatch && n % every == 0) {
                 let faint = if n == 0 || n + 1 == inside.len() { color } else { [rgb[0], rgb[1], rgb[2], 110] };
                 lines.push(Line { a: at(s, area.left), b: at(s, area.right), color: faint });
             }

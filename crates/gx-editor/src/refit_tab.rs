@@ -52,6 +52,10 @@ pub struct LensDoc {
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     gesture: Option<Snapshot>,
+    /// The pointer is down: what is edited until it is let go is one step.
+    held: bool,
+    /// The gesture was opened by an edit under a held pointer.
+    held_gesture: bool,
     revision: u64,
     scenery_revision: u64,
 }
@@ -67,6 +71,8 @@ impl LensDoc {
             undo: Vec::new(),
             redo: Vec::new(),
             gesture: None,
+            held: false,
+            held_gesture: false,
             revision: 0,
             scenery_revision: 0,
         }
@@ -129,7 +135,20 @@ impl LensDoc {
         }
     }
 
+    /// The pointer is down (or was let go just now): see `LayoutDoc::hold`.
+    pub fn hold(&mut self) {
+        self.held = true;
+    }
+
+    pub fn release(&mut self) {
+        self.held = false;
+        if std::mem::take(&mut self.held_gesture) {
+            self.end_gesture();
+        }
+    }
+
     pub fn end_gesture(&mut self) {
+        self.held_gesture = false;
         if let Some(before) = self.gesture.take()
             && before != self.snapshot()
         {
@@ -154,6 +173,10 @@ impl LensDoc {
     }
 
     fn record(&mut self) {
+        if self.held && self.gesture.is_none() {
+            self.begin_gesture();
+            self.held_gesture = true;
+        }
         if self.gesture.is_none() {
             self.undo.push(self.snapshot());
             self.redo.clear();
@@ -396,6 +419,8 @@ pub struct RefitTab {
     /// When Ctrl went down, and whether it was used as a modifier since.
     /// The keyboard camera's held keys.
     keys: crate::track_tab::view3d::KeyCamera,
+    /// The last scrolling was a trackpad's.
+    trackpad: bool,
     /// Set when the user asks to leave the tab.
     pub close_requested: bool,
 }
@@ -453,6 +478,7 @@ impl RefitTab {
             meshes,
             gl_key: (u64::MAX, u64::MAX),
             free_camera: false,
+            trackpad: false,
             keys: Default::default(),
             close_requested: false,
         })
@@ -466,11 +492,8 @@ impl RefitTab {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.preview_rx
-            && let Ok(result) = rx.try_recv()
-        {
-            self.preview_rx = None;
-            if result.revision >= self.preview.revision {
+        if let Some(result) = crate::jobs::poll(&mut self.preview_rx).and_then(crate::jobs::Ended::answer)
+            && result.revision >= self.preview.revision {
                 let scene = result.scene.or(self.preview.scene.take());
                 let route = if result.route.is_empty() { std::mem::take(&mut self.preview.route) } else { result.route };
                 self.preview = LensPreview { scene, route, ..result };
@@ -482,7 +505,6 @@ impl RefitTab {
                     self.framed = true;
                 }
             }
-        }
         let revision = self.doc.revision();
         let due = self.preview_rx.is_none() && self.requested != revision && (self.drag.is_some() || self.last_edit.elapsed() >= Duration::from_millis(120));
         if due {
@@ -499,11 +521,8 @@ impl RefitTab {
         if self.preview_rx.is_some() || self.requested != revision {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
-        if let Some(rx) = &self.build_rx
-            && let Ok(outcome) = rx.try_recv()
-        {
-            self.build_rx = None;
-            match outcome {
+        if let Some(ended) = crate::jobs::poll(&mut self.build_rx) {
+            match ended.answer().unwrap_or_else(|| Err(("the build stopped unexpectedly".into(), None))) {
                 Ok((iso, session)) => {
                     self.session = Some(session);
                     self.status = format!("Racing {}", iso.display());
@@ -573,7 +592,7 @@ impl RefitTab {
             self.reset_camera();
         }
         let centre = self.doc.selection.and_then(|i| self.doc.edited.points.get(i)).map_or(self.camera.target, |p| [p.x, p.y, p.z]);
-        self.keys.fly(ctx, &mut self.camera, &mut self.free_camera, 1.0, centre, self.drag.is_some());
+        self.keys.fly(ctx, &mut self.camera, &mut self.free_camera, 1.0, centre, self.drag.is_some(), false);
     }
 
     /// Send the road and the placed scenery to the GL view when either
@@ -620,11 +639,11 @@ impl RefitTab {
         self.last_edit = Instant::now();
     }
 
-    fn build_and_test(&mut self, paths: &crate::paths::Paths) {
+    fn build_and_test(&mut self, paths: &crate::paths::Paths, muted: bool) {
         if self.build_rx.is_some() {
             return;
         }
-        let config = match LaunchConfig::new(paths, &self.controls) {
+        let config = match LaunchConfig::new(paths, &self.controls, muted) {
             Ok(config) => config,
             Err(error) => {
                 self.status = error;
@@ -678,7 +697,7 @@ impl RefitTab {
         ui.small(self.project_path.display().to_string());
         ui.horizontal(|ui| {
             if ui.add_enabled(self.build_rx.is_none(), egui::Button::new("Build & Test")).on_hover_text("apply to the project, save, patch the Source ISO, race it").clicked() {
-                self.build_and_test(&crate::paths::Paths::load(ui.ctx()));
+                self.build_and_test(&crate::paths::Paths::load(ui.ctx()), crate::settings::get(ui.ctx(), crate::dolphin::MUTED_SETTING).unwrap_or(false));
             }
             if ui.button("Close").clicked() {
                 self.close_requested = true;
@@ -871,7 +890,7 @@ impl RefitTab {
                 let color = if self.doc.selection == Some(i) { SELECTED } else if self.doc.moved(i) { MOVED } else { POINT };
                 painter.circle_filled(at, if i == 0 { 7.0 } else { 5.0 }, color);
                 if i == 0 {
-                    painter.text(at + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, "start", egui::FontId::proportional(12.0), color);
+                    painter.text(at + egui::vec2(8.0, -8.0), egui::Align2::LEFT_BOTTOM, "start", crate::theme::words(painter.ctx()), color);
                 }
             }
         }
@@ -883,11 +902,14 @@ impl RefitTab {
             }
         }
 
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if response.hovered() && scroll != 0.0 {
-            self.camera.zoom((-scroll * 0.002).exp());
-        }
         if response.hovered() {
+            let (fingers, scroll) = crate::track_tab::view3d::scrolling(ui.ctx(), &mut self.trackpad);
+            if scroll != 0.0 {
+                self.camera.zoom((-scroll * 0.002).exp());
+            }
+            for finger in fingers {
+                finger.apply(&mut self.camera, self.free_camera, size);
+            }
             self.camera_keys(ui.ctx());
         }
         if matches!(self.drag, Some(Drag::Ground { .. } | Drag::Height { .. } | Drag::Scenery { .. })) {
@@ -1075,7 +1097,19 @@ impl RefitTab {
         }
     }
 
+    /// One frame; a drag of a field or a handle is one undo step.
     pub fn ui(&mut self, ctx: &egui::Context) {
+        let (down, released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+        if down || released {
+            self.doc.hold();
+        }
+        self.show(ctx);
+        if !down {
+            self.doc.release();
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
         self.poll(ctx);
         self.keys.track(ctx);
         if !ctx.wants_keyboard_input() {
@@ -1104,14 +1138,29 @@ mod tests {
     use super::*;
 
     fn lens() -> Lens {
-        let points = (0..8).map(|i| LayoutPoint { x: 0.0, y: 0.0, z: -100.0 * i as f32, bank: 0.0 }).collect();
+        let points = (0..8).map(|i| LayoutPoint { x: 0.0, y: 0.0, z: -100.0 * i as f32, bank: 0.0, width: None, pitch: None, turn: None }).collect();
         Lens { anchors: (0..8).map(|i| 100.0 * i as f32).collect(), points, widths: vec![60.0; 8] }
+    }
+
+    #[test]
+    fn what_is_edited_under_a_held_pointer_is_one_step() {
+        let mut doc = LensDoc::new(lens(), lens());
+        doc.hold();
+        for width in [70.0, 75.0, 80.0] {
+            assert!(doc.set_width(4, width));
+        }
+        doc.release();
+        assert!(doc.set_width(4, 90.0), "a step of its own");
+        assert!(doc.undo());
+        assert_eq!(doc.edited.widths[4], 80.0);
+        assert!(doc.undo());
+        assert_eq!(doc.edited, doc.fitted);
     }
 
     #[test]
     fn the_start_point_is_locked_and_edits_undo_as_one_gesture() {
         let mut doc = LensDoc::new(lens(), lens());
-        let moved = LayoutPoint { x: 10.0, y: 5.0, z: 0.0, bank: 0.0 };
+        let moved = LayoutPoint { x: 10.0, y: 5.0, z: 0.0, bank: 0.0, width: None, pitch: None, turn: None };
         assert!(!doc.set_point(0, moved), "point 0 stays");
         assert!(!doc.set_width(0, 80.0));
         doc.begin_gesture();

@@ -3,6 +3,7 @@
 //! lap road, an across-the-road ruler under the pointer, an axis compass,
 //! and coordinate read-outs.
 
+use crate::kit::Choices as _;
 use super::TrackTab;
 use crate::camera::{Camera, V3, add, cross, dot, norm, scale};
 use crate::work_plane::{Plane, axis_name};
@@ -168,10 +169,16 @@ fn faint(alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(200, 210, 230, alpha)
 }
 
+/// `rect` moved so that it lies inside `bounds`.
+pub(super) fn kept_in(rect: egui::Rect, bounds: egui::Rect) -> egui::Rect {
+    let min = egui::pos2(rect.min.x.min(bounds.max.x - rect.width()).max(bounds.min.x), rect.min.y.min(bounds.max.y - rect.height()).max(bounds.min.y));
+    egui::Rect::from_min_size(min, rect.size())
+}
+
 fn label(painter: &egui::Painter, at: egui::Pos2, align: egui::Align2, text: impl ToString, colour: egui::Color32) -> egui::Rect {
-    let font = egui::FontId::monospace(11.0);
+    let font = crate::theme::small(painter.ctx());
     let galley = painter.layout_no_wrap(text.to_string(), font, colour);
-    let rect = align.anchor_size(at, galley.size()).expand(2.0);
+    let rect = kept_in(align.anchor_size(at, galley.size()).expand(2.0), painter.clip_rect());
     painter.rect_filled(rect, 3.0, egui::Color32::from_rgba_unmultiplied(12, 14, 20, 170));
     painter.galley(rect.min + egui::vec2(2.0, 2.0), galley, colour);
     rect
@@ -288,7 +295,7 @@ impl TrackTab {
             if let Some((px, _)) = self.camera.project(p, size) {
                 let pos = at(px);
                 if rect.shrink(20.0).contains(pos) && !taken.iter().any(|r| r.expand(4.0).contains(pos)) {
-                    let galley = painter.layout_no_wrap(text.clone(), egui::FontId::monospace(10.0), colour);
+                    let galley = painter.layout_no_wrap(text.clone(), crate::theme::small(painter.ctx()), colour);
                     let r = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
                     painter.galley(r.min, galley, colour);
                     taken.push(r);
@@ -355,9 +362,6 @@ impl TrackTab {
     /// Distance markers along the lap road: a tick across it every so often
     /// with its lap distance, and the start line.
     pub(super) fn paint_markers(&self, painter: &egui::Painter, rect: egui::Rect, guides: Guides) {
-        if !guides.markers {
-            return;
-        }
         let Some(track) = self.samples() else { return };
         let samples = &track.1;
         let Some(lap) = samples.last().map(|s| s.distance) else { return };
@@ -366,7 +370,10 @@ impl TrackTab {
         let step = nice_step(pixels_per_unit(&self.camera, size), 90.0).max(50.0);
         let colour = egui::Color32::from_rgb(170, 230, 255);
         let mut taken: Vec<egui::Rect> = Vec::new();
-        for d in marker_distances(lap, step) {
+        // The goals are shown whether or not the distances are.
+        let goals = self.goal_marks();
+        let marks = goals.iter().copied().filter(|d| *d < lap).map(|d| (d, true)).chain(guides.markers.then(|| marker_distances(lap, step)).into_iter().flatten().map(|d| (d, false)));
+        for (d, goal) in marks {
             let Some((centre, forward, up)) = super::view3d::road_frame(samples, d) else { continue };
             let right = norm(cross(forward, up));
             let half = samples.get(samples.partition_point(|s| s.distance < d).min(samples.len() - 1)).map_or(20.0, |s| s.half_width);
@@ -375,13 +382,13 @@ impl TrackTab {
             let right_edge = add(add(centre, scale(right, half * 1.15)), lift);
             let (Some((a, _)), Some((b, _))) = (self.camera.project(left_edge, size), self.camera.project(right_edge, size)) else { continue };
             let start = d == 0.0;
-            let tick = if start { egui::Color32::WHITE } else { colour.gamma_multiply(0.7) };
-            painter.line_segment([at(a), at(b)], egui::Stroke::new(if start { 3.0_f32 } else { 1.5 }, tick));
+            let tick = if start || goal { egui::Color32::WHITE } else { colour.gamma_multiply(0.7) };
+            painter.line_segment([at(a), at(b)], egui::Stroke::new(if start || goal { 3.0_f32 } else { 1.5 }, tick));
             let outside = add(left_edge, scale(right, -half * 0.35));
             if let Some((p, _)) = self.camera.project(outside, size) {
                 let pos = at(p);
                 if rect.contains(pos) && !taken.iter().any(|r| r.contains(pos)) {
-                    let text = if start { "START".to_string() } else { coord(d) };
+                    let text = if goal { "GOAL".to_string() } else if start { "START".to_string() } else { coord(d) };
                     taken.push(label(painter, pos, egui::Align2::RIGHT_CENTER, text, tick).expand(6.0));
                 }
             }
@@ -426,7 +433,7 @@ impl TrackTab {
             let tip = origin + egui::vec2(s[0], s[1]) * 26.0;
             painter.line_segment([origin, tip], egui::Stroke::new(2.0_f32, colour));
             painter.circle_filled(tip, 7.0, colour);
-            painter.text(tip, egui::Align2::CENTER_CENTER, name, egui::FontId::monospace(10.0), egui::Color32::BLACK);
+            painter.text(tip, egui::Align2::CENTER_CENTER, name, crate::theme::small(painter.ctx()), egui::Color32::BLACK);
             // −Z, the start line's heading.
             if name == "Z" {
                 let back = origin - egui::vec2(s[0], s[1]) * 26.0;
@@ -484,9 +491,9 @@ impl TrackTab {
                     self.paint_across_ruler(painter, rect, &track.1, spot.distance);
                 }
                 let world = self.samples().and_then(|t| super::view3d::road_frame(&t.1, spot.distance)).map(|(c, f, u)| add(c, scale(norm(cross(f, u)), spot.lateral * self.doc.layout.width / 2.0)));
-                format!("lap {} · across {:+.2}{}", coord(spot.distance), spot.lateral, world.map_or(String::new(), |w| format!("\n{}", xyz(w))))
+                format!("lap {} · across {}{}", coord(spot.distance), crate::kit::across(spot.lateral), world.map_or(String::new(), |w| format!("\n{}", xyz(w))))
             }
-            Some(super::RoadAt::Route(k, spot)) => format!("branch {k} route B {} · across {:+.2}", coord(spot.distance), spot.lateral),
+            Some(super::RoadAt::Route(k, spot)) => format!("branch B{} {} · across {}", k + 1, coord(spot.distance), crate::kit::across(spot.lateral)),
             None => match self.plane_hit(size, mouse, through) {
                 Some(hit) => {
                     let [u, v] = self.view3d.plane.axes();
@@ -516,7 +523,7 @@ impl TrackTab {
         let mut guides = Guides::get(ui.ctx());
         let before = guides;
         for (_, name, on) in guides.rows() {
-            ui.checkbox(on, name);
+            ui.check(on, name);
         }
         if guides != before {
             guides.set(ui.ctx());

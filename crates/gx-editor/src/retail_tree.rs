@@ -3,6 +3,7 @@
 //! keyframe editing. Every change is an `EditOp` that the editor applies
 //! through `ProjectFolder::edit_track_graph` (checked, recompiled, saved).
 
+use crate::kit::Choices as _;
 use eframe::egui;
 use gx_formats::coli_layout::{CURVE_CHANNELS, TrackGraph, TrackSegment, read_track_graph};
 use gx_track::edit::{ChannelRef, EditOp, keyframe_of};
@@ -280,7 +281,7 @@ impl RetailTree {
                 request = Some(Request { ops: vec![EditOp::SetWidth { root: self.root, segment: None, width: self.width }], allow_stale: self.allow_stale });
             }
         });
-        ui.checkbox(&mut self.allow_stale, "Leave checkpoint records the compiler cannot model unchanged");
+        ui.check(&mut self.allow_stale, "Leave checkpoint records the compiler cannot model unchanged");
         request
     }
 }

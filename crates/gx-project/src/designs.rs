@@ -47,7 +47,7 @@ pub fn capture(iso: &std::path::Path, stage: u8, at: f32, name: &str) -> Result<
     if !(0.0..lap).contains(&at) {
         return Err(ProjectError::Verification(format!("stage {stage}'s lap is {lap:.0} long")));
     }
-    let frame = map.frame(at).ok_or_else(|| ProjectError::Verification("the road has no frame there".into()))?;
+    let frame = map.road_frame(at).ok_or_else(|| ProjectError::Verification("the road has no frame there".into()))?;
     let width = frame.width.max(1.0);
     let space = RoadSpace::new(&map);
     let (world, _) = crate::follow::world_models(&coli)?;

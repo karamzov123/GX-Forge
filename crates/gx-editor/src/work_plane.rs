@@ -149,6 +149,14 @@ pub fn swing(from: &Camera, to: &Camera, t: f32) -> Camera {
     }
 }
 
+/// The world axis to turn an object about so that its top goes where an arrow
+/// key points, as the camera sees it (snapped to world axes, like
+/// [`nudge_step`]).
+pub fn tip_axis(camera: &Camera, key: Shift) -> V3 {
+    let way = nudge_step(camera, Plane::Floor, key, None, false);
+    [way[2], 0.0, -way[0]]
+}
+
 /// World step for an arrow/page key on `plane`, relative to the camera and
 /// snapped to world axes; 1 unit, 10 with Shift. On the floor the arrows
 /// move along the ground and PageUp/PageDown up and down; on a wall Up and

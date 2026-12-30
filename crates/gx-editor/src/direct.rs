@@ -55,7 +55,7 @@ impl TestEntry {
 
     pub fn about(self) -> &'static str {
         match self {
-            TestEntry::Race => "The game itself is patched for this test: it boots straight into a race against the computer on this course (no logos, title or menus; Blue Falcon). Nothing is pressed, so any controller works. The number of rivals is set below; a practice race has no last lap (use the Time Attack to see laps counted). The memory card is not read on the way",
+            TestEntry::Race => "The game itself is patched for this test: it boots straight into a race against the computer on this course (no logos, title or menus; Blue Falcon). Nothing is pressed, so any controller works. The number of rivals is set below; a practice race has no last lap (use the Time Attack to see laps counted) unless the track has a goal elsewhere. The memory card is not read on the way",
             TestEntry::Direct => "As above, into a Time Attack (3 laps, no rivals). Records and ghosts are not kept: the memory card is not read on the way",
             TestEntry::Menus => "The game is left as it is and starts at its title screen: the menus are yours",
         }
@@ -94,6 +94,8 @@ pub struct Start {
     pub stage: u8,
     pub machine: u8,
     pub race: Race,
+    /// 3, or 1 where the race ends at a goal.
+    pub laps: u8,
 }
 
 /// The routine (PowerPC, assembled from `docs/time-attack-patch.s`) as a
@@ -129,15 +131,16 @@ const MACHINE_AT: usize = 63;
 
 /// The patch's `[OnFrame]` lines for `start`.
 pub fn patch_lines(start: Start) -> Vec<String> {
-    // The race setup's second argument is the lap count (`cfg+4`): 3, as
-    // the menus start a Time Attack (one racer).
-    let (mode, laps, racers) = match start.race {
-        Race::TimeAttack => (2, 3u8, 1),
-        Race::Practice { rivals } => (3, 3, rivals.clamp(1, 29) + 1),
+    // The race setup's second argument is the lap count (`cfg+4`): 3 as the
+    // menus start a Time Attack (one racer). Mode 6 is what they make of
+    // a practice race with a last lap.
+    let (mode, racers) = match start.race {
+        Race::TimeAttack => (2, 1),
+        Race::Practice { rivals } => (if start.laps == 3 { 3 } else { 6 }, rivals.clamp(1, 29) + 1),
     };
     let mut code = CODE;
     code[MODE_AT] = 0x3800_0000 | mode;
-    code[LAPS_AT] = 0x3880_0000 | u32::from(laps);
+    code[LAPS_AT] = 0x3880_0000 | u32::from(start.laps);
     code[STAGE_AT] = 0x38C0_0000 | u32::from(start.stage);
     code[RACERS_AT] = 0x3900_0000 | u32::from(racers);
     code[MACHINE_AT] = 0x3C00_0000 | u32::from(start.machine);
@@ -212,7 +215,7 @@ mod tests {
 
     #[test]
     fn the_patch_goes_into_a_game_ini_and_comes_out_leaving_the_rest() {
-        let attack = |stage| Start { stage, machine: MACHINE, race: Race::TimeAttack };
+        let attack = |stage| Start { stage, machine: MACHINE, race: Race::TimeAttack, laps: 3 };
         let lines = patch_lines(attack(34));
         assert_eq!(lines.len(), 97);
         assert_eq!(lines[0], "0x80002100:dword:0x9421FFA0");
@@ -222,9 +225,12 @@ mod tests {
         let raced: Vec<String> = CODE.iter().zip(0u32..).map(|(word, i)| format!("0x{:08X}:dword:0x{word:08X}", BASE + 4 * i)).collect();
         assert_eq!(patch_lines(attack(9))[..96], raced[..]);
         // A practice race: its mode, laps and the player among the racers.
-        let practice = patch_lines(Start { stage: 9, machine: 6, race: Race::Practice { rivals: 29 } });
+        let practice = patch_lines(Start { stage: 9, machine: 6, race: Race::Practice { rivals: 29 }, laps: 3 });
         assert_eq!((&practice[MODE_AT][17..], &practice[LAPS_AT][17..], &practice[RACERS_AT][17..]), ("0x38000003", "0x38800003", "0x3900001E"));
-        let crowded = patch_lines(Start { stage: 9, machine: 6, race: Race::Practice { rivals: 200 } });
+        let crowded = patch_lines(Start { stage: 9, machine: 6, race: Race::Practice { rivals: 200 }, laps: 1 });
+        assert_eq!((&crowded[LAPS_AT][17..], &crowded[MODE_AT][17..]), ("0x38800001", "0x38000006"), "one goal, one lap");
+        let pc = |race, laps| crate::dolphin::pc_start_env(Start { stage: 9, machine: 6, race, laps });
+        assert_eq!((pc(Race::TimeAttack, 3), pc(Race::Practice { rivals: 9 }, 1)), ("9:2:1:6".into(), "9:3:10:6:1".into()));
         assert_eq!(&crowded[RACERS_AT][17..], "0x3900001E", "kept within what the game has");
         // The routine ends by doing what the hook replaced and going back.
         assert_eq!(CODE[94], 0x7C0802A6);
@@ -271,6 +277,6 @@ mod tests {
     fn live_patch() {
         let profile = std::path::PathBuf::from(std::env::var("GX_PATCH_PROFILE").unwrap());
         let stage: u8 = std::env::var("GX_PATCH_STAGE").unwrap().parse().unwrap();
-        set_patch(&profile, Some(Start { stage, machine: MACHINE, race: Race::Practice { rivals: 9 } })).unwrap();
+        set_patch(&profile, Some(Start { stage, machine: MACHINE, race: Race::Practice { rivals: 9 }, laps: 3 })).unwrap();
     }
 }

@@ -70,6 +70,11 @@ pub struct ObjectBehavior {
     /// Keyframed motion animation (`CourseObjectAnim` pos/rot/scale/opacity).
     #[serde(default, skip_serializing_if = "ObjectAnimation::is_default")]
     pub animation: ObjectAnimation,
+    /// Objects with the same number share one motion: the editor changes
+    /// them together. Each has the whole motion of its own all the same, so a
+    /// build needs nothing of this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_group: Option<u32>,
 }
 
 /// One keyframe in an object's animation timeline (60 Hz frames).
@@ -207,6 +212,7 @@ impl Default for ObjectBehavior {
             uv_scroll: [0.0, 0.0],
             trigger_channel: None,
             animation: ObjectAnimation::default(),
+            motion_group: None,
         }
     }
 }
@@ -411,6 +417,14 @@ pub struct MovingCellDef {
     pub rot_deg_per_sec: [f32; 3],
     #[serde(default)]
     pub no_repeat: bool,
+    /// Across x, y and z while it is not turned.
+    #[serde(default = "platform_size")]
+    pub size: [f32; 3],
+}
+
+/// Of a platform that says nothing.
+pub fn platform_size() -> [f32; 3] {
+    [80.0, 16.0, 52.0]
 }
 
 /// Custom per-side wall height / no-collision road section (`ROAD_LEFT/RIGHT_WALL_FRAME`, `ROAD_NO_COLLISION`).
@@ -476,7 +490,7 @@ pub struct FogKeyframe {
 }
 
 /// Animated 6-channel fog curve track.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FogCurveTrack {
     #[serde(default)]
     pub enabled: bool,
@@ -491,7 +505,37 @@ fn default_fog_type() -> u8 {
     4
 }
 
+impl Default for FogCurveTrack {
+    fn default() -> Self {
+        Self { enabled: false, fog_type: default_fog_type(), keyframes: Vec::new() }
+    }
+}
+
 impl FogCurveTrack {
+    /// The fog at `frame`, straight from key to key and round again after
+    /// the last one; `None` when the fog does not change over time.
+    pub fn sample(&self, frame: f32) -> Option<FogKeyframe> {
+        if !self.enabled {
+            return None;
+        }
+        let mut keys: Vec<&FogKeyframe> = self.keyframes.iter().collect();
+        keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+        let (first, last) = (*keys.first()?, *keys.last()?);
+        let length = last.frame - first.frame;
+        let at = if length > 0.0 { first.frame + (frame - first.frame).rem_euclid(length) } else { first.frame };
+        let Some([a, b]) = keys.windows(2).map(|w| [w[0], w[1]]).find(|[a, b]| (a.frame..=b.frame).contains(&at)) else {
+            return Some(first.clone());
+        };
+        let t = ((at - a.frame) / (b.frame - a.frame).max(1e-4)).clamp(0.0, 1.0);
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Some(FogKeyframe {
+            frame: at,
+            start: mix(a.start, b.start),
+            end: mix(a.end, b.end),
+            color: std::array::from_fn(|k| mix(f32::from(a.color[k]), f32::from(b.color[k])).round() as u8),
+        })
+    }
+
     pub fn is_default(&self) -> bool {
         !self.enabled && self.keyframes.is_empty()
     }
@@ -740,5 +784,28 @@ impl StageStudio {
 
     pub fn gate_records(&self) -> Vec<GateRecord> {
         self.gates.iter().map(CourseGateDef::to_record).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fog_goes_from_key_to_key_and_round_again() {
+        let key = |frame, end| FogKeyframe { frame, start: 0.0, end, color: [0, 0, 200] };
+        let mut fog = FogCurveTrack { keyframes: vec![key(120.0, 400.0), key(0.0, 200.0)], ..Default::default() };
+        assert_eq!(fog.fog_type, 4, "a new curve is drawn");
+        assert_eq!(fog.sample(30.0), None, "off");
+        fog.enabled = true;
+        assert_eq!(fog.sample(60.0).unwrap().end, 300.0);
+        assert_eq!(fog.sample(120.0 + 60.0).unwrap().end, 300.0);
+        for wild in [f32::NAN, f32::INFINITY, -1e30] {
+            assert!(fog.sample(wild).is_some());
+        }
+        fog.keyframes.truncate(1);
+        assert_eq!(fog.sample(60.0).unwrap().end, 400.0);
+        fog.keyframes.clear();
+        assert_eq!(fog.sample(0.0), None);
     }
 }

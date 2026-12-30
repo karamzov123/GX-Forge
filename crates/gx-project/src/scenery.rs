@@ -13,6 +13,7 @@
 //! baked into existing road objects instead drew only in some zones
 //! (`0x8000xxxx` objects) or see-through (road objects, flags `0x80000`).
 
+use gx_track::atmosphere::venue_for_slot;
 use crate::{CUSTOM_PREFIX, OpaqueAsset, ProjectError, ProjectFolder};
 use gx_formats::{gcmf, gma, lz, stage_tpl};
 
@@ -121,6 +122,18 @@ pub fn empty_stage_tpl() -> Vec<u8> {
     bytes
 }
 
+/// The flags and the `+0x34` block a placed copy of model `name` gets: those
+/// of the first object that shows it.
+pub(crate) fn object_fields(coli: &[u8], name: &str) -> Result<(u32, Option<gx_formats::coli_layout::Block34>), ProjectError> {
+    let source = gx_formats::coli_layout::dynamic_objects(coli)?
+        .into_iter()
+        .find(|o| o.models.iter().any(|m| coli_model_name_matches(name, m)));
+    Ok(match source {
+        Some(object) => (sanitize_static_object_flags(object.flags), gx_formats::coli_layout::object_block_34(coli, object.index)?),
+        None => (DEFAULT_OBJECT_FLAGS, None),
+    })
+}
+
 /// Take `name` out of a decompressed stage GMA, TPL and COLI.
 pub fn extract(stage_gma: &[u8], stage_tpl_bytes: &[u8], coli: &[u8], name: &str) -> Result<LibraryModel, ProjectError> {
     let (_, start, end) = gma::named_models(stage_gma)?
@@ -135,16 +148,7 @@ pub fn extract(stage_gma: &[u8], stage_tpl_bytes: &[u8], coli: &[u8], name: &str
     let textures: Vec<usize> = gcmf::config_textures(model)?.into_iter().map(usize::from).collect();
     let (tpl, map) = stage_tpl::import_textures(&empty_stage_tpl(), stage_tpl_bytes, &textures)?;
     let map: Vec<u16> = map.into_iter().map(|i| i as u16).collect();
-    let source = gx_formats::coli_layout::dynamic_objects(coli)?
-        .into_iter()
-        .find(|o| o.models.iter().any(|m| coli_model_name_matches(name, m)));
-    let flags = source
-        .as_ref()
-        .map_or(DEFAULT_OBJECT_FLAGS, |o| sanitize_static_object_flags(o.flags));
-    let block_34 = match &source {
-        Some(object) => gx_formats::coli_layout::object_block_34(coli, object.index)?,
-        None => None,
-    };
+    let (flags, block_34) = object_fields(coli, name)?;
     Ok(LibraryModel { model: gcmf::retexture_configs(model, &map)?, tpl, flags, block_34 })
 }
 
@@ -168,6 +172,23 @@ pub struct StageFiles {
     pub gma: Vec<u8>,
     pub tpl: Vec<u8>,
     pub coli: Option<Vec<u8>>,
+    /// Where the venue's archive can be read from, and the archive once it was.
+    iso: Option<std::path::PathBuf>,
+    venue: std::sync::OnceLock<Option<Archive>>,
+}
+
+/// A decompressed GMA with its TPL.
+type Archive = (Vec<u8>, Vec<u8>);
+
+/// The archive with the models of the venue of course `stage`.
+fn venue_archive(disc: &gx_formats::disc::Disc, stage: u8) -> Result<Option<Archive>, ProjectError> {
+    let Some(stem) = gx_track::atmosphere::bg_archive_for_slot(stage) else { return Ok(None) };
+    let read = |ext: &str| -> Result<Vec<u8>, ProjectError> { Ok(lz::decompress(&disc.read_raw(format!("bg/{stem}.{ext}.lz").as_bytes())?)?) };
+    Ok(Some((read("gma")?, read("tpl")?)))
+}
+
+fn has_model(gma: &[u8], name: &str) -> Result<bool, ProjectError> {
+    Ok(gma::named_models(gma)?.iter().any(|m| m.0 == name))
 }
 
 /// One placeable model of a stage, enriched with `fzgx` decomp metadata
@@ -246,17 +267,60 @@ impl CatalogModel {
 /// average colour of its submesh's base texture.
 pub type PreviewTriangle = ([[f32; 3]; 3], [u8; 3]);
 
+/// Whether models of `stage` placed in `raced` are built unlit: in a dark
+/// venue's light a model of another one is black or red.
+pub fn placed_unlit(stage: u8, raced: gx_track::CourseSlot) -> bool {
+    crate::road_unlit(raced) && venue_for_slot(stage) != venue_for_slot(raced.get())
+}
+
 /// One textured submesh of a preview model: RGBA8 base texture + triangles
 /// relative to the model's pivot with `(position, uv)` per vertex.
 #[derive(Clone, Debug)]
 pub struct TexturedSubmesh {
-    pub rgba: Vec<u8>,
+    pub rgba: std::sync::Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub triangles: Vec<[([f32; 3], [f32; 2]); 3]>,
+    pub look: gcmf::SubmeshLook,
+    /// What the textures over the first one multiply it by on average.
+    pub over: [f32; 4],
+}
+
+/// The mean of texture `index`, 0 to 1.
+fn mean(file: &stage_tpl::File, index: u16) -> Option<[f32; 4]> {
+    let image = stage_tpl::decode_rgba(file, usize::from(index))?;
+    let pixels = image.rgba.as_chunks::<4>().0;
+    let sum = pixels.iter().fold([0u64; 4], |sum, p| std::array::from_fn(|k| sum[k] + u64::from(p[k])));
+    (!pixels.is_empty()).then(|| sum.map(|s| s as f32 / pixels.len() as f32 / 255.0))
+}
+
+fn layers_over(file: &stage_tpl::File, layers: &[gcmf::TextureLayer]) -> [f32; 4] {
+    let mut over = [1.0; 4];
+    for layer in layers.iter().skip(1).filter(|l| l.colours() || l.masks()) {
+        let Some(mean) = mean(file, layer.texture) else { continue };
+        if layer.colours() {
+            (0..3).for_each(|k| over[k] *= mean[k]);
+        }
+        if layer.masks() {
+            // (A layer read for its alpha alone keeps it in its colour.)
+            over[3] *= if layer.flags & 0x2000 != 0 { mean[0] } else { mean[3] };
+        }
+    }
+    over
 }
 
 impl StageFiles {
+    /// A project's own stage files, decompressed.
+    pub(crate) fn of_project(stage: u8, gma: Vec<u8>, tpl: Vec<u8>, coli: Vec<u8>, iso: &std::path::Path) -> Self {
+        Self { stage, gma, tpl, coli: Some(coli), iso: Some(iso.to_owned()), venue: Default::default() }
+    }
+
+    /// Model `name` in its own coordinates, with its textures.
+    pub fn textured(&self, name: &str) -> Result<Vec<TexturedSubmesh>, ProjectError> {
+        let (model, tpl) = self.model(name)?;
+        textured_mesh(model, tpl)
+    }
+
     /// Read stage `stage`'s `stNN.gma.lz`, `stNN.tpl.lz`, and optional
     /// `COLI_COURSE##.lz` from a retail ISO.
     pub fn read(iso: &std::path::Path, stage: u8) -> Result<Self, ProjectError> {
@@ -267,7 +331,7 @@ impl StageFiles {
         let gma = read(format!("stage/st{stage:02}.gma.lz"))?;
         let tpl = read(format!("stage/st{stage:02}.tpl.lz"))?;
         let coli = read(format!("stage/COLI_COURSE{stage:02}.lz")).ok();
-        Ok(Self { stage, gma, tpl, coli })
+        Ok(Self { stage, gma, tpl, coli, iso: Some(iso.to_owned()), venue: Default::default() })
     }
 
     /// Read a venue background archive (`bg/<stem>.gma.lz` and `bg/<stem>.tpl.lz`,
@@ -279,16 +343,16 @@ impl StageFiles {
         };
         let gma = read(format!("bg/{stem}.gma.lz"))?;
         let tpl = read(format!("bg/{stem}.tpl.lz"))?;
-        Ok(Self { stage: 0, gma, tpl, coli: None })
+        Ok(Self { stage: 0, gma, tpl, coli: None, iso: None, venue: Default::default() })
     }
 
-    /// List every named model in this archive alongside whether it uses skinned/quantized
-    /// vertices (`flags != 0`, e.g. animated creatures like `SAND_FISH`, `SAND_BIRD`, `WORM`, `BIGFISH01`).
+    /// List every named model in this archive alongside whether a skeleton
+    /// moves it (creatures like `SAND_FISH`, `SAND_BIRD`, `WORM`, `BIGFISH01`), so that a track cannot place it.
     pub fn bg_model_names(&self) -> Result<Vec<(String, bool)>, ProjectError> {
         let mut out = Vec::new();
         for (name, start, end) in gma::named_models(&self.gma)? {
             let model = &self.gma[start..end];
-            let skinned = model.len() >= 8 && u32::from_be_bytes(model[4..8].try_into().unwrap()) != 0;
+            let skinned = model.len() >= 8 && u32::from_be_bytes(model[4..8].try_into().unwrap()) & !1 != 0;
             out.push((name, skinned));
         }
         Ok(out)
@@ -354,22 +418,31 @@ impl StageFiles {
         Ok(out)
     }
 
+    /// Model `name` with its textures: the stage's, else its venue's.
+    pub(crate) fn model(&self, name: &str) -> Result<(&[u8], &[u8]), ProjectError> {
+        let find = |gma: &[u8]| -> Result<Option<std::ops::Range<usize>>, ProjectError> { Ok(gma::named_models(gma)?.into_iter().find(|m| m.0 == name).map(|m| m.1..m.2)) };
+        if let Some(range) = find(&self.gma)? {
+            return Ok((&self.gma[range], &self.tpl));
+        }
+        let venue = self.venue.get_or_init(|| venue_archive(&gx_formats::disc::Disc::open(self.iso.as_ref()?).ok()?, self.stage).ok()?);
+        if let Some((gma, tpl)) = venue
+            && let Some(range) = find(gma)?
+        {
+            return Ok((&gma[range], tpl));
+        }
+        Err(ProjectError::Verification(format!("st{:02} has no model {name}", self.stage)))
+    }
+
     /// Preview triangles of model `name` (see [`preview_mesh`]).
     pub fn preview(&self, name: &str) -> Result<Vec<PreviewTriangle>, ProjectError> {
-        let (_, start, end) = gma::named_models(&self.gma)?
-            .into_iter()
-            .find(|m| m.0 == name)
-            .ok_or_else(|| ProjectError::Verification(format!("st{:02} has no model {name}", self.stage)))?;
-        preview_mesh(&self.gma[start..end], &self.tpl)
+        let (model, tpl) = self.model(name)?;
+        preview_mesh(model, tpl)
     }
 
     /// Textured preview submeshes of model `name` (see [`textured_preview_mesh`]).
     pub fn textured_preview(&self, name: &str) -> Result<Vec<TexturedSubmesh>, ProjectError> {
-        let (_, start, end) = gma::named_models(&self.gma)?
-            .into_iter()
-            .find(|m| m.0 == name)
-            .ok_or_else(|| ProjectError::Verification(format!("st{:02} has no model {name}", self.stage)))?;
-        textured_preview_mesh(&self.gma[start..end], &self.tpl)
+        let (model, tpl) = self.model(name)?;
+        textured_preview_mesh(model, tpl)
     }
 }
 
@@ -377,16 +450,26 @@ impl StageFiles {
 /// submesh's decoded base texture from `tpl`.
 pub fn textured_preview_mesh(model: &[u8], tpl: &[u8]) -> Result<Vec<TexturedSubmesh>, ProjectError> {
     let pivot = pivot(model)?;
+    let mut meshes = textured_mesh(model, tpl)?;
+    for (p, _) in meshes.iter_mut().flat_map(|m| &mut m.triangles).flatten() {
+        *p = std::array::from_fn(|k| p[k] - pivot[k]);
+    }
+    Ok(meshes)
+}
+
+/// [`textured_preview_mesh`] in the model's own coordinates.
+pub fn textured_mesh(model: &[u8], tpl: &[u8]) -> Result<Vec<TexturedSubmesh>, ProjectError> {
     let file = stage_tpl::File::parse(tpl)?;
     let base_textures = gcmf::submesh_base_textures(model)?;
     let tris = gcmf::textured_triangles(model)?;
+    let looks = gcmf::submesh_looks(model)?;
+    let layers = gcmf::submesh_layers(model)?;
     let mut by_submesh: Vec<Vec<[([f32; 3], [f32; 2]); 3]>> = vec![Vec::new(); base_textures.len().max(1)];
     for (sub, tri) in tris {
         if sub >= by_submesh.len() {
             by_submesh.resize_with(sub + 1, Vec::new);
         }
-        let shifted = tri.map(|(p, uv)| ([p[0] - pivot[0], p[1] - pivot[1], p[2] - pivot[2]], uv));
-        by_submesh[sub].push(shifted);
+        by_submesh[sub].push(tri);
     }
     let mut out = Vec::new();
     for (sub, triangles) in by_submesh.into_iter().enumerate() {
@@ -402,7 +485,7 @@ pub fn textured_preview_mesh(model: &[u8], tpl: &[u8]) -> Result<Vec<TexturedSub
             Some(img) if img.width > 0 && img.height > 0 => (img.rgba, img.width, img.height),
             _ => (vec![168, 174, 186, 255], 1, 1),
         };
-        out.push(TexturedSubmesh { rgba, width, height, triangles });
+        out.push(TexturedSubmesh { rgba: std::sync::Arc::new(rgba), width, height, triangles, look: looks[sub], over: layers_over(&file, &layers[sub]) });
     }
     Ok(out)
 }
@@ -433,6 +516,47 @@ const BOARD_ARCHIVE: &str = "bg/bg_mut";
 const BOARD_SOURCE: &str = "DASH01_BOARD";
 /// The board's name as a stage model of a built course.
 pub const BOARD_MODEL: &str = "GXF_DASH_BOARD";
+
+/// The boost board on the retail ISO at `iso`; `course` is its course 1's
+/// layout, if that is at hand.
+pub(crate) fn read_board(iso: &std::path::Path, course: Option<&[u8]>) -> Result<LibraryModel, ProjectError> {
+    let disc = gx_formats::disc::Disc::open(iso)?;
+    let read = |path: &str| -> Result<Vec<u8>, ProjectError> { Ok(lz::decompress(&disc.read_raw(path.as_bytes())?)?) };
+    let read_course;
+    let course = match course {
+        Some(course) => course,
+        None => {
+            read_course = read("stage/COLI_COURSE01.lz")?;
+            &read_course
+        }
+    };
+    extract(&read(&format!("{BOARD_ARCHIVE}.gma.lz"))?, &read(&format!("{BOARD_ARCHIVE}.tpl.lz"))?, course, BOARD_SOURCE)
+}
+
+/// A board model's own size across (x) and along (z).
+pub(crate) fn board_size(model: &[u8]) -> Result<[f32; 2], ProjectError> {
+    let points = gcmf::vertex_positions(model)?;
+    Ok([0, 2].map(|k| {
+        let (low, high) = points.iter().fold((f32::MAX, f32::MIN), |(low, high), p| (low.min(p[k]), high.max(p[k])));
+        (high - low).max(1e-3)
+    }))
+}
+
+/// The object that draws a board of size `own` on the pad at `frame`,
+/// `plate` wide and long.
+pub(crate) fn board_object(frame: &gx_track::generate::SurfaceFrame, plate: [f32; 2], own: [f32; 2]) -> gx_formats::coli_layout::NewObject {
+    gx_formats::coli_layout::NewObject {
+        flags: 0,
+        field_04: u32::MAX,
+        model: BOARD_MODEL.into(),
+        translation: frame.position,
+        angles: crate::board_angles(frame),
+        scale: [(plate[0] / own[0]).max(1e-3), 1.0, (plate[1] / own[1]).max(1e-3)],
+        block_34: None,
+        anim: None,
+        raw_anim: None,
+    }
+}
 
 /// Asset names of the library's boost board: model, textures, object fields.
 fn board_names() -> [String; 3] {
@@ -492,7 +616,8 @@ fn object_for(
         block_34
     };
     let anim = if placed.behavior.animation.enabled && !placed.behavior.animation.keyframes.is_empty() {
-        final_flags |= gx_formats::coli::flags::OBJECT_MOVES;
+        // (Not `OBJECT_MOVES`: that is for solid objects, and the game then
+        // writes to a record this one does not have.)
         let base_pos = translation;
         let base_scale = scale_xyz;
         let keyframes = placed
@@ -517,8 +642,14 @@ fn object_for(
             keyframes,
         })
     } else {
+        // The game starts the keys of an object with this flag, unasked
+        // whether there are any.
+        final_flags &= !gx_formats::coli::flags::OBJECT_TRIGGERED;
         None
     };
+    if final_block_34.is_none() {
+        final_flags &= !gx_formats::coli::flags::OBJECT_MOVES;
+    }
     Ok(gx_formats::coli_layout::NewObject {
         flags: final_flags,
         field_04: u32::MAX,
@@ -528,6 +659,7 @@ fn object_for(
         scale: scale_xyz,
         block_34: final_block_34,
         anim,
+        raw_anim: None,
     })
 }
 
@@ -556,8 +688,9 @@ impl ProjectFolder {
         }
     }
 
-    /// Copy model `model` of stage `stage` from the retail ISO at `iso` into
-    /// the project library (once).
+    /// Copy model `model` of stage `stage`, or of its venue's archive when
+    /// the stage has none of the name, from the retail ISO at `iso` into the
+    /// project library (once).
     pub fn add_library_model(&mut self, iso: &std::path::Path, stage: u8, model: &str) -> Result<(), ProjectError> {
         let names = library_names(stage, model);
         if names.iter().all(|n| self.assets.iter().any(|a| a.name == *n)) {
@@ -565,12 +698,13 @@ impl ProjectFolder {
         }
         let disc = gx_formats::disc::Disc::open(iso)?;
         let read = |path: String| -> Result<Vec<u8>, ProjectError> { Ok(lz::decompress(&disc.read_raw(path.as_bytes())?)?) };
-        let library = extract(
-            &read(format!("stage/st{stage:02}.gma.lz"))?,
-            &read(format!("stage/st{stage:02}.tpl.lz"))?,
-            &read(format!("stage/COLI_COURSE{stage:02}.lz"))?,
-            model,
-        )?;
+        let mut files = (read(format!("stage/st{stage:02}.gma.lz"))?, read(format!("stage/st{stage:02}.tpl.lz"))?);
+        if !has_model(&files.0, model)?
+            && let Some(venue) = venue_archive(&disc, stage)?
+        {
+            files = venue;
+        }
+        let library = extract(&files.0, &files.1, &read(format!("stage/COLI_COURSE{stage:02}.lz"))?, model)?;
         let [gcmf_name, tpl_name, flags_name] = names;
         self.set_custom_asset(&gcmf_name, library.model);
         self.set_custom_asset(&tpl_name, library.tpl);
@@ -625,9 +759,8 @@ impl ProjectFolder {
         if names.iter().all(|n| self.assets.iter().any(|a| a.name == *n)) {
             return Ok(());
         }
-        let disc = gx_formats::disc::Disc::open(iso)?;
-        let read = |ext: &str| -> Result<Vec<u8>, ProjectError> { Ok(lz::decompress(&disc.read_raw(format!("{BOARD_ARCHIVE}.{ext}.lz").as_bytes())?)?) };
-        let library = extract(&read("gma")?, &read("tpl")?, self.coli.bytes(), BOARD_SOURCE)?;
+        // (Its object's fields are those of course 1's boards.)
+        let library = read_board(iso, (self.target_slot.get() == 1).then(|| self.coli.bytes()))?;
         let [gcmf_name, tpl_name, flags_name] = names;
         self.set_custom_asset(&gcmf_name, library.model);
         self.set_custom_asset(&tpl_name, library.tpl);
@@ -666,28 +799,13 @@ impl ProjectFolder {
         let own = gcmf::config_textures(&library.model)?;
         let remapped: Vec<u16> = own.iter().map(|&t| map.get(usize::from(t)).map_or(t, |&i| i as u16)).collect();
         let model = gcmf::retexture_configs(&library.model, &remapped)?;
-        // The board's own size across (x) and along (z).
-        let points = gcmf::vertex_positions(&model)?;
-        let extent = |k: usize| {
-            let (low, high) = points.iter().fold((f32::MAX, f32::MIN), |(low, high), p| (low.min(p[k]), high.max(p[k])));
-            (high - low).max(1e-3)
-        };
-        let (across, along) = (extent(0), extent(2));
+        let own_size = board_size(&model)?;
         let stage_gma = gma::append_models(&stage_gma, &[(BOARD_MODEL, model.as_slice())])?;
         let objects: Vec<gx_formats::coli_layout::NewObject> = frames
             .iter()
             .zip(track.dash_sizes(effects))
             .take(crate::MAX_ADDED_BOARDS)
-            .map(|(frame, [width, length])| gx_formats::coli_layout::NewObject {
-                flags: library.flags,
-                field_04: u32::MAX,
-                model: BOARD_MODEL.into(),
-                translation: frame.position,
-                angles: crate::board_angles(frame),
-                scale: [(width / across).max(1e-3), 1.0, (length / along).max(1e-3)],
-                block_34: library.block_34,
-                anim: None,
-            })
+            .map(|(frame, plate)| gx_formats::coli_layout::NewObject { flags: library.flags, block_34: library.block_34, ..board_object(frame, plate, own_size) })
             .collect();
         let coli = gx_formats::coli_layout::append_objects(self.coli.bytes(), &objects)?;
         self.coli = gx_formats::coli::ColiFile::from_bytes(&coli)?;
@@ -733,10 +851,11 @@ impl ProjectFolder {
     /// Append the placed scenery (hidden items left out) to the current
     /// stage GMA, TPL and COLI, whatever built them.
     pub(crate) fn append_scenery(&mut self) -> Result<SceneryBake, ProjectError> {
-        self.append_scenery_with_budget(true)
+        self.append_scenery_with_budget(self.target_slot, true)
     }
 
-    pub(crate) fn append_scenery_with_budget(&mut self, enforce_budget: bool) -> Result<SceneryBake, ProjectError> {
+    /// [`Self::append_scenery`] for a race in `raced`, whose light it has.
+    pub(crate) fn append_scenery_with_budget(&mut self, raced: gx_track::CourseSlot, enforce_budget: bool) -> Result<SceneryBake, ProjectError> {
         let items: Vec<PlacedModel> = self.scenery()?.into_iter().filter(|item| !item.hidden).collect();
         if items.is_empty() {
             return Ok(SceneryBake::default());
@@ -771,7 +890,10 @@ impl ProjectFolder {
             let own = gcmf::config_textures(&library.model)?;
             let remapped: Vec<u16> = own.iter().map(|&t| map.get(usize::from(t)).map_or(t, |&i| i as u16)).collect();
             textures += own.len();
-            let model = gcmf::retexture_configs(&library.model, &remapped)?;
+            let mut model = gcmf::retexture_configs(&library.model, &remapped)?;
+            if placed_unlit(item.stage, raced) {
+                model = gcmf::with_unlit_submeshes(&model)?;
+            }
             let mut name = item.model.clone();
             let mut n = 1;
             while taken.contains(&name) || added.iter().any(|a| a.name == name) {
@@ -818,6 +940,24 @@ mod decomp_tests {
     fn sanitize_static_flags_strips_unsafe_runtime_and_animator_bits() {
         assert_eq!(sanitize_static_object_flags(0x0000_2003 | 0x8000_0000 | 0x0000_1000 | 0x0004_0000), 0x2003);
         assert_eq!(sanitize_static_object_flags(0x8000_0000 | 0x4000_0000), DEFAULT_OBJECT_FLAGS);
+    }
+
+    /// The game writes to the block of an object with `OBJECT_MOVES` and
+    /// starts the keys of one with `OBJECT_TRIGGERED`, and stops when they
+    /// are not there.
+    #[test]
+    fn an_animated_object_has_all_that_its_flags_promise() {
+        use gx_formats::coli::flags;
+        let mut placed: PlacedModel = serde_json::from_value(serde_json::json!({ "stage": 5, "model": "TOWER", "position": [10.0, 0.0, 0.0] })).unwrap();
+        placed.behavior.trigger_channel = Some(2);
+        let still = object_for(&placed, [0.0; 3], "T", 0xe3 | flags::OBJECT_MOVES, None).unwrap();
+        assert!(still.anim.is_none());
+        assert_eq!(still.flags & (flags::OBJECT_MOVES | flags::OBJECT_TRIGGERED), 0);
+        placed.behavior.animation.enabled = true;
+        placed.behavior.animation.keyframes = vec![Default::default()];
+        let moving = object_for(&placed, [0.0; 3], "T", 0xe3, None).unwrap();
+        assert!(moving.anim.is_some());
+        assert_eq!(moving.flags & (flags::OBJECT_MOVES | flags::OBJECT_TRIGGERED), flags::OBJECT_TRIGGERED);
     }
 
     #[test]

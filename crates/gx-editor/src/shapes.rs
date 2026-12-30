@@ -3,6 +3,7 @@
 //! pieces laid from a point (turns, hairpins, S-bends, chicanes, hills,
 //! ramps, helixes), and starter laps — the "Shapes & turns" window.
 
+use crate::kit::Choices as _;
 use super::TrackTab;
 use crate::camera::V3;
 use eframe::egui;
@@ -67,7 +68,7 @@ pub fn changed(points: &[LayoutPoint], idx: &[usize], change: Change) -> Vec<Lay
                 let p = points[i];
                 let (x, z) = ((p.x - pivot[0]) * scale, (p.z - pivot[2]) * scale);
                 let y = if tall { pivot[1] + (p.y - pivot[1]) * scale } else { p.y };
-                out[i] = LayoutPoint { x: pivot[0] + x * cos - z * sin + delta[0], y: y + delta[1], z: pivot[2] + x * sin + z * cos + delta[2], bank: p.bank };
+                out[i] = LayoutPoint { x: pivot[0] + x * cos - z * sin + delta[0], y: y + delta[1], z: pivot[2] + x * sin + z * cos + delta[2], bank: p.bank, width: p.width, pitch: None, turn: None };
             }
         }
         Change::Level(y) => picked.iter().for_each(|&i| out[i].y = y),
@@ -98,7 +99,7 @@ pub fn changed(points: &[LayoutPoint], idx: &[usize], change: Change) -> Vec<Lay
             for &i in &picked {
                 let p = points[i];
                 let side = (p.x - pivot[0]) * right[0] + (p.z - pivot[2]) * right[1];
-                out[i] = LayoutPoint { x: p.x - 2.0 * side * right[0], y: p.y, z: p.z - 2.0 * side * right[1], bank: -p.bank };
+                out[i] = LayoutPoint { x: p.x - 2.0 * side * right[0], y: p.y, z: p.z - 2.0 * side * right[1], bank: -p.bank, width: p.width, pitch: None, turn: None };
             }
         }
     }
@@ -471,7 +472,7 @@ impl TrackTab {
 
     /// The lap points between the marked stretch's ends.
     pub(super) fn select_stretch_points(&mut self) -> Result<(), String> {
-        let (at, _) = crate::layout_doc::lap_point_distances(&self.doc.layout).ok_or("the lap road is open: Shift+click its points or Ctrl+drag a box round them")?;
+        let (at, _) = crate::layout_doc::lap_point_distances(&self.doc.layout).ok_or("the lap road is open: Shift+click its points or drag a box round them")?;
         let (from, to) = self.timeline.range.ok_or("mark a stretch first (Shift+click the road)")?;
         let inside: Vec<usize> = at.iter().enumerate().filter(|(_, d)| (from..=to).contains(*d)).map(|(i, _)| i).collect();
         if inside.is_empty() {
@@ -639,7 +640,7 @@ impl TrackTab {
                         ui.label(format!("From point {a}{}, along the road's heading. Shift+click another point to work between the two", road_label(road)));
                     }
                     None => {
-                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), "Select a control point. Shift+click a second one for the points between them; Ctrl+click adds one point");
+                        ui.colored_label(crate::theme::palette(ui.ctx()).warn, "Select a control point. Shift+click a second one for the points between them; Ctrl+click adds one point");
                     }
                 }
                 ui.add_space(4.0);
@@ -653,7 +654,7 @@ impl TrackTab {
                         let fill = if picked { ui.visuals().selection.bg_fill } else if response.hovered() { ui.visuals().widgets.hovered.bg_fill } else { ui.visuals().extreme_bg_color };
                         ui.painter().rect_filled(rect, 4.0, fill);
                         sketch(ui.painter(), egui::Rect::from_min_size(rect.min, egui::vec2(66.0, 40.0)), piece, colour);
-                        ui.painter().text(rect.center_bottom() - egui::vec2(0.0, 9.0), egui::Align2::CENTER_CENTER, *name, egui::FontId::proportional(9.0), colour);
+                        ui.painter().text(rect.center_bottom() - egui::vec2(0.0, 9.0), egui::Align2::CENTER_CENTER, *name, crate::theme::small(ui.painter().ctx()), colour);
                         if response.on_hover_text(format!("{} (click again: no piece)", piece.describe())).clicked() {
                             if picked {
                                 self.shapes.preset = None;
@@ -673,10 +674,10 @@ impl TrackTab {
                         self.shapes.lap_touched = false;
                     }
                     if matches!(ends, Some((_, _, Some(_)))) {
-                        ui.radio_value(&mut self.shapes.keep_shape, false, "Bend it to end on the second point (nothing else moves)");
-                        ui.radio_value(&mut self.shapes.keep_shape, true, "Keep its exact shape: the second point and the rest of the road move to its end");
+                        ui.pick_value(&mut self.shapes.keep_shape, false, "Bend it to end on the second point (nothing else moves)");
+                        ui.pick_value(&mut self.shapes.keep_shape, true, "Keep its exact shape: the second point and the rest of the road move to its end");
                     } else {
-                        ui.checkbox(&mut self.shapes.carry, "The rest of the road follows on from its end").on_hover_text("Off: the points after it stay, and the road bends back to them");
+                        ui.check(&mut self.shapes.carry, "The rest of the road follows on from its end").on_hover_text("Off: the points after it stay, and the road bends back to them");
                     }
                     ui.horizontal(|ui| {
                         let b = ui.add_enabled(ends.is_some(), egui::Button::new("Apply piece"));
@@ -687,7 +688,7 @@ impl TrackTab {
                             apply = Some(Which::Piece);
                         }
                         if let Err(why) = self.shapes.piece.check() {
-                            ui.colored_label(egui::Color32::from_rgb(255, 120, 120), why);
+                            ui.colored_label(crate::theme::palette(ui.ctx()).bad, why);
                         }
                     });
                 }
@@ -805,7 +806,7 @@ impl TrackTab {
                 size(ui, rise, "Climb a turn (− down)", -3000.0, 3000.0, "");
                 size(ui, bank, "Bank into the turn", -80.0, 80.0, "°");
                 if rise.abs() < width * 1.2 && turns.abs() >= 1.0 {
-                    ui.colored_label(egui::Color32::from_rgb(255, 190, 90), format!("Each turn passes {:.0} over the last: machines need about {:.0}", rise.abs(), width * 1.2));
+                    ui.colored_label(crate::theme::palette(ui.ctx()).warn, format!("Each turn passes {:.0} over the last: machines need about {:.0}", rise.abs(), width * 1.2));
                 }
             }
         }
@@ -874,7 +875,7 @@ impl TrackTab {
             ui.end_row();
             ui.label("Bank");
             let mut bank = s.bank.unwrap_or(first_bank);
-            if crate::fields::resettable(ui, &mut bank, |v| egui::DragValue::new(v).range(-720.0..=720.0).speed(1.0).suffix("°")).changed() {
+            if crate::fields::resettable(ui, &mut bank, |v| egui::DragValue::new(v).range(-gx_track::layout::MAX_BANK..=gx_track::layout::MAX_BANK).speed(1.0).suffix("°")).changed() {
                 s.bank = Some(bank);
                 touched = true;
             }
@@ -903,7 +904,7 @@ mod tests {
     use super::*;
 
     fn p(x: f32, y: f32, z: f32) -> LayoutPoint {
-        LayoutPoint { x, y, z, bank: 0.0 }
+        LayoutPoint { x, y, z, bank: 0.0, width: None, pitch: None, turn: None }
     }
 
     #[test]

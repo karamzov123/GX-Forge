@@ -1,33 +1,20 @@
 //! Start Page & Community Track Browser — even, responsive layout styled
 //! with the active GX Forge theme (Editorial Black by default, Slate Studio optional).
 
+use crate::jobs;
 use crate::theme::{self, Palette};
 use eframe::egui;
-use gx_track::layout::{Layout, LayoutPoint};
+use crate::presets::Starter;
+use gx_track::layout::Layout;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RECENT_TRACKS_PREF: crate::settings::Pref =
     crate::settings::Pref { name: "recent_tracks", legacy: "gx_recent_tracks" };
 const GP_MOD_PREF: crate::settings::Pref =
     crate::settings::Pref { name: "gp_mod_builder", legacy: "gx_gp_mod_builder" };
-const MACHINE_TUNING_PREF: crate::settings::Pref =
-    crate::settings::Pref { name: "machine_tuning", legacy: "gx_machine_tuning" };
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct SavedMachineSpec {
-    id: u8,
-    weight: f32,
-    accel: f32,
-    max_speed: f32,
-    grip_1: f32,
-    boost_strength: f32,
-    boost_duration: f32,
-    body: f32,
-}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SavedGpMod {
@@ -51,94 +38,9 @@ pub struct RecentTrackEntry {
     pub last_opened_secs: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StarterTemplate {
-    DemoEffects,
-    CleanOval,
-    TechnicalCircuit,
-}
-
-impl StarterTemplate {
-    pub const ALL: [StarterTemplate; 3] = [
-        StarterTemplate::DemoEffects,
-        StarterTemplate::CleanOval,
-        StarterTemplate::TechnicalCircuit,
-    ];
-
-    pub const fn title(self) -> &'static str {
-        match self {
-            StarterTemplate::DemoEffects => "Demo Circuit",
-            StarterTemplate::CleanOval => "Clean Oval",
-            StarterTemplate::TechnicalCircuit => "Technical Circuit",
-        }
-    }
-
-    pub const fn meta(self) -> &'static str {
-        match self {
-            StarterTemplate::DemoEffects => "13 pts · boosts & recover",
-            StarterTemplate::CleanOval => "6 pts · blank oval",
-            StarterTemplate::TechnicalCircuit => "8 pts · S-curves & banking",
-        }
-    }
-
-    pub fn build_layout(self) -> Layout {
-        let mut base: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json"))
-            .expect("bundled demo-effects.json is valid");
-        match self {
-            StarterTemplate::DemoEffects => base,
-            StarterTemplate::CleanOval => {
-                base.points = vec![
-                    LayoutPoint { x: 0.0, y: 0.0, z: 0.0, bank: 0.0 },
-                    LayoutPoint { x: 0.0, y: 0.0, z: -900.0, bank: 10.0 },
-                    LayoutPoint { x: 600.0, y: 20.0, z: -1300.0, bank: 18.0 },
-                    LayoutPoint { x: 1200.0, y: 20.0, z: -900.0, bank: 10.0 },
-                    LayoutPoint { x: 1200.0, y: 0.0, z: 0.0, bank: 10.0 },
-                    LayoutPoint { x: 600.0, y: 0.0, z: 400.0, bank: 18.0 },
-                ];
-                base.effects = Default::default();
-                base.sections.clear();
-                base.rails.clear();
-                base.profiles.clear();
-                base.branches.clear();
-                base
-            }
-            StarterTemplate::TechnicalCircuit => {
-                base.points = vec![
-                    LayoutPoint { x: 0.0, y: 0.0, z: 0.0, bank: 0.0 },
-                    LayoutPoint { x: 0.0, y: 40.0, z: -800.0, bank: 15.0 },
-                    LayoutPoint { x: 550.0, y: 120.0, z: -1400.0, bank: 22.0 },
-                    LayoutPoint { x: 1100.0, y: 60.0, z: -950.0, bank: -18.0 },
-                    LayoutPoint { x: 1550.0, y: 0.0, z: -1200.0, bank: 25.0 },
-                    LayoutPoint { x: 1650.0, y: -40.0, z: -200.0, bank: 16.0 },
-                    LayoutPoint { x: 950.0, y: 20.0, z: 350.0, bank: 12.0 },
-                    LayoutPoint { x: 350.0, y: 0.0, z: 300.0, bank: 8.0 },
-                ];
-                base.effects = Default::default();
-                base.sections.clear();
-                base.branches.clear();
-                base
-            }
-        }
-    }
-
-    fn cached_outline(self) -> &'static [[f32; 2]] {
-        static OUTLINES: OnceLock<[Vec<[f32; 2]>; 3]> = OnceLock::new();
-        let all = OUTLINES.get_or_init(|| {
-            StarterTemplate::ALL.map(|tpl| {
-                tpl.build_layout()
-                    .points
-                    .iter()
-                    .map(|p| [p.x, p.z])
-                    .collect()
-            })
-        });
-        match self {
-            StarterTemplate::DemoEffects => &all[0],
-            StarterTemplate::CleanOval => &all[1],
-            StarterTemplate::TechnicalCircuit => &all[2],
-        }
-    }
-}
+/// The picture on "Blank": a start line and a little road, with nothing
+/// round it.
+const START_LINE: &[[f32; 2]] = &[[0.0, 0.0], [0.0, -20.0]];
 
 #[derive(Clone, Debug)]
 struct ProjectSummary {
@@ -174,7 +76,9 @@ enum HubTab {
 #[derive(Clone, Debug)]
 pub enum StartAction {
     OpenTrack(PathBuf),
-    NewTrackWithTemplate(StarterTemplate),
+    NewTrack(Box<Layout>),
+    /// A track that is this in-game course.
+    NewFromCourse(u8),
     OpenTrackDialog,
     ImportRetailIso,
     OpenCommunityPack(PathBuf),
@@ -190,13 +94,28 @@ pub enum StartAction {
     LaunchFzgxPc,
 }
 
+struct Deleting {
+    path: String,
+    contents: Result<crate::trash::Contents, String>,
+    /// Why the trash did not take it.
+    problem: Option<String>,
+}
+
+/// The folder whose packs are listed.
+const PACKS_FOLDER: crate::settings::Pref = crate::settings::Pref { name: "packs_folder", legacy: "" };
+
 #[derive(Default)]
 pub struct StartPageState {
+    /// The track to be deleted, while that is asked.
+    deleting: Option<Deleting>,
     tab: HubTab,
     loaded_recents: bool,
+    stale: bool,
     recents: Vec<RecentTrackEntry>,
     summaries: HashMap<String, ProjectSummary>,
     community_dir: String,
+    /// Where the chooser of a pack, or of the folder of packs, answers.
+    pack_browse_rx: Option<std::sync::mpsc::Receiver<PathBuf>>,
     community_packs: Vec<PackCard>,
     community_scanned: bool,
     search: String,
@@ -208,9 +127,8 @@ pub struct StartPageState {
     gp_bgm_rx: Option<std::sync::mpsc::Receiver<(u8, PathBuf)>>,
     pub gp_build_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pub gp_status: Option<Result<String, String>>,
-    machine_search: String,
+    new_track: crate::new_track::NewTrack,
     machine_selected: usize,
-    machine_overrides: HashMap<usize, gx_track::machines::MachineSpec>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -287,11 +205,15 @@ fn read_project_summary(path: &Path) -> ProjectSummary {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
     if let Some(layout) = parsed {
-        let outline: Vec<[f32; 2]> = layout.points.iter().map(|p| [p.x, p.z]).collect();
+        let outline = crate::presets::outline_of(&layout);
         ProjectSummary {
             name,
             nodes: layout.points.len(),
-            venue: layout.atmosphere.venue.label(),
+            venue: match (&layout.course, layout.atmosphere.venue) {
+                (Some(course), gx_track::atmosphere::Venue::SlotDefault) => gx_track::courses::course_name(course.stage).map_or("In-game course", |c| c.1),
+                (_, gx_track::atmosphere::Venue::SlotDefault) => "Your own",
+                (_, venue) => venue.label(),
+            },
             width: layout.width,
             modified_secs,
             outline,
@@ -310,6 +232,15 @@ fn read_project_summary(path: &Path) -> ProjectSummary {
     }
 }
 
+/// `outline` with its first point again at its end, as a closed lap is drawn.
+pub fn closed(mut outline: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+    if outline.len() >= 3 && outline.first() != outline.last() {
+        outline.push(outline[0]);
+    }
+    outline
+}
+
+/// The road through `outline`, from its start; a lap comes [`closed`].
 pub fn paint_minimap(painter: &egui::Painter, rect: egui::Rect, outline: &[[f32; 2]], accent: egui::Color32, pal: Palette) {
     let radius = egui::CornerRadius::same(pal.radius);
     painter.rect_filled(rect, radius, pal.bg);
@@ -330,18 +261,17 @@ pub fn paint_minimap(painter: &egui::Painter, rect: egui::Rect, outline: &[[f32;
         min_z = min_z.min(z);
         max_z = max_z.max(z);
     }
+    // (Two points are no lap: a short line, not one that fills the picture.)
+    let least = if outline.len() == 2 { 50.0 } else { 1.0 };
     let dx = (max_x - min_x).max(1.0);
-    let dz = (max_z - min_z).max(1.0);
+    let dz = (max_z - min_z).max(least);
     let scale = (inner.width() / dx).min(inner.height() / dz);
     let cx = (min_x + max_x) * 0.5;
     let cz = (min_z + max_z) * 0.5;
     let to_screen = |[x, z]: [f32; 2]| {
         egui::pos2(inner.center().x + (x - cx) * scale, inner.center().y + (z - cz) * scale)
     };
-    let mut pts: Vec<egui::Pos2> = outline.iter().copied().map(to_screen).collect();
-    if pts.len() >= 3 {
-        pts.push(pts[0]);
-    }
+    let pts: Vec<egui::Pos2> = outline.iter().copied().map(to_screen).collect();
     painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.0_f32, accent)));
     if let Some(&start) = pts.first() {
         painter.circle_filled(start, 3.0, egui::Color32::from_rgb(72, 168, 96));
@@ -358,12 +288,107 @@ pub fn record_recent_track(ctx: &egui::Context, path: &Path) {
     let _ = crate::settings::set(ctx, RECENT_TRACKS_PREF, list);
 }
 
+/// Where a person keeps their tracks: beside the one opened last.
+pub fn tracks_folder(ctx: &egui::Context) -> Option<PathBuf> {
+    let list: Vec<RecentTrackEntry> = crate::settings::get(ctx, RECENT_TRACKS_PREF).unwrap_or_default();
+    let beside = list.iter().filter_map(|e| Path::new(&e.path).parent()).find(|p| p.is_dir()).map(Path::to_path_buf);
+    beside.or_else(|| {
+        let home = crate::paths::home()?;
+        Some(home.join("Documents")).filter(|d| d.is_dir()).or(Some(home))
+    })
+}
+
 fn card_frame(pal: Palette) -> egui::Frame {
     egui::Frame::NONE
         .fill(pal.panel)
         .stroke(egui::Stroke::new(1.0_f32, pal.border))
         .corner_radius(egui::CornerRadius::same(pal.radius))
         .inner_margin(egui::Margin::same(CARD_PADDING))
+}
+
+/// One of the three ways to begin: a picture, a name, a few words, a button.
+/// A click anywhere on it counts.
+fn start_card(ui: &mut egui::Ui, width: f32, lying: bool, picture: &[[f32; 2]], words: [&str; 3], open: bool, pal: Palette) -> bool {
+    let (clicked, whole) = whole_card(ui, pal, |ui| start_card_contents(ui, width, lying, picture, words, open, pal));
+    clicked || whole
+}
+
+/// A card that is one large button, with smaller ones on it; whether it was
+/// clicked beside those.
+fn whole_card<R>(ui: &mut egui::Ui, pal: Palette, card: impl FnOnce(&mut egui::Ui) -> R) -> (R, bool) {
+    let whole = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), card);
+    if whole.response.contains_pointer() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_stroke(whole.response.rect, egui::CornerRadius::same(pal.radius), egui::Stroke::new(1.0_f32, pal.accent), egui::StrokeKind::Inside);
+    }
+    (whole.inner, whole.response.clicked())
+}
+
+fn start_card_contents(ui: &mut egui::Ui, width: f32, lying: bool, picture: &[[f32; 2]], words: [&str; 3], open: bool, pal: Palette) -> bool {
+    let [name, about, button] = words;
+    let mut clicked = false;
+    let edge = if open { pal.accent } else { pal.border };
+    if lying {
+        card_box(ui, width, 80.0, pal, edge, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(96.0, 56.0), egui::Sense::click());
+                paint_minimap(ui.painter(), rect, picture, pal.accent, pal);
+                ui.add_space(10.0);
+                let text_w = (ui.available_width() - 78.0 - ui.spacing().item_spacing.x).max(1.0);
+                ui.allocate_ui_with_layout(egui::vec2(text_w, 56.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.set_max_width(text_w);
+                    ui.add_space(8.0);
+                    truncated_title(ui, name, None);
+                    truncated_meta(ui, about, pal);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    clicked = ui.button(button).clicked() || resp.clicked();
+                });
+            });
+        });
+    } else {
+        card_box(ui, width, VERTICAL_CARD_HEIGHT, pal, edge, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 72.0), egui::Sense::click());
+            paint_minimap(ui.painter(), rect, picture, pal.accent, pal);
+            ui.add_space(8.0);
+            truncated_title(ui, name, None);
+            truncated_meta(ui, about, pal);
+            ui.add_space(8.0);
+            clicked = ui.button(button).clicked() || resp.clicked();
+        });
+    }
+    clicked
+}
+
+/// `cards` of them, `m.cols` to a row.
+fn card_rows(ui: &mut egui::Ui, m: LayoutMetrics, cards: usize, mut card: impl FnMut(&mut egui::Ui, usize)) {
+    for row in (0..cards).collect::<Vec<_>>().chunks(m.cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GRID_GAP;
+            row.iter().for_each(|&k| card(ui, k));
+        });
+        ui.add_space(GRID_GAP);
+    }
+}
+
+/// A track to begin with, standing or `lying`.
+fn starter_card(ui: &mut egui::Ui, width: f32, lying: bool, starter: &Starter, outline: &[[f32; 2]], pal: Palette, action: &mut Option<StartAction>) {
+    if start_card(ui, width, lying, outline, [&starter.name, &starter.about, "Create"], false, pal) {
+        *action = Some(StartAction::NewTrack(Box::new(starter.layout.clone())));
+    }
+}
+
+/// The tracks that are ready to race.
+fn ready_tracks(ui: &mut egui::Ui, m: LayoutMetrics, lying: bool, presets: &crate::presets::Presets, pal: Palette, action: &mut Option<StartAction>) {
+    if presets.tracks.is_empty() {
+        return;
+    }
+    ui.weak("Or a track that is ready:");
+    ui.add_space(6.0);
+    card_rows(ui, m, presets.tracks.len(), |ui, k| {
+        let starter = &presets.tracks[k];
+        starter_card(ui, m.card_w, lying, starter, &starter.outline(), pal, action);
+    });
 }
 
 fn centered_block<R>(ui: &mut egui::Ui, m: LayoutMetrics, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -428,41 +453,30 @@ fn truncated_title(ui: &mut egui::Ui, text: &str, size: Option<f32>) -> egui::Re
     if let Some(sz) = size {
         rt = rt.size(sz);
     }
-    ui.add(egui::Label::new(rt).truncate())
+    ui.add(egui::Label::new(rt).selectable(false).truncate())
 }
 
 fn truncated_meta(ui: &mut egui::Ui, text: &str, pal: Palette) -> egui::Response {
-    ui.add(egui::Label::new(egui::RichText::new(text).small().color(pal.muted)).truncate())
+    ui.add(egui::Label::new(egui::RichText::new(text).small().color(pal.muted)).selectable(false).truncate())
 }
 
 impl StartPageState {
+    /// A track was opened or left: the list and its pictures are read again.
+    pub fn tracks_changed(&mut self) {
+        self.stale = true;
+    }
+
     fn ensure_loaded(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.stale) {
+            self.recents = crate::settings::get(ctx, RECENT_TRACKS_PREF).unwrap_or_default();
+            self.summaries.clear();
+        }
         if !self.loaded_recents {
             self.loaded_recents = true;
             self.recents = crate::settings::get(ctx, RECENT_TRACKS_PREF).unwrap_or_default();
             if let Some(saved) = crate::settings::get::<SavedGpMod>(ctx, GP_MOD_PREF) {
                 self.gp_mod_name = saved.name;
                 self.gp_slots = saved.slots.into_iter().map(|(s, p)| (s, PathBuf::from(p))).collect();
-            }
-            if let Some(saved_m) = crate::settings::get::<Vec<SavedMachineSpec>>(ctx, MACHINE_TUNING_PREF) {
-                for sm in saved_m {
-                    let idx = sm.id as usize;
-                    if let Some(&base) = gx_track::machines::MACHINES.get(idx) {
-                        self.machine_overrides.insert(
-                            idx,
-                            gx_track::machines::MachineSpec {
-                                weight: sm.weight,
-                                accel: sm.accel,
-                                max_speed: sm.max_speed,
-                                grip_1: sm.grip_1,
-                                boost_strength: sm.boost_strength,
-                                boost_duration: sm.boost_duration,
-                                body: sm.body,
-                                ..base
-                            },
-                        );
-                    }
-                }
             }
         }
         if self.community_dir.is_empty()
@@ -480,25 +494,6 @@ impl StartPageState {
             .collect();
         slots.sort_by_key(|(s, _)| *s);
         let _ = crate::settings::set(ctx, GP_MOD_PREF, SavedGpMod { name: self.gp_mod_name.clone(), slots });
-    }
-
-    fn save_machine_tuning(&self, ctx: &egui::Context) {
-        let mut list: Vec<SavedMachineSpec> = self
-            .machine_overrides
-            .values()
-            .map(|s| SavedMachineSpec {
-                id: s.id,
-                weight: s.weight,
-                accel: s.accel,
-                max_speed: s.max_speed,
-                grip_1: s.grip_1,
-                boost_strength: s.boost_strength,
-                boost_duration: s.boost_duration,
-                body: s.body,
-            })
-            .collect();
-        list.sort_by_key(|s| s.id);
-        let _ = crate::settings::set(ctx, MACHINE_TUNING_PREF, list);
     }
 
     fn save_recents(&self, ctx: &egui::Context) {
@@ -531,15 +526,172 @@ impl StartPageState {
                     author: pack.author,
                     course: pack.course,
                     lap: pack.track.lap,
-                    outline: pack.track.outline,
+                    outline: closed(pack.track.outline),
                     has_layout: pack.layout.is_some(),
                 });
             }
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, source_iso_ready: bool) -> Option<StartAction> {
+    /// The three ways to begin, side by side, and what the opened one asks.
+    fn show_starts(&mut self, ui: &mut egui::Ui, m: LayoutMetrics, pal: Palette, iso: Option<&Path>, presets: &crate::presets::Presets, action: &mut Option<StartAction>) {
+        use crate::new_track::{self, Kind, LOOP_SIZE};
+        // (One to a row they lie, if there is room for the words.)
+        let lying = m.cols == 1 && m.content_w >= 380.0;
+        let loop_picture: Vec<[f32; 2]> = Starter { name: String::new(), about: String::new(), layout: self.new_track.layout() }.outline();
+        let course_picture = iso.map(|iso| self.new_track.outline(ui.ctx(), iso, 1).to_vec()).unwrap_or_default();
+        card_rows(ui, m, 3, |ui, k| {
+            let open = self.new_track.open;
+            let mut toggle = |kind: Kind| self.new_track.open = if open == Some(kind) { None } else { Some(kind) };
+            match k {
+                0 => {
+                    let blank = Starter::draw_your_own();
+                    starter_card(ui, m.card_w, lying, &blank, START_LINE, pal, action);
+                }
+                1 => {
+                    if start_card(ui, m.card_w, lying, &loop_picture, ["Circle or oval", "a closed lap, ready to shape and race", "Choose"], open == Some(Kind::Loop), pal) {
+                        toggle(Kind::Loop);
+                    }
+                }
+                _ => {
+                    if start_card(ui, m.card_w, lying, &course_picture, ["An in-game course", "complete, exactly as in the game", "Choose"], open == Some(Kind::Course), pal) {
+                        toggle(Kind::Course);
+                    }
+                }
+            }
+        });
+        match self.new_track.open {
+            None => {}
+            Some(Kind::Loop) => {
+                let new = &mut self.new_track;
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut new.round, true, "Circle");
+                    ui.selectable_value(&mut new.round, false, "Oval");
+                    ui.separator();
+                    ui.label(if new.round { "Size" } else { "Across" });
+                    ui.add(egui::DragValue::new(&mut new.size[0]).range(LOOP_SIZE).speed(10.0).max_decimals(0));
+                    if !new.round {
+                        ui.label("Along");
+                        ui.add(egui::DragValue::new(&mut new.size[1]).range(LOOP_SIZE).speed(10.0).max_decimals(0));
+                    }
+                    ui.label("Road width");
+                    ui.add(egui::DragValue::new(&mut new.width).range(20.0..=300.0).speed(1.0).max_decimals(0));
+                    if ui.button(egui::RichText::new("Create").strong()).clicked() {
+                        *action = Some(StartAction::NewTrack(Box::new(new.layout())));
+                    }
+                });
+                ui.add_space(GRID_GAP);
+                ready_tracks(ui, m, lying, presets, pal, action);
+            }
+            Some(Kind::Course) => {
+                let Some(iso) = iso else {
+                    ui.weak("The courses are read from your game disc: choose it with “Choose the disc and the game…” first.");
+                    ui.add_space(GRID_GAP);
+                    return;
+                };
+                ui.horizontal_wrapped(|ui| {
+                    for (k, cup) in gx_track::courses::CUPS.iter().enumerate() {
+                        ui.selectable_value(&mut self.new_track.cup, Some(k), *cup);
+                    }
+                    ui.selectable_value(&mut self.new_track.cup, None, "Story").on_hover_text("The story's courses");
+                });
+                ui.add_space(6.0);
+                let courses = new_track::courses(self.new_track.cup);
+                card_rows(ui, m, courses.len(), |ui, k| {
+                    let course = courses[k];
+                    let outline = self.new_track.outline(ui.ctx(), iso, course).to_vec();
+                    if start_card(ui, m.card_w, lying, &outline, [&new_track::title(course), &new_track::about(course), "Create"], false, pal) {
+                        *action = Some(StartAction::NewFromCourse(course));
+                    }
+                });
+            }
+        }
+    }
+
+    /// The ways to begin a track, in a window of their own (File → New track).
+    pub fn new_track_window(&mut self, ctx: &egui::Context, open: &mut bool, iso: Option<&Path>) -> Option<StartAction> {
+        let mut action = None;
+        let room = ctx.content_rect().size();
+        crate::kit::dialog(ctx, "New track", open)
+            .resizable(false)
+            .fixed_size([(room.x - 60.0).clamp(280.0, 820.0), (room.y - 120.0).clamp(200.0, 620.0)])
+            .show(ctx, |ui| {
+                let pal = theme::palette(ui.ctx());
+                ui.label("How do you want to begin?");
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    let m = LayoutMetrics::for_width(ui.available_width());
+                    let presets = crate::presets::all();
+                    centered_block(ui, m, |ui| {
+                        self.show_starts(ui, m, pal, iso, &presets, &mut action);
+                        if self.new_track.open.is_none() {
+                            ready_tracks(ui, m, m.cols == 1 && m.content_w >= 380.0, &presets, pal, &mut action);
+                        }
+                    });
+                });
+            });
+        action
+    }
+
+    /// The question before a track is deleted, and its answer.
+    fn delete_window(&mut self, ctx: &egui::Context) {
+        let Some(mut asked) = self.deleting.take() else { return };
+        let trash = crate::trash::home_trash().filter(|_| asked.problem.is_none());
+        let (mut go, mut cancel) = (false, false);
+        // (Nothing behind it can be clicked while it asks.)
+        let modal = egui::Modal::new(egui::Id::new("delete_track")).frame(egui::Frame::window(&ctx.style()).inner_margin(14)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            let pal = theme::palette(ui.ctx());
+            ui.heading("Delete this track?");
+            ui.add_space(6.0);
+            ui.strong(Path::new(&asked.path).file_name().map_or(asked.path.clone(), |n| n.to_string_lossy().into_owned()));
+            ui.add(egui::Label::new(egui::RichText::new(&asked.path).weak()).wrap());
+            ui.add_space(6.0);
+            match &asked.contents {
+                Ok(there) => {
+                    ui.add(egui::Label::new(format!("The whole folder goes: {} files, {:.0} MB. Course packs and game discs you exported elsewhere stay.", there.files, there.bytes as f64 / 1e6)).wrap());
+                    if !there.other.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(format!("It also holds what is not part of the track: {}.", there.other.join(", "))).color(pal.amber)).wrap());
+                    }
+                }
+                Err(why) => {
+                    ui.add(egui::Label::new(egui::RichText::new(why).color(pal.amber)).wrap());
+                }
+            }
+            if let Some(problem) = &asked.problem {
+                ui.add(egui::Label::new(egui::RichText::new(format!("It is still there: {problem}.")).color(pal.amber)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if asked.contents.is_ok() {
+                    let (label, hint) = if trash.is_some() { ("Move to the trash", "You can take it out of the trash again") } else { ("Delete for good", "It cannot be brought back") };
+                    go = ui.button(label).on_hover_text(hint).clicked();
+                }
+                cancel = ui.button("Keep it").clicked();
+            });
+        });
+        if go {
+            let folder = Path::new(&asked.path);
+            match trash.map_or_else(|| crate::trash::for_good(folder), |trash| crate::trash::to_trash(folder, &trash)) {
+                Ok(()) => {
+                    self.recents.retain(|e| e.path != asked.path);
+                    self.summaries.remove(&asked.path);
+                    self.save_recents(ctx);
+                }
+                Err(problem) => {
+                    asked.problem = Some(problem);
+                    self.deleting = Some(asked);
+                }
+            }
+        } else if !cancel && !modal.should_close() {
+            self.deleting = Some(asked);
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, iso: Option<&Path>) -> Option<StartAction> {
+        self.delete_window(ui.ctx());
         self.ensure_loaded(ui.ctx());
+        let source_iso_ready = iso.is_some();
         let pal = theme::palette(ui.ctx());
         let mut action: Option<StartAction> = None;
 
@@ -561,24 +713,15 @@ impl StartPageState {
         );
 
         // Poll background Grand Prix mod folder picker & build worker.
-        if let Some(rx) = &self.gp_browse_rx
-            && let Ok((slot, path)) = rx.try_recv()
-        {
-            self.gp_browse_rx = None;
+        if let Some((slot, path)) = jobs::poll(&mut self.gp_browse_rx).and_then(jobs::Ended::answer) {
             self.gp_slots.insert(slot, path);
             self.save_gp_mod(ui.ctx());
         }
-        if let Some(rx) = &self.gp_bgm_rx
-            && let Ok((slot, path)) = rx.try_recv()
-        {
-            self.gp_bgm_rx = None;
+        if let Some((slot, path)) = jobs::poll(&mut self.gp_bgm_rx).and_then(jobs::Ended::answer) {
             self.gp_bgm.insert(slot, path);
         }
-        if let Some(rx) = &self.gp_build_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.gp_build_rx = None;
-            self.gp_status = Some(res);
+        if let Some(ended) = jobs::poll(&mut self.gp_build_rx) {
+            self.gp_status = Some(ended.result("The build"));
         }
         if self.gp_browse_rx.is_some() || self.gp_bgm_rx.is_some() || self.gp_build_rx.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
@@ -589,10 +732,12 @@ impl StartPageState {
             let m = LayoutMetrics::for_width(ui.available_width());
             ui.add_space(18.0);
             centered_block(ui, m, |ui| match self.tab {
-                HubTab::Home => self.show_home_tab(ui, m, pal, &mut action),
+                HubTab::Home => self.show_home_tab(ui, m, pal, iso, &mut action),
                 HubTab::Community => self.show_community_tab(ui, m, pal, &mut action),
                 HubTab::GrandPrixMods => self.show_grand_prix_tab(ui, m, pal, source_iso_ready, &mut action),
-                HubTab::Machines => self.show_machines_tab(ui, m, pal),
+                HubTab::Machines => crate::machines_page::show(ui, &mut self.machine_selected, |ui, picked, add| {
+                    card_box(ui, m.content_w, 0.0, pal, if picked { pal.accent } else { pal.border }, |ui| add(ui));
+                }),
             });
             ui.add_space(20.0);
         });
@@ -608,32 +753,23 @@ impl StartPageState {
         source_iso_ready: bool,
         action: &mut Option<StartAction>,
     ) {
-        let cur_theme = theme::current(ui.ctx());
-        let next_theme = match cur_theme {
-            theme::AppTheme::EditorialBlack => theme::AppTheme::SlateStudio,
-            theme::AppTheme::SlateStudio => theme::AppTheme::EditorialBlack,
-        };
-
         if m.content_w >= 640.0 {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("GX FORGE").strong().color(pal.accent));
                 ui.separator();
                 ui.selectable_value(&mut self.tab, HubTab::Home, "Tracks");
                 ui.selectable_value(&mut self.tab, HubTab::Community, "Packs");
-                ui.selectable_value(&mut self.tab, HubTab::GrandPrixMods, "🏆 Grand Prix Mods");
-                ui.selectable_value(&mut self.tab, HubTab::Machines, "🚗 Machines");
+                ui.selectable_value(&mut self.tab, HubTab::GrandPrixMods, "Grand Prix Mods");
+                ui.selectable_value(&mut self.tab, HubTab::Machines, "Machines");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(cur_theme.label()).on_hover_text("Switch UI theme").clicked() {
-                        theme::set_theme(ui.ctx(), next_theme);
-                    }
-                    if ui.button("Import ISO…").clicked() {
+                    if ui.button("Paths…").clicked() {
                         *action = Some(StartAction::ImportRetailIso);
                     }
                     if ui.button("Open…").clicked() {
                         *action = Some(StartAction::OpenTrackDialog);
                     }
                     if !source_iso_ready {
-                        ui.colored_label(pal.amber, "Source ISO unset");
+                        ui.colored_label(pal.amber, "No game disc");
                     }
                 });
             });
@@ -644,12 +780,12 @@ impl StartPageState {
                 ui.separator();
                 ui.selectable_value(&mut self.tab, HubTab::Home, "Tracks");
                 ui.selectable_value(&mut self.tab, HubTab::Community, "Packs");
-                let gp_lbl = if m.content_w < 440.0 { "🏆 GP Mods" } else { "🏆 Grand Prix Mods" };
+                let gp_lbl = if m.content_w < 440.0 { "GP Mods" } else { "Grand Prix Mods" };
                 ui.selectable_value(&mut self.tab, HubTab::GrandPrixMods, gp_lbl);
-                ui.selectable_value(&mut self.tab, HubTab::Machines, "🚗 Machines");
+                ui.selectable_value(&mut self.tab, HubTab::Machines, "Machines");
                 if !source_iso_ready && m.content_w >= 460.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.colored_label(pal.amber, "Source ISO unset");
+                        ui.colored_label(pal.amber, "No game disc");
                     });
                 }
             });
@@ -658,20 +794,30 @@ impl StartPageState {
                 if ui.button("Open…").clicked() {
                     *action = Some(StartAction::OpenTrackDialog);
                 }
-                if ui.button("Import ISO…").clicked() {
+                if ui.button("Paths…").clicked() {
                     *action = Some(StartAction::ImportRetailIso);
                 }
-                if ui.button(cur_theme.label()).on_hover_text("Switch UI theme").clicked() {
-                    theme::set_theme(ui.ctx(), next_theme);
-                }
                 if !source_iso_ready && m.content_w < 400.0 {
-                    ui.colored_label(pal.amber, "Source ISO unset");
+                    ui.colored_label(pal.amber, "No game disc");
                 }
             });
         }
     }
 
-    fn show_home_tab(&mut self, ui: &mut egui::Ui, m: LayoutMetrics, pal: Palette, action: &mut Option<StartAction>) {
+    fn show_home_tab(&mut self, ui: &mut egui::Ui, m: LayoutMetrics, pal: Palette, iso: Option<&Path>, action: &mut Option<StartAction>) {
+        // 0. Nothing can be made without the disc: that comes first.
+        if iso.is_none() {
+            card_box(ui, m.content_w, 0.0, pal, pal.accent, |ui| {
+                ui.strong("First: your game disc");
+                ui.add(egui::Label::new(egui::RichText::new("Tracks are built from your own F-Zero GX disc (USA, GFZE01) as an .iso file. It is only read, never changed.").weak()).wrap());
+                ui.add_space(6.0);
+                if ui.button("Choose the disc and the game…").clicked() {
+                    *action = Some(StartAction::ImportRetailIso);
+                }
+            });
+            ui.add_space(18.0);
+        }
+
         // 1. Continue last track (full content_w banner, responsive inner layout)
         if let Some(latest) = self.recents.first().cloned() {
             let sum = self.summary(&latest.path);
@@ -685,7 +831,7 @@ impl StartPageState {
                     sum.width,
                     format_ago(sum.modified_secs.max(latest.last_opened_secs)),
                 );
-                card_box(ui, m.content_w, 0.0, pal, pal.accent, |ui| {
+                let (_, open) = whole_card(ui, pal, |ui| card_box(ui, m.content_w, 0.0, pal, pal.accent, |ui| {
                     let inner_w = ui.available_width();
                     if inner_w >= 420.0 {
                         ui.horizontal(|ui| {
@@ -734,32 +880,35 @@ impl StartPageState {
                             }
                         });
                     }
-                });
+                }));
+                if open {
+                    *action = Some(StartAction::OpenTrack(PathBuf::from(&latest.path)));
+                }
                 ui.add_space(18.0);
             }
         }
 
-        // 2. New Track templates: 3 equal columns when wide, or 3 full-width stacked cards when narrow
-        // (avoids an uneven 2+1 orphan row for the fixed 3 starter templates).
-        ui.label(egui::RichText::new("NEW TRACK").strong().color(pal.accent));
-        ui.add_space(6.0);
-        if m.cols == 3 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = GRID_GAP;
-                for tpl in StarterTemplate::ALL {
-                    self.show_template_vertical_card(ui, m.card_w, tpl, pal, action);
+        // 2. New track: draw one, or begin with a ready-made one.
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("NEW TRACK").strong().color(pal.accent));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("⟳").on_hover_text("Read the presets folder again").clicked() {
+                    crate::presets::reload();
+                }
+                if ui.small_button("Presets folder").on_hover_text("Starter tracks, moods, motions and kinds of model, yours and what others gave you").clicked()
+                    && let Ok(folder) = crate::presets::folder()
+                {
+                    crate::paths::show_folder(&folder);
                 }
             });
-        } else {
-            for (idx, tpl) in StarterTemplate::ALL.into_iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(GRID_GAP);
-                }
-                if m.content_w >= 380.0 {
-                    self.show_template_horizontal_card(ui, m.content_w, tpl, pal, action);
-                } else {
-                    self.show_template_vertical_card(ui, m.content_w, tpl, pal, action);
-                }
+        });
+        ui.add_space(6.0);
+        let presets = crate::presets::all();
+        self.show_starts(ui, m, pal, iso, &presets, action);
+        if !presets.problems.is_empty() {
+            ui.add_space(GRID_GAP);
+            for problem in &presets.problems {
+                ui.add(egui::Label::new(egui::RichText::new(format!("⚠ {problem}")).small().color(pal.amber)).wrap());
             }
         }
 
@@ -782,7 +931,7 @@ impl StartPageState {
 
         if self.recents.is_empty() {
             card_box(ui, m.content_w, 0.0, pal, pal.border, |ui| {
-                ui.weak("No recent tracks yet. Create a starter template above or click Open… to load a project.");
+                ui.weak("No tracks yet. Begin one above, or click Open… for one you have.");
             });
             return;
         }
@@ -809,6 +958,7 @@ impl StartPageState {
 
         let mut toggle_pin: Option<String> = None;
         let mut remove_path: Option<String> = None;
+        let mut delete: Option<String> = None;
         for (row_idx, row) in filtered.chunks(m.cols).enumerate() {
             if row_idx > 0 {
                 ui.add_space(GRID_GAP);
@@ -823,7 +973,7 @@ impl StartPageState {
                         format_ago(sum.modified_secs.max(entry.last_opened_secs))
                     );
                     let border = if entry.pinned { pal.accent } else { pal.border };
-                    card_box(ui, m.card_w, VERTICAL_CARD_HEIGHT, pal, border, |ui| {
+                    let (_, open) = whole_card(ui, pal, |ui| card_box(ui, m.card_w, VERTICAL_CARD_HEIGHT, pal, border, |ui| {
                         let inner_w = ui.available_width();
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(inner_w, 72.0), egui::Sense::click());
                         paint_minimap(ui.painter(), rect, &sum.outline, if entry.pinned { pal.accent } else { pal.text }, pal);
@@ -839,12 +989,18 @@ impl StartPageState {
                                 toggle_pin = Some(entry.path.clone());
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("×").on_hover_text("Remove from recent tracks").clicked() {
+                                if ui.button("×").on_hover_text("Take it off this list; the track stays on your disk").clicked() {
                                     remove_path = Some(entry.path.clone());
+                                }
+                                if ui.add_enabled(sum.exists, egui::Button::new("Delete…")).on_hover_text("Delete the track itself: you are asked first").clicked() {
+                                    delete = Some(entry.path.clone());
                                 }
                             });
                         });
-                    });
+                    }));
+                    if open && sum.exists {
+                        *action = Some(StartAction::OpenTrack(PathBuf::from(&entry.path)));
+                    }
                 }
             });
         }
@@ -854,99 +1010,74 @@ impl StartPageState {
             }
             self.save_recents(ui.ctx());
         }
+        if let Some(path) = delete {
+            let contents = crate::trash::contents(Path::new(&path));
+            self.deleting = Some(Deleting { path, contents, problem: None });
+        }
         if let Some(p) = remove_path {
             self.recents.retain(|e| e.path != p);
             self.save_recents(ui.ctx());
         }
     }
 
-    fn show_template_vertical_card(
-        &self,
-        ui: &mut egui::Ui,
-        width: f32,
-        tpl: StarterTemplate,
-        pal: Palette,
-        action: &mut Option<StartAction>,
-    ) {
-        card_box(ui, width, VERTICAL_CARD_HEIGHT, pal, pal.border, |ui| {
-            let inner_w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(inner_w, 72.0), egui::Sense::click());
-            paint_minimap(ui.painter(), rect, tpl.cached_outline(), pal.accent, pal);
-            ui.add_space(8.0);
-            truncated_title(ui, tpl.title(), None);
-            truncated_meta(ui, tpl.meta(), pal);
-            ui.add_space(8.0);
-            if ui.button("Create").clicked() || resp.clicked() {
-                *action = Some(StartAction::NewTrackWithTemplate(tpl));
-            }
-        });
-    }
-
-    fn show_template_horizontal_card(
-        &self,
-        ui: &mut egui::Ui,
-        width: f32,
-        tpl: StarterTemplate,
-        pal: Palette,
-        action: &mut Option<StartAction>,
-    ) {
-        card_box(ui, width, 80.0, pal, pal.border, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(96.0, 56.0), egui::Sense::click());
-                paint_minimap(ui.painter(), rect, tpl.cached_outline(), pal.accent, pal);
-                ui.add_space(10.0);
-                let btn_reserve = 78.0;
-                let text_w = (ui.available_width() - btn_reserve - ui.spacing().item_spacing.x).max(1.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(text_w, 56.0),
-                    egui::Layout::top_down(egui::Align::LEFT),
-                    |ui| {
-                        ui.set_max_width(text_w);
-                        ui.add_space(8.0);
-                        truncated_title(ui, tpl.title(), None);
-                        truncated_meta(ui, tpl.meta(), pal);
-                    },
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Create").clicked() || resp.clicked() {
-                        *action = Some(StartAction::NewTrackWithTemplate(tpl));
-                    }
-                });
-            });
-        });
-    }
-
     fn show_community_tab(&mut self, ui: &mut egui::Ui, m: LayoutMetrics, pal: Palette, action: &mut Option<StartAction>) {
         if !self.community_scanned {
+            if let Some(folder) = crate::settings::get::<String>(ui.ctx(), PACKS_FOLDER) {
+                self.community_dir = folder;
+            }
             self.scan_community_dir();
         }
-        if m.content_w >= 460.0 {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("PACKS").strong().color(pal.accent));
-                ui.add_space(8.0);
-                let field_w = (ui.available_width() - 64.0).max(100.0);
-                ui.add(egui::TextEdit::singleline(&mut self.community_dir).desired_width(field_w));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Scan").clicked() {
-                        self.scan_community_dir();
-                    }
-                });
-            });
-        } else {
-            ui.label(egui::RichText::new("PACKS").strong().color(pal.accent));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let field_w = (ui.available_width() - 64.0).max(80.0);
-                ui.add(egui::TextEdit::singleline(&mut self.community_dir).desired_width(field_w));
-                if ui.button("Scan").clicked() {
+        if let Some(rx) = &self.pack_browse_rx {
+            match rx.try_recv() {
+                Ok(picked) if picked.is_dir() => {
+                    self.community_dir = picked.display().to_string();
+                    let _ = crate::settings::set(ui.ctx(), PACKS_FOLDER, self.community_dir.clone());
                     self.scan_community_dir();
+                    self.pack_browse_rx = None;
+                }
+                Ok(picked) => {
+                    *action = Some(StartAction::OpenCommunityPack(picked));
+                    self.pack_browse_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pack_browse_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(80)),
+            }
+        }
+        let mut browse = None;
+        ui.label(egui::RichText::new("PACKS").strong().color(pal.accent));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Tracks that others share (.fzcourse). Importing one makes a track of your own from it. To share yours: Export… in the track.").small().color(pal.muted));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut self.community_dir).desired_width((m.content_w - 290.0).clamp(100.0, 520.0)));
+            if field.on_hover_text("The folder whose packs are listed here").changed() {
+                self.scan_community_dir();
+            }
+            if ui.button("Folder…").on_hover_text("List the packs of another folder").clicked() {
+                browse = Some(true);
+            }
+            if ui.button("⟳").on_hover_text("Look in the folder again").clicked() {
+                self.scan_community_dir();
+            }
+            if ui.button("Open a pack…").on_hover_text("Import a pack from anywhere").clicked() {
+                browse = Some(false);
+            }
+        });
+        if let Some(folder) = browse.filter(|_| self.pack_browse_rx.is_none()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let dialog = rfd::FileDialog::new();
+                let picked = if folder { dialog.set_title("Choose the folder of your packs").pick_folder() } else { dialog.set_title("Open a course pack").add_filter("Course pack", &["fzcourse"]).pick_file() };
+                if let Some(picked) = picked {
+                    let _ = tx.send(picked);
                 }
             });
+            self.pack_browse_rx = Some(rx);
         }
         ui.add_space(10.0);
         if self.community_packs.is_empty() {
             card_box(ui, m.content_w, 0.0, pal, pal.border, |ui| {
-                ui.weak("No .fzcourse files in folder.");
+                ui.weak("No packs in this folder yet.");
             });
             return;
         }
@@ -1015,14 +1146,14 @@ impl StartPageState {
             ui.horizontal_wrapped(|ui| {
                 let can_build = source_iso_ready && paired_total > 0 && !busy && !self.gp_mod_name.trim().is_empty();
                 let tip = if !source_iso_ready {
-                    "Set your retail USA ISO first (Import ISO…)"
+                    "Set your retail USA ISO first (Paths…)"
                 } else if paired_total == 0 {
                     "Pair at least one custom track to a Grand Prix course below"
                 } else {
                     "Build all paired courses into one mod in FZGX-Native's mods folder"
                 };
                 if ui
-                    .add_enabled(can_build, egui::Button::new(egui::RichText::new("🏆 Install as a mod").strong()))
+                    .add_enabled(can_build, egui::Button::new(egui::RichText::new("Install as a mod").strong()))
                     .on_hover_text(tip)
                     .on_disabled_hover_text(tip)
                     .clicked()
@@ -1037,7 +1168,7 @@ impl StartPageState {
                     });
                 }
                 if ui
-                    .add_enabled(can_build, egui::Button::new("💿 Export GC ISO…"))
+                    .add_enabled(can_build, egui::Button::new("Export GC ISO…"))
                     .on_hover_text("Patch all paired courses into a single GameCube .iso for Dolphin / console")
                     .clicked()
                 {
@@ -1060,10 +1191,10 @@ impl StartPageState {
                 ui.add_space(6.0);
                 match status {
                     Ok(msg) => {
-                        ui.colored_label(egui::Color32::from_rgb(90, 210, 125), format!("✔ {msg}"));
+                        ui.colored_label(pal.good, format!("✔ {msg}"));
                     }
                     Err(err) => {
-                        ui.colored_label(egui::Color32::from_rgb(245, 115, 100), format!("⛔ {err}"));
+                        ui.colored_label(pal.bad, format!("⛔ {err}"));
                     }
                 }
             }
@@ -1108,7 +1239,7 @@ impl StartPageState {
                 let mut show_body = |ui: &mut egui::Ui| {
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new(format!("{}. {course_name}", i + 1)).strong().size(14.0));
+                            ui.label(egui::RichText::new(format!("{}. {course_name}", i + 1)).strong());
                             ui.label(egui::RichText::new(format!("Slot {:02}", slot)).small().color(pal.muted));
                             if let Some(note) = gx_track::courses::course_quirks(slot).summary() {
                                 ui.label(egui::RichText::new("⚠").color(pal.amber)).on_hover_text(note);
@@ -1169,8 +1300,8 @@ impl StartPageState {
                                 .gp_bgm
                                 .get(&slot)
                                 .and_then(|p| p.file_name())
-                                .map(|n| format!("🎵 {}", n.to_string_lossy()))
-                                .unwrap_or_else(|| "🎵 BGM…".into());
+                                .map(|n| format!("Music: {}", n.to_string_lossy()))
+                                .unwrap_or_else(|| "Music…".into());
                             if ui
                                 .small_button(&bgm_lbl)
                                 .on_hover_text("Optional custom .adx music file for this course slot")
@@ -1209,7 +1340,7 @@ impl StartPageState {
                                 rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 format!("SLOT {slot:02}"),
-                                egui::FontId::monospace(10.5),
+                                crate::theme::small(ui.painter().ctx()),
                                 pal.muted,
                             );
                         }
@@ -1257,7 +1388,7 @@ impl StartPageState {
                 ui.horizontal_wrapped(|ui| {
                     let display = name.trim_start_matches('.');
                     let badge = if enabled { "● Enabled" } else { "○ Disabled" };
-                    let col = if enabled { egui::Color32::from_rgb(90, 210, 125) } else { pal.muted };
+                    let col = if enabled { pal.good } else { pal.muted };
                     ui.colored_label(col, badge);
                     ui.strong(display);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1265,9 +1396,10 @@ impl StartPageState {
                         let asked = egui::Id::new(("delete_mod", &path));
                         let sure = ui.data(|d| d.get_temp::<bool>(asked).unwrap_or(false));
                         if ui.small_button(if sure { "Really delete it?" } else { "🗑 Delete…" }).clicked() {
-                            if sure {
-                                let _ = std::fs::remove_dir_all(&path);
-                            }
+                            if sure
+                                && let Err(error) = std::fs::remove_dir_all(&path) {
+                                    self.gp_status = Some(Err(format!("{}: {error}", path.display())));
+                                }
                             ui.data_mut(|d| d.insert_temp(asked, !sure));
                         }
                         if sure && ui.small_button("Keep").clicked() {
@@ -1279,152 +1411,22 @@ impl StartPageState {
                             } else {
                                 mods_dir.join(display)
                             };
-                            let _ = std::fs::rename(&path, &target);
+                            // (Never onto a mod of the same name in the other state.)
+                            let moved = if target.exists() { Err(std::io::ErrorKind::AlreadyExists.into()) } else { std::fs::rename(&path, &target) };
+                            if let Err(error) = moved {
+                                self.gp_status = Some(Err(format!("{}: {error}", target.display())));
+                            }
                         }
                     });
                 });
             }
         });
     }
-
-    fn show_machines_tab(&mut self, ui: &mut egui::Ui, m: LayoutMetrics, pal: Palette) {
-        use gx_track::machines::MACHINES;
-        ui.label(egui::RichText::new("MACHINE PARAMETER WORKSHOP").strong().color(pal.accent));
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("Inspect and tune all 41 retail F-Zero GX machines from the decomp physics table (lbl_1_data_28060).")
-                .small()
-                .color(pal.muted),
-        );
-        ui.add_space(10.0);
-
-        let sel_idx = self.machine_selected.min(MACHINES.len() - 1);
-        let base = MACHINES[sel_idx];
-        let mut spec = self.machine_overrides.get(&sel_idx).copied().unwrap_or(base);
-        let mut edited = false;
-
-        card_box(ui, m.content_w, 0.0, pal, pal.border, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Search:");
-                ui.add(egui::TextEdit::singleline(&mut self.machine_search).desired_width(180.0));
-                if self.machine_overrides.contains_key(&sel_idx) && ui.small_button("Reset Machine").clicked() {
-                    self.machine_overrides.remove(&sel_idx);
-                    self.save_machine_tuning(ui.ctx());
-                    spec = base;
-                }
-                if !self.machine_overrides.is_empty() {
-                    if ui.small_button("Reset All").clicked() {
-                        self.machine_overrides.clear();
-                        self.save_machine_tuning(ui.ctx());
-                        spec = base;
-                    }
-                    if ui
-                        .small_button("💾 Export Tuning JSON…")
-                        .on_hover_text("Save tuned machine parameters as a portable JSON preset")
-                        .clicked()
-                    {
-                        let list: Vec<SavedMachineSpec> = self
-                            .machine_overrides
-                            .values()
-                            .map(|s| SavedMachineSpec {
-                                id: s.id,
-                                weight: s.weight,
-                                accel: s.accel,
-                                max_speed: s.max_speed,
-                                grip_1: s.grip_1,
-                                boost_strength: s.boost_strength,
-                                boost_duration: s.boost_duration,
-                                body: s.body,
-                            })
-                            .collect();
-                        std::thread::spawn(move || {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Export Machine Tuning Preset")
-                                .set_file_name("machine-tuning.json")
-                                .add_filter("JSON", &["json"])
-                                .save_file()
-                                && let Ok(text) = serde_json::to_string_pretty(&list)
-                            {
-                                let _ = std::fs::write(path, text);
-                            }
-                        });
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            let needle = self.machine_search.to_ascii_lowercase();
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, mspec) in MACHINES.iter().enumerate() {
-                        if !needle.is_empty() && !mspec.name.to_ascii_lowercase().contains(&needle) {
-                            continue;
-                        }
-                        let modified = self.machine_overrides.contains_key(&i);
-                        let lbl = if modified { format!("● {}", mspec.name) } else { mspec.name.to_string() };
-                        if ui.selectable_label(self.machine_selected == i, lbl).clicked() {
-                            self.machine_selected = i;
-                        }
-                    }
-                });
-            });
-        });
-        ui.add_space(10.0);
-
-        card_box(ui, m.content_w, 0.0, pal, pal.accent, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("#{:02} {}", spec.id + 1, spec.name)).strong().size(16.0));
-                ui.weak(format!(
-                    "Gravity k={:.2} · Manual Boost {}f · Dash Boost {}f",
-                    spec.gravity_k(),
-                    spec.manual_boost_frames(),
-                    spec.dash_boost_frames()
-                ));
-            });
-            ui.add_space(8.0);
-            egui::Grid::new("machine_stats_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                ui.label("Weight (kg)");
-                edited |= ui.add(egui::Slider::new(&mut spec.weight, 500.0..=3000.0)).changed();
-                ui.end_row();
-                ui.label("Acceleration");
-                edited |= ui.add(egui::Slider::new(&mut spec.accel, 0.2..=2.5)).changed();
-                ui.end_row();
-                ui.label("Top Speed");
-                edited |= ui.add(egui::Slider::new(&mut spec.max_speed, 0.2..=2.5)).changed();
-                ui.end_row();
-                ui.label("Primary Grip");
-                edited |= ui.add(egui::Slider::new(&mut spec.grip_1, 0.2..=2.5)).changed();
-                ui.end_row();
-                ui.label("Boost Strength");
-                edited |= ui.add(egui::Slider::new(&mut spec.boost_strength, 0.2..=4.0)).changed();
-                ui.end_row();
-                ui.label("Boost Duration (s)");
-                edited |= ui.add(egui::Slider::new(&mut spec.boost_duration, 0.3..=3.0)).changed();
-                ui.end_row();
-                ui.label("Hull Fragility (lower = tougher)");
-                edited |= ui.add(egui::Slider::new(&mut spec.body, 0.2..=2.0)).changed();
-                ui.end_row();
-            });
-        });
-
-        if edited {
-            self.machine_overrides.insert(sel_idx, spec);
-            self.save_machine_tuning(ui.ctx());
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn starter_templates_produce_valid_layouts() {
-        for tpl in StarterTemplate::ALL {
-            let layout = tpl.build_layout();
-            assert!(layout.points.len() >= 4);
-            assert!(layout.width > 10.0);
-        }
-    }
 
     #[test]
     fn layout_metrics_are_even_and_bounded_at_any_width() {
@@ -1446,6 +1448,57 @@ mod tests {
                 m.content_w
             );
         }
+    }
+
+    #[test]
+    fn the_start_page_offers_the_three_starts() {
+        let ctx = egui::Context::default();
+        let mut state = StartPageState { loaded_recents: true, ..Default::default() };
+        let texts = |state: &mut StartPageState| {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1800.0))), ..Default::default() };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = state.ui(ui, None);
+                });
+            });
+            fn text(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| text(s, out)),
+                    _ => {}
+                }
+            }
+            let mut out = Vec::new();
+            output.shapes.iter().for_each(|s| text(&s.shape, &mut out));
+            out
+        };
+        let shown = texts(&mut state);
+        for name in ["Blank", "Circle or oval", "An in-game course"] {
+            assert!(shown.iter().any(|t| t == name), "{name}: {shown:?}");
+        }
+        assert!(!shown.iter().any(|t| t == "Oval"), "what a loop asks comes when it is chosen");
+        state.new_track.open = Some(crate::new_track::Kind::Loop);
+        assert!(texts(&mut state).iter().any(|t| t == "Oval"));
+    }
+
+    #[test]
+    fn a_track_is_deleted_only_after_the_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Loop");
+        std::fs::create_dir_all(folder.join("template")).unwrap();
+        std::fs::write(folder.join("template/project.json"), "{}").unwrap();
+        std::fs::write(folder.join("layout.json"), "{}").unwrap();
+        let path = folder.display().to_string();
+        let ctx = egui::Context::default();
+        let mut state = StartPageState { loaded_recents: true, deleting: Some(Deleting { contents: crate::trash::contents(&folder), path, problem: None }), ..Default::default() };
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| state.delete_window(ctx));
+        }
+        assert!(folder.is_dir() && state.deleting.is_some());
+        let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        let input = egui::RawInput { events: vec![key(egui::Key::Escape, true)], ..Default::default() };
+        let _ = ctx.run(input, |ctx| state.delete_window(ctx));
+        assert!(folder.is_dir() && state.deleting.is_none(), "Escape keeps it");
     }
 
     #[test]
@@ -1549,7 +1602,7 @@ mod tests {
                             egui::CentralPanel::default()
                                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::ZERO))
                                 .show(ctx, |ui| {
-                                    let _ = state.ui(ui, false);
+                                    let _ = state.ui(ui, None);
                                 });
                         }));
                     }

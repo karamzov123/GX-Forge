@@ -60,7 +60,7 @@ pub struct SceneryReport {
     pub skipped: Vec<(String, String)>,
 }
 
-fn identity(m: &[[f32; 4]; 3]) -> bool {
+pub(crate) fn identity(m: &[[f32; 4]; 3]) -> bool {
     m.iter().enumerate().all(|(i, row)| row.iter().enumerate().all(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() < 1e-6))
 }
 
@@ -90,7 +90,7 @@ fn to_f32(v: [f64; 3]) -> [f32; 3] {
 }
 
 /// Keep a mapped direction's length (unit normals stay unit).
-fn same_length(new: [f64; 3], old: [f32; 3]) -> [f32; 3] {
+pub(crate) fn same_length(new: [f64; 3], old: [f32; 3]) -> [f32; 3] {
     let length = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     let (a, b) = (length(new), length(old.map(f64::from)));
     if a > 1e-12 && b.is_finite() { to_f32(new.map(|x| x * b / a)) } else { old }
@@ -213,6 +213,8 @@ pub fn follow_track_edit(
         let turn = m.rotation();
         let turned: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| turn[i][k] * rotation[k][j]).sum::<f64>() as f32));
         coli = coli_layout::set_dynamic_object_transform(&coli, object.index, turned, to_f32(m.position))?;
+        let to = to_f32(m.position);
+        coli = coli_layout::carry_object_anim(&coli, object.index, std::array::from_fn(|k| to[k] - object.translation[k]), [1.0; 3])?;
         report.objects.push(object.index);
     }
 

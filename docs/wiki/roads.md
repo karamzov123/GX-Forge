@@ -15,14 +15,16 @@ a position and a **bank** (roll, in degrees).
 | Remove it | Delete |
 
 - Point 0 (green) is the start line. It stays at x = z = 0.
-- Bank runs to ±720° (upside down is allowed). Rolling faster than 22.5°
+- Bank runs to ±7200° (upside down is allowed). Rolling faster than 22.5°
   per 100 units gives a caution.
 - Several points move together: Shift+click a second point for every point
   between, Ctrl+click to add one; see [Shapes & turns](#shapes--turns).
-- **Snap** rounds dragged points to a grid (Preferences → View: off, 5, 10,
-  25, 50, 100).
+- **Snap** rounds dragged points to a grid (toolbar → Snap: off, 5, 10,
+  25, 50, 100; S switches it).
 - The curve is a smooth cubic spline by default (`"spline": "cubic"`);
-  `"catmull-rom"` is the older, slightly lumpier one.
+  `"catmull-rom"` is the older, slightly lumpier one. A road imported from an
+  in-game course, or changed from one, always has the cubic: its points are
+  fitted for it, and the other kinks between them.
 
 ## Shapes & turns
 
@@ -80,7 +82,8 @@ or pointing at **Replace lap**, previews it. Replace lap puts it in place
 of your lap road; Ctrl+Z brings your track back.
 
 **Width** is one number for the lap (Inspect with nothing selected → Course;
-default 96). A free road can have its own.
+default 96). A free road can have its own, and each of its points another
+(select the point → **Width**; *as the road* takes it back).
 
 ## Shapes: tubes
 
@@ -92,10 +95,20 @@ choose it from the right-click menu, or use Add → Pipe section.
 | **Pipe** | inside a round tube | entered and left through half-pipe ramps (`transition`, default 150 each) |
 | **Cylinder** | on the outside of a round tube | same ramps |
 | **Tunnel** | inside a flat-floored capsule | entered straight from the road, no ramps. `radius` of the sides, `flat` half-width of the floor |
+| **Half pipe** | in an open trough | `transition` 0 begins at once; otherwise the road bends up into it. No barriers: you can fly out |
+| **Half cylinder** | over the top of a ridge | same |
 
-At most 4 tube sections per lap. Pads can sit on tube walls (their
-"lateral" runs round the wall). Gaps and branches inside a pipe or tunnel
-are refused; a branch inside a cylinder is allowed.
+**Sizes.** A tube can change along its length: in its panel, **+ Size** adds a
+place (in % of its length) with its own radius. It eases from each size to the
+next, or goes *straight*; two sizes at one place make a step. A half pipe also
+has a *depth* there (100 % round, 0 % flat road) and how far it is *closed*
+(50 % half a pipe, 100 % a whole one). Tunnels keep one size. A branch can only
+fork off a cylinder where that keeps one size.
+
+A lap can have any number of them. Pads can sit on tube walls (their
+"lateral" runs round the wall). A gap inside a pipe or tunnel is refused, and
+so is a branch that leaves or comes back there; beside a branch, where the
+roads are apart, tubes are fine. A branch inside a cylinder is allowed.
 
 ## Rails
 
@@ -106,24 +119,87 @@ road you can fall from. The first and last node of the lap always keep both.
 ## Profiles
 
 A **profile** raises the road's cross-section over a stretch: `bank_right`,
-`bank_left`, `bowl`, `hump`, `valley`, up to 60 units high, eased in and
-out over `blend` (default 100). At most 8 per lap.
+`bank_left`, `bowl`, `hump`, `valley`, up to 250 units high (type a number for more than the slider's 60), eased in
+and out over `blend` (default 100).
 
 ## Branches
 
-A **branch** is a second road (route B) that leaves the lap at a fork and
-rejoins it at a merge.
+A **branch** is another road (route B) that leaves the lap at a fork and
+rejoins it at a merge. A track can have as many as you like, one after another
+or side by side.
+
+**More than three roads at one place.** The game follows a machine on three
+roads at one place: the lap's road and two branches. Any further branch there is
+laid as **solid ground**: it looks and drives like the others, but it has no
+rails and cannot be a tube. The Branches panel and the lap strip say which ones
+are. Where such a road touches one with rails, those rails are left out.
+You can also choose it: see [Solid ground](#solid-ground).
 
 - Draw one: **B** in TRACK mode — click the fork on the road, points on the
   ground, then the merge on the road. Backspace drops the last point, Esc
   cancels.
-- Route B's points drag like any others; E adds one.
+- Route B's points drag like any others; E adds one. With the branch selected,
+  drag the blue knobs at its ends to move the fork or the merge.
 - Route B carries its own pads, rails, profiles, tubes, gaps and painted
-  areas. Their positions are distances **along route B from the fork**. In
-  the timeline, pick the branch in the route selector.
+  areas. Their positions are distances **along route B from the fork**. On
+  the lap strip they lie on the branch's bar; a click on the bar puts the cursor
+  on that road.
 - Rails, profiles, tubes and gaps on route B apply only where the two roads
   are apart.
+- The lap's own road keeps its rails stretches beside a branch, and its tubes
+  and profiles where the roads are apart. Where a branch leaves or comes back
+  the road must be flat.
+- A new branch from the menu takes the side of the road that is free.
 - A pad dragged in 3D onto the other road moves to it.
+
+## Solid ground
+
+**Solid ground** is road the game does not follow: a shortcut, a run-off, a wide
+apron beside a corner, a floor under a jump. Any branch and any road beside
+the lap can be laid so, as many as you like. It looks and drives like the
+others and carries pads and strips, but:
+
+- it has **no rails**: a machine can drive off its edges;
+- it **does not count as part of the lap**. A machine's place on the lap is where
+  the lap's road is; a shortcut has to come back to it;
+- it cannot be a tube, and cannot lead to the goal;
+- the computer's racers do not look for it.
+
+Turn it on with **Solid ground** in the road's or the branch's panel, from the
+right-click menu, or with the command *Solid ground on or off*. In the 3D view
+it is green with dashed edges; the roads list and the lap strip say *ground*.
+
+**Rails open by themselves** where ground touches a road at about the same height,
+on the side where it lies. The first and the last node of the lap keep theirs
+(laps would not count), so ground there cannot be driven onto. Ground that
+touches no road opens nothing: reach it by a jump, or add a
+[rails stretch](#rails) yourself. Lay it along the road it should meet: curves
+bow, and a straight strip beside one leaves a hole.
+
+An unfinished lap is not led over ground: its ends are joined past it.
+
+Beside a **tube** of the lap a machine on ground may lose its hover after a
+while: keep long ground beside plain road, raised road or a fork.
+
+### Road that moves
+
+A road (not a branch) laid as solid ground can **move**: a lift, a ferry, a
+drawbridge. It carries the machines that are on it. Turn on **It moves** in its
+panel:
+
+- **Goes by**: from where you drew it to its far end; y is up.
+- **There and back in**: the time for the whole way, in frames (60 are a
+  second), with both waits in it. **Waits at each end** is how long it stands.
+- **Turns °/s**: round its middle.
+- **Once only**: it goes to its far end and stays there.
+
+It starts with the race. Rails open where it touches the lap at either end of
+its way. See it move while the Studio (F6) plays.
+
+A moving road is plain: no pads, strips or looks of the game, and no more
+rails than other ground. A **moving platform** (Studio, *Animate*) is a box that
+does the same, going as far to both sides of its place; machines drive on its
+top and pass through its sides. A track has room for 32 of both together.
 
 ## Open roads and gaps
 
@@ -133,6 +209,10 @@ The lap does not have to be finished to be driven.
   two ends that still touch. Nothing is removed.
 - **Draw road** (N): click points on the ground for a new road; a first
   click on a road end continues that road. Enter finishes.
+  When you draw on from a road's end, a click on its other end closes the
+  loop.
+- While drawing, Backspace or Ctrl+Z drops the last point. Esc puts the drawing
+  away; Ctrl+Z right after brings it back.
 - **Join**: drag one end onto another.
 - **Connect** (J): generates a short road from the selected end to
   the nearest other end, leaving and arriving along both headings.
@@ -159,23 +239,72 @@ When you build an unfinished track, the roads are chained into one lap in
 order, with a gap wherever a road ends. Road ends within 1 unit of each
 other count as joined.
 
+## Start line and goals
+
+**Goals** in the toolbar (also **Track → Start line and goals…**) opens a
+window for where the race starts and ends.
+
+**Start line.** Click the road or select a point, then **Start line here**. The
+game wants every start at the same spot, facing the same way, so the whole
+track is moved and turned; nothing changes its place on the track. It needs
+fairly level road outside tubes, profiles, branches and gaps. On a track made
+from an in-game course the start stays where it is; put the goal elsewhere
+instead.
+
+**Goal.** One of these, also on an in-game course:
+
+- **The start line, every lap**: as in the game.
+- **Somewhere else on the road**: the race is over there. Click the road and
+  **Put it here**, or right-click the road or a point: **Goal here**.
+- **Several goals, each the end of a lap**: for a road that never repeats. It
+  has to come past the start line again, beside, above or below it and in the
+  same direction; you choose which of those places count. **File → New track… →
+  Three goals** is a spiral with three.
+- **The end of a road that leaves the lap**: the lap itself never ends, and
+  whoever gets onto that road wins. Draw a road beside or below the lap; it need
+  not touch it. Under a gap, or off a jump, only some will make it. **New
+  track… → A way out** is one to try.
+
+A line of black and white squares shows each goal in the race (a ring in pipes
+and on cylinders; nothing on raised roads and half pipes).
+
+**One goal is 1 lap.** In the game choose Practice or VS Battle and set the laps
+to 1: the Grand Prix and Time Attack always want 3, and would never end. Build &
+Test sets 1 lap by itself; FZGX-Native up to 0.2.4 cannot, so choose **Menus** as
+its start there and set the laps yourself. Three goals fit every mode. The other racers stay on the lap: none
+of them takes a way out.
+
 ## Importing a road from a retail course
 
 **Import road from a course…** (File menu, toolbar, top of the Assets
-module): pick a course and a from–to stretch of its lap. The stretch
-arrives as ordinary control points following the retail centre line (within
-about 2 units).
+module): pick a course and **Replace my road**. Its whole road takes the place of
+yours, as ordinary control points, with its pads, pits, tubes, branches and
+jumps. What was on your road, its goal too, goes with it. Your sky, scenery,
+objects, designs and settings stay. Undo brings your road back.
 
-- "Put it into the lap" (default) inserts it at the timeline cursor with
-  smooth curves at both ends.
-- Otherwise it snaps onto the selected road end, or lands beside the track
-  selected whole.
-- "Bring the road's own look" (default on) also brings the retail road's
-  models — surface, trim, walls, lines — as a [look](texturing.md#retail-road-looks).
-- A **Road** model dragged from the Assets library does the same for the
-  stretch that model lies along.
-
-Not brought: the source's width changes, rails, tubes, profiles and pads.
+- **With the course's own look** (default on) also brings the course's road
+  models (surface, trim, walls, lines) as a
+  [look](texturing.md#retail-road-looks).
+- Where the course has two or three roads side by side, the others come as
+  [branches](layout-json.md#branches) that lie and widen as the course's do.
+  Where such a road ends in the air, yours slopes down to where it goes
+  on. One that never joins the first road comes as a road of its own, laid as
+  [solid ground](#solid-ground) with its pads: it drives like the course's,
+  but has no barriers.
+- Half pipes, and tubes that grow, narrow or step, come as the course has them.
+- A story chapter that ends far from where it starts comes as a one-way road
+  with its own [goal](#start-line-and-goals); past the goal there is a gap back
+  to the start.
+- A deep drop comes as a jump: the road ends, and goes on below. Where the two
+  roads lean different ways, and for small steps, it slopes down instead.
+- Barriers and jump plates are where the course has them: beside an open edge
+  you can fall, as on the course.
+- The status bar says what could not be brought over exactly.
+- For only a stretch of a course, drag one of its **Road** models from the
+  Assets library: it arrives as a road of its own, which **Insert** makes part
+  of the lap.
+- To begin with a course and everything round it, use **New track… → An in-game
+  course**.
 
 ## Hide
 

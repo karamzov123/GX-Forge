@@ -36,6 +36,12 @@ In Dolphin, "straight in" works by a small patch of the game for the
 test only; nothing is pressed, so it works with any controller. On that
 path the machine is Blue Falcon and the memory card is not read.
 
+## Without sound (🎮 → Muted)
+
+Starts the game silent, FZGX-Native and Dolphin alike, from the next Build &
+Test until you untick it. The volume set in the game or in Dolphin is not
+changed.
+
 ## Controls (🎮 → Test controls)
 
 These are for Dolphin; FZGX-Native uses the controls set in the game itself.
@@ -51,14 +57,18 @@ These are for Dolphin; FZGX-Native uses the controls set in the game itself.
 A built track replaces one retail course slot (Inspect with nothing
 selected → Course → Slot). The picker marks:
 
-- slots whose in-race **minimap** camera frames your track (the minimap is
-  drawn from a fixed camera per slot; if it does not frame the track, the
-  map is wrong or a dot);
+- slots whose in-race **minimap** camera frames your track. This matters only
+  for FZGX-Native and course packs, where each slot's camera is fixed and a
+  track that is too large is cut off. A disc image is not limited: where the
+  slot's camera does not frame the track, the build writes one that does;
 - slots with a **node cap** — the game has code tied to node numbers of
   some courses, so those slots allow fewer nodes (slot 1: 107).
 
 Slot 9 (Half Pipe, Emerald Cup) frames the demo layouts and has no cap.
-The slot also decides the venue: sky, lighting and background scenery.
+The slot also decides the light, and the sky if you have not picked one
+([The sky](modes.md#the-sky)). In the slots of dark venues (Half Pipe is one)
+game models placed from another venue are drawn in their own colours, without
+that light: it would make them red or black.
 
 ## Notices
 
@@ -78,6 +88,15 @@ you pause, restart the grid, click any machine to follow it with the chase
 camera, toggle the 4-lane **AI** overlay, and turn on **Edit AI** to tune
 apex/dash-pull/margin or click and drag waypoints directly on the road
 (saved in `layout.json` and exported into `enemy_line/lineNN.bin`).
+
+A road imported from a course brings the line of that course's racers with it.
+It is followed wherever the road is as it was; around a fork, and where you
+change the road, a new line is made. "Drop" under Edit AI makes all of it new.
+
+The **Machines** page on the start screen tunes the machines of this preview:
+weight, acceleration, top speed, grip, boost and damage. A change shows at
+once, "was …" gives the machine's own value and Reset brings it back. Only the
+preview uses it: the game keeps its own machines.
 
 ## Old builds
 

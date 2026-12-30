@@ -27,10 +27,28 @@ pub struct LayoutPoint {
     pub z: f32,
     #[serde(default)]
     pub bank: f32,
+    /// The road's width here (default: the whole road's); between two points
+    /// it changes evenly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    /// How far up (degrees) the road's cross-section looks here, on a `fine`
+    /// road: 0 on a hill whose cross-sections stand upright, as they do on
+    /// many hills of the in-game courses. Default: along the road.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch: Option<f32>,
+    /// How far (degrees) to the right of the road's way its cross-section
+    /// faces here, on a `fine` road: through a square corner it turns bit by
+    /// bit, as the in-game courses' do, though the road itself turns at once.
+    /// Machines are steered by it. Default: along the road.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Layout {
+    /// The in-game course this track was made from (see [`crate::course`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub course: Option<crate::course::CourseStart>,
     /// The lap road: it carries the start line and every item.
     pub points: Vec<LayoutPoint>,
     /// The lap road has two ends: `points` run from its first end to its
@@ -42,9 +60,22 @@ pub struct Layout {
     /// negative before it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub start: usize,
+    /// The roads follow their points closely, as a converted course's do:
+    /// they roll the short way from each point to the next, whatever way they
+    /// face, and their curves have keys where they need them (see
+    /// [`crate::fine`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fine: bool,
     /// Roads that are not the lap road.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roads: Vec<Road>,
+    /// Where the race ends, when that is not the start line after a lap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<crate::goal::Goal>,
+    /// A raced lap ([`Layout::drivable`]) with a road out to the goal: where
+    /// its parts are. Never saved.
+    #[serde(skip)]
+    pub way: Option<crate::goal::Way>,
     /// Put a jump plate across the road just before every gap that
     /// [`Layout::drivable`] makes, so the gap can be crossed (raced: g7).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -440,9 +471,6 @@ pub struct DesignUse {
     pub hidden: bool,
 }
 
-/// The most designs and uses a layout holds.
-pub const MAX_DESIGNS: usize = 16;
-pub const MAX_DESIGN_USES: usize = 32;
 
 /// A stretch of the lap road drawn with a retail road's own models
 /// (surface, trim, walls, lines) in place of the generated road: the
@@ -455,6 +483,13 @@ pub struct RoadLook {
     pub source_from: f32,
     pub source_to: f32,
     pub at: f32,
+    /// How long it is on this lap (default: as long as the retail stretch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laid: Option<f32>,
+    /// Where places of the retail stretch come to lie, as shares of its
+    /// length and of the length laid, both rising (default: evenly).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<[f32; 2]>,
     /// Laid back to front: the retail stretch's end at `at` (a road joined
     /// or raced the other way round keeps its look).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -470,7 +505,18 @@ impl RoadLook {
     }
 
     pub fn length(&self) -> f32 {
-        self.source_to - self.source_from
+        self.laid.unwrap_or(self.source_to - self.source_from)
+    }
+
+    /// What place of its course's lap lies at distance `d` of this road.
+    pub fn source_at(&self, d: f32) -> f32 {
+        let laid = ((d - self.at) / self.length().max(1e-3)).clamp(0.0, 1.0);
+        self.source_from + along_marks(&self.marks, if self.reversed { 1.0 - laid } else { laid }, 1) * (self.source_to - self.source_from)
+    }
+
+    /// Retail units for each unit of this road.
+    fn stretch(&self) -> f32 {
+        (self.source_to - self.source_from) / self.length().max(1e-3)
     }
 
     /// This look on its road turned end for end (`length` the road's).
@@ -485,6 +531,23 @@ impl RoadLook {
         let part = (edge - self.at).clamp(0.0, self.length());
         let (mut first, mut second) = (self.clone(), self.clone());
         second.at = edge;
+        if self.laid.is_some() {
+            first.laid = Some(part);
+            second.laid = Some(self.length() - part);
+        }
+        let mut part = part * self.stretch();
+        if !self.marks.is_empty() {
+            // The cut as shares of the stretch and of the length laid, from
+            // the stretch's start.
+            let laid = (edge - self.at) / self.length().max(1e-3);
+            let laid = (if self.reversed { 1.0 - laid } else { laid }).clamp(0.0, 1.0);
+            let own = along_marks(&self.marks, laid, 1);
+            let whole = self.source_to - self.source_from;
+            part = if self.reversed { 1.0 - own } else { own } * whole;
+            let low = self.marks.iter().filter(|m| m[1] < laid - 1e-4).map(|m| [m[0] / own, m[1] / laid]).collect();
+            let high = self.marks.iter().filter(|m| m[1] > laid + 1e-4).map(|m| [(m[0] - own) / (1.0 - own), (m[1] - laid) / (1.0 - laid)]).collect();
+            (first.marks, second.marks) = if self.reversed { (high, low) } else { (low, high) };
+        }
         if self.reversed {
             // Laid backwards: the part before the cut is the stretch's end.
             first.source_from = self.source_to - part;
@@ -495,6 +558,24 @@ impl RoadLook {
         }
         (first, second)
     }
+}
+
+/// `value`, a share on side `side` of `marks` (see [`RoadLook::marks`]), on
+/// their other side.
+pub(crate) fn along_marks(marks: &[[f32; 2]], value: f32, side: usize) -> f32 {
+    let i = marks.partition_point(|m| m[side] <= value);
+    let (a, b) = (i.checked_sub(1).map_or([0.0; 2], |i| marks[i]), marks.get(i).copied().unwrap_or([1.0; 2]));
+    let share = ((value - a[side]) / (b[side] - a[side]).max(1e-6)).clamp(0.0, 1.0);
+    a[1 - side] + (b[1 - side] - a[1 - side]) * share
+}
+
+/// What is left of `from`–`to` when `cut_from`–`cut_to` is taken out: the
+/// part before and the part after, each only when it is `least` or longer.
+fn outside(from: f32, to: f32, cut_from: f32, cut_to: f32, least: f32) -> Vec<(f32, f32)> {
+    if to <= cut_from || cut_to <= from {
+        return vec![(from, to)];
+    }
+    [(from, cut_from), (cut_to, to)].into_iter().filter(|(a, b)| b - a >= least).collect()
 }
 
 /// Cut every look that lies across `edge` in two there (each part 20
@@ -514,8 +595,6 @@ pub fn split_looks(looks: &mut Vec<RoadLook>, edge: f32) {
     *looks = out;
 }
 
-/// The most retail road looks a layout holds.
-pub const MAX_LOOKS: usize = 8;
 
 /// An area of the lap road drawn with its own texture, as a retail road
 /// model's extra submeshes are (its own material over part of the road):
@@ -541,8 +620,6 @@ pub struct Paint {
 
 /// How far a painted area is drawn above the road it lies on.
 pub const PAINT_LIFT: f32 = 0.3;
-/// The most painted areas a layout holds.
-pub const MAX_PAINT: usize = 32;
 
 fn is_zero(value: &usize) -> bool {
     *value == 0
@@ -562,6 +639,18 @@ pub struct Road {
     /// Kept but not built (the editor's Hide).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Its end is the goal: it leaves the closed lap, and a race ends there
+    /// (see [`crate::goal`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal: bool,
+    /// Laid as solid ground where it lies: driven like any road, but fixed
+    /// collision that the game does not follow, without rails. It is no
+    /// part of the lap and never bridged in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ground: bool,
+    /// Solid ground only: it moves while a race runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<crate::motion::Motion>,
     /// What lies on this road, by distance from its first point: a piece
     /// cut from the lap road keeps its pads, tubes, rails and profiles
     /// here, and [`Layout::drivable`] races them.
@@ -718,10 +807,6 @@ impl Layout {
     }
 }
 
-/// Most free roads one layout may hold.
-pub const MAX_ROADS: usize = 32;
-/// Most control points over all roads.
-pub const MAX_POINTS: usize = 512;
 
 /// One retail model placed in a course: model `model` of stage `stNN`
 /// `stage`, its pivot (the centre of its bottom: the middle of its bounding
@@ -731,7 +816,7 @@ pub const MAX_POINTS: usize = 512;
 pub struct PlacedModel {
     /// Source course id (the `stNN` stage it comes from).
     pub stage: u8,
-    /// Its name in that stage's GMA.
+    /// Its name in that stage's GMA, or in the archive of its venue.
     pub model: String,
     pub position: [f32; 3],
     /// Turn about +y, degrees.
@@ -826,14 +911,12 @@ fn default_scale() -> f32 {
     1.0
 }
 
-/// Most scenery models one layout may place.
-pub const MAX_SCENERY: usize = 32;
 /// Default world units one barrier-texture repeat covers along the barrier.
 pub const DEFAULT_BARRIER_TILE: f32 = 64.0;
 
-/// Largest bank at a control point, in degrees either way: two whole
-/// rolls, so the road can run upside down (180°) or roll over and back.
-pub const MAX_BANK: f32 = 720.0;
+/// Largest bank at a control point, in degrees either way: twenty whole
+/// rolls. Only a check against mistyped numbers.
+pub const MAX_BANK: f32 = 7200.0;
 
 /// Fastest roll the owner raced comfortably: 360° over 1600 units
 /// (rung 3g; 360° over 800 was too tight).
@@ -1120,6 +1203,88 @@ pub struct LayoutIssue {
 }
 
 impl Layout {
+    /// Take off the lap road, from `from` to `to`, the designs and the
+    /// retail road looks it is drawn with; what lies further on stays. (The
+    /// two are never drawn on one stretch: a build would draw both.)
+    pub fn clear_road_look(&mut self, from: f32, to: f32) {
+        let uses = std::mem::take(&mut self.design_uses);
+        self.design_uses = uses
+            .into_iter()
+            .flat_map(|used| {
+                let kept = if used.hidden { vec![(used.from, used.to)] } else { outside(used.from, used.to, from, to, 4.0) };
+                kept.into_iter().map(move |(from, to)| DesignUse { from, to, ..used.clone() })
+            })
+            .collect();
+        let looks = std::mem::take(&mut self.looks);
+        self.looks = looks
+            .into_iter()
+            .flat_map(|look| {
+                let (start, end) = look.span();
+                let kept = if look.hidden { vec![(start, end)] } else { outside(start, end, from, to, 20.0) };
+                kept.into_iter().map(move |(a, b)| look.split(a).1.split(b).0)
+            })
+            .collect();
+    }
+
+    /// What this track holds that the editor keeps and draws but no build
+    /// writes into the game yet, in words for the user.
+    pub fn preview_only(&self) -> Vec<&'static str> {
+        let studio = &self.studio;
+        let shown = || self.retail_scenery.iter().filter(|m| !m.hidden);
+        [
+            ("spotlights", !studio.spotlights.is_empty()),
+            ("sun flares", !studio.sun_flares.is_empty()),
+            ("rain and particles", studio.weather.rain_enabled || studio.weather.mote_preset != crate::stage_studio::MotePreset::None),
+            ("track and racer lighting", studio.lighting.custom_enabled),
+            ("solid objects and landmines", shown().any(|m| m.behavior.solid || m.behavior.landmine)),
+            ("animation of .glb models", self.scenery.iter().any(|s| !s.behavior.is_default())),
+        ]
+        .into_iter()
+        .filter_map(|(name, there)| there.then_some(name))
+        .collect()
+    }
+}
+
+impl Layout {
+    /// A closed lap through `points` with nothing on it.
+    pub fn bare(points: Vec<LayoutPoint>, width: f32) -> Layout {
+        Layout {
+            course: None,
+            points,
+            width,
+            node_spacing: default_node_spacing(),
+            key_spacing: default_key_spacing(),
+            max_nodes: None,
+            open: false,
+            start: 0,
+            fine: false,
+            roads: Vec::new(),
+            goal: None,
+            way: None,
+            jump_at_ends: false,
+            gaps: Vec::new(),
+            spline: SplineKind::default(),
+            effects: Default::default(),
+            sections: Vec::new(),
+            rails: Vec::new(),
+            profiles: Vec::new(),
+            branches: Vec::new(),
+            road_texture: None,
+            road_texture_tile: None,
+            barrier_texture: None,
+            barrier_texture_tile: None,
+            scenery: Vec::new(),
+            retail_scenery: Vec::new(),
+            paint: Vec::new(),
+            looks: Vec::new(),
+            designs: Vec::new(),
+            design_uses: Vec::new(),
+            ai_line: Default::default(),
+            atmosphere: Default::default(),
+            studio: Default::default(),
+        }
+    }
+
     /// This layout with `max_nodes` lowered to `node_cap`, as
     /// `generate-layout --slot` does for the destination slot.
     pub fn capped(&self, node_cap: Option<usize>) -> Layout {
@@ -1143,6 +1308,9 @@ impl Layout {
             issues.push(error(format!("This track can't be built: {problem}.")));
             return (issues, None);
         }
+        if self.is_course_road() {
+            return (issues, None);
+        }
         // An incomplete track is raced with gaps (see `drivable`); the notes say how.
         let (drive, notes) = match self.drivable() {
             Ok(result) => result,
@@ -1154,16 +1322,26 @@ impl Layout {
         issues.extend(notes.into_iter().map(|message| LayoutIssue { severity: Severity::Warning, message }));
         let track = match drive.capped(node_cap).track() {
             Ok(track) => track,
+            Err(_) if drive.way.is_some() && node_cap.is_some() && drive.track().is_ok() => {
+                issues.push(error(format!("This course slot {}: too few for the lap and the road to the goal. Choose another slot under Build & Test: most have no such limit.", node_cap.map_or(String::new(), |cap| format!("allows {cap} pieces of road")))));
+                return (issues, None);
+            }
             Err(problem) => {
                 issues.push(error(format!("This track can't be built: {problem}.")));
                 return (issues, None);
             }
         };
+        issues.extend(drive.goal_problems(&track).into_iter().map(error));
+        if self.is_one_way() {
+            issues.push(LayoutIssue { severity: Severity::Info, message: "One goal: the race is over after 1 lap. In the game choose Practice or VS Battle and set the laps to 1 (the Grand Prix and Time Attack always want 3).".into() });
+        }
         // Gaps a machine does not get across (raced g8, rg1: 250–270 units
         // to a road level or lower is crossed; a far end 32 higher is not).
         {
             let caution = |what: String, gap: &crate::generate::GapSection, near: [f32; 3], far: [f32; 3]| {
-                let (long, rise) = (gap.to - gap.from, far[1] - near[1]);
+                let (across, rise) = ((far[0] - near[0]).hypot(far[2] - near[2]), far[1] - near[1]);
+                // (Down a cliff it is long, but what counts is how far across.)
+                let long = if -rise > across { across } else { gap.to - gap.from };
                 let why = if rise > 2.0 {
                     format!("its far end is {rise:.0} higher than where the road stops")
                 } else if long > MAX_RACED_GAP {
@@ -1173,7 +1351,7 @@ impl Layout {
                 };
                 Some(LayoutIssue { severity: Severity::Warning, message: format!("{what} is not likely to be jumped: {why}. Lower the far end, raise the near one, or shorten it.") })
             };
-            for gap in &drive.gaps {
+            for gap in drive.gaps.iter().filter(|gap| drive.way.is_none_or(|way| gap.to < way.lap)) {
                 if let [near, far] = track.centre_positions(&[gap.from, gap.to])[..] {
                     issues.extend(caution(format!("The gap at {:.0}", gap.from), gap, near, far));
                 }
@@ -1194,6 +1372,21 @@ impl Layout {
             issues.push(LayoutIssue { severity: Severity::Info, message: format!("Raced lap, gaps included: {:.0} units, {} nodes{cap}.", track.lap_length(), track.times.len() - 1) });
             return (issues, None);
         }
+        // What is shown is the lap itself, without the road that leaves it.
+        let track = match drive.way {
+            Some(_) => {
+                let mut lap = self.clone();
+                lap.roads.iter_mut().for_each(|road| road.goal = false);
+                match lap.drivable().and_then(|(lap, _)| lap.capped(node_cap).track()) {
+                    Ok(lap) => lap,
+                    Err(problem) => {
+                        issues.push(error(format!("This track can't be built: {problem}.")));
+                        return (issues, None);
+                    }
+                }
+            }
+            None => track,
+        };
         if let Err(problem) = track.surface_polygons(&self.active().effects) {
             issues.push(error(format!("A boost pad, recover strip or surface can't be placed: {problem}.")));
         }
@@ -1203,7 +1396,8 @@ impl Layout {
             let (a, b) = (self.points[i], self.points[(i + 1) % n]);
             let gap = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)).sqrt();
             let turn = (b.bank - a.bank).abs();
-            if turn > 1.0 && turn / gap.max(1.0) * 100.0 > MAX_ROLL_PER_100 {
+            // (On a fine road two banks say nothing of the roll between them.)
+            if !self.fine && turn > 1.0 && turn / gap.max(1.0) * 100.0 > MAX_ROLL_PER_100 {
                 issues.push(warning(format!(
                     "Points {i}–{}: the road rolls {turn:.0}° over {gap:.0} units, which may be too fast to drive. Up to about {MAX_ROLL_PER_100}° per 100 units is known to work: move the points apart or lower the bank.",
                     (i + 1) % n
@@ -1237,10 +1431,6 @@ impl Layout {
             }
         }
         let tile_ok = |v: f32| v.is_finite() && (1.0..=100_000.0).contains(&v);
-        let painted = self.paint.len() + self.branches.iter().map(|b| b.paint.len()).sum::<usize>();
-        if painted > MAX_PAINT {
-            problems.push(format!("{painted} painted areas; at most {MAX_PAINT}"));
-        }
         let lap = self.paint.iter().enumerate().map(|(i, paint)| (format!("{}", i + 1), paint));
         let routes = self.branches.iter().enumerate().flat_map(|(k, b)| b.paint.iter().enumerate().map(move |(i, paint)| (format!("{} on branch {}'s road", i + 1, k + 1), paint)));
         for (n, paint) in lap.chain(routes) {
@@ -1259,9 +1449,6 @@ impl Layout {
             if paint.adjust.is_some_and(|adjust| !adjust.is_sound()) {
                 problems.push(format!("painted area {n}: its colour adjustment is out of range"));
             }
-        }
-        if self.designs.len() > MAX_DESIGNS || self.design_uses.len() > MAX_DESIGN_USES {
-            problems.push(format!("at most {MAX_DESIGNS} designs and {MAX_DESIGN_USES} places they are used"));
         }
         if self.design_uses.iter().any(|used| used.adjust.is_some_and(|adjust| !adjust.is_sound())) {
             problems.push("a design's colour adjustment on a stretch is out of range".into());
@@ -1285,21 +1472,26 @@ impl Layout {
                 problems.push(format!("design use {}: it runs forward, 4 units or more", i + 1));
             }
         }
-        if self.looks.len() > MAX_LOOKS {
-            problems.push(format!("{} retail road looks; at most {MAX_LOOKS}", self.looks.len()));
-        }
-        for (i, look) in self.looks.iter().enumerate() {
-            let n = i + 1;
-            let (from, to) = look.span();
-            // (`at` may be before the start line on an open lap road.)
-            if ![look.source_from, look.source_to, look.at].iter().all(|v| v.is_finite()) || look.source_from < 0.0 || look.source_to - look.source_from < 20.0 {
-                problems.push(format!("retail road look {n}: it runs forward, 20 units or more, from inside its course's lap"));
-            }
-            if !(1..=MAX_STAGE).contains(&look.stage) {
-                problems.push(format!("retail road look {n}: stage {} is not 1 to {MAX_STAGE}", look.stage));
-            }
-            if !look.hidden && self.looks[..i].iter().filter(|o| !o.hidden).any(|o| o.span().0 < to && from < o.span().1) {
-                problems.push(format!("retail road look {n} overlaps an earlier one"));
+        // (Those of other roads are checked once they are part of the lap.)
+        let ground = self.roads.iter().enumerate().filter(|(_, road)| road.ground && !road.hidden);
+        for (on, looks) in std::iter::once((String::new(), &self.looks)).chain(ground.map(|(r, road)| (format!(" on road {}", r + 1), &road.items.looks))) {
+            for (i, look) in looks.iter().enumerate() {
+                let n = format!("{}{on}", i + 1);
+                let (from, to) = look.span();
+                // (`at` may be before the start line on an open lap road.)
+                if ![look.source_from, look.source_to, look.at].iter().all(|v| v.is_finite()) || look.source_from < 0.0 || look.source_to - look.source_from < 20.0 || look.laid.is_some_and(|l| !(l.is_finite() && l >= 20.0)) {
+                    problems.push(format!("retail road look {n}: it runs forward, 20 units or more, from inside its course's lap"));
+                }
+                let mut last = [0.0; 2];
+                if !look.marks.iter().all(|mark| (0..2).all(|k| mark[k] > std::mem::replace(&mut last[k], mark[k]) && mark[k] < 1.0)) {
+                    problems.push(format!("retail road look {n}: its marks rise, between 0 and 1"));
+                }
+                if !(1..=MAX_STAGE).contains(&look.stage) {
+                    problems.push(format!("retail road look {n}: stage {} is not 1 to {MAX_STAGE}", look.stage));
+                }
+                if !look.hidden && looks[..i].iter().filter(|o| !o.hidden).any(|o| o.span().0 < to && from < o.span().1) {
+                    problems.push(format!("retail road look {n} overlaps an earlier one"));
+                }
             }
         }
         if self.road_texture_tile.is_some_and(|tile| !tile.iter().all(|&v| tile_ok(v))) {
@@ -1307,9 +1499,6 @@ impl Layout {
         }
         if self.barrier_texture_tile.is_some_and(|v| !tile_ok(v)) {
             problems.push("barrier_texture_tile must be a length between 1 and 100000".into());
-        }
-        if self.scenery.len() > MAX_SCENERY {
-            problems.push(format!("{} scenery models; at most {MAX_SCENERY}", self.scenery.len()));
         }
         for (i, item) in self.scenery.iter().enumerate() {
             let n = i + 1;
@@ -1322,9 +1511,6 @@ impl Layout {
             } else if !(item.scale.is_finite() && item.scale > 0.0 && item.scale <= 1000.0) {
                 problems.push(format!("scenery {n}: scale must be greater than 0 and at most 1000"));
             }
-        }
-        if self.retail_scenery.len() > MAX_SCENERY {
-            problems.push(format!("{} retail scenery models; at most {MAX_SCENERY}", self.retail_scenery.len()));
         }
         for (i, item) in self.retail_scenery.iter().enumerate() {
             let n = i + 1;
@@ -1363,6 +1549,10 @@ impl Layout {
     /// heading θ from −z; the 60° bound (at least half) is a conservative guard,
     /// not a measured limit.
     pub fn check_grid_start(&self) -> Result<(), GenerateError> {
+        if self.is_course_road() {
+            // The course's own start line: `refit::apply` holds it in place.
+            return Ok(());
+        }
         let start = self.points.get(self.start).ok_or(GenerateError::Parameter("points"))?;
         if start.x.abs() > 1e-3 || start.z.abs() > 1e-3 {
             return Err(GenerateError::GridStart(format!("is at x {}, z {}", start.x, start.z)));
@@ -1386,7 +1576,7 @@ impl Layout {
     /// with ends 2 or more, neighbours at least a unit apart.
     fn check_points(points: &[LayoutPoint], open: bool) -> Result<(), GenerateError> {
         let n = points.len();
-        if !(if open { 2 } else { 3 }..=MAX_POINTS).contains(&n) {
+        if n < if open { 2 } else { 3 } {
             return Err(GenerateError::Parameter("points"));
         }
         if points.iter().any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite() && p.bank.is_finite())) {
@@ -1396,7 +1586,10 @@ impl Layout {
             return Err(GenerateError::Parameter("point coordinates (|x|, |y|, |z| at most 50,000)"));
         }
         if points.iter().any(|p| p.bank.abs() > MAX_BANK) {
-            return Err(GenerateError::Parameter("bank (within ±720°)"));
+            return Err(GenerateError::Parameter("bank (within ±7200°)"));
+        }
+        if points.iter().any(|p| p.width.is_some_and(|w| !(w.is_finite() && w > 0.0 && w <= 1000.0))) {
+            return Err(GenerateError::Parameter("a point's width (above 0, at most 1000)"));
         }
         for i in 0..if open { n - 1 } else { n } {
             let (a, b) = (points[i], points[(i + 1) % n]);
@@ -1410,15 +1603,19 @@ impl Layout {
     /// Whether every road and setting is within bounds (open and free
     /// roads included; see [`Layout::track`] for what can be built).
     pub fn check(&self) -> Result<(), GenerateError> {
-        Self::check_points(&self.points, self.open)?;
+        match self.course.as_ref().and_then(|course| course.road.as_ref()) {
+            // In-game courses turn on the spot and roll several times over:
+            // the bounds of drawn roads are not theirs.
+            Some(road) => {
+                let sound = |p: &LayoutPoint| p.bank.is_finite() && [p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORDINATE);
+                if self.open || self.points.len() < 4 || !road.fits(self.points.len()) || !self.points.iter().all(sound) {
+                    return Err(GenerateError::Parameter("the course's road points"));
+                }
+            }
+            None => Self::check_points(&self.points, self.open)?,
+        }
         if self.start >= self.points.len() || (!self.open && self.start != 0) {
             return Err(GenerateError::Parameter("start"));
-        }
-        if self.roads.len() > MAX_ROADS {
-            return Err(GenerateError::Parameter("roads (at most 32)"));
-        }
-        if self.points.len() + self.roads.iter().map(|road| road.points.len()).sum::<usize>() > MAX_POINTS {
-            return Err(GenerateError::Parameter("points (at most 512 over all roads)"));
         }
         for road in &self.roads {
             Self::check_points(&road.points, !road.closed)?;
@@ -1439,6 +1636,18 @@ impl Layout {
         Ok(())
     }
 
+    /// `road` as it is now, from its first point, sampled about every `step`
+    /// units.
+    pub fn path_of(&self, road: crate::roads::RoadId, step: f32) -> Option<RoadPath> {
+        let (points, closed) = self.road(road)?;
+        self.path_through(road, points, closed, step)
+    }
+
+    /// The path `road` would have through other `points`.
+    pub fn path_through(&self, road: crate::roads::RoadId, points: &[LayoutPoint], closed: bool, step: f32) -> Option<RoadPath> {
+        sampled(points, closed, self.spline, self.road_width(road), step, self.fine)
+    }
+
     /// The curve time of each control point (point 0 at 0): time runs in
     /// proportion to arc length along the centreline (see [`Layout::track`]).
     pub fn point_times(&self) -> Result<Vec<f32>, GenerateError> {
@@ -1452,6 +1661,15 @@ impl Layout {
             return Err(GenerateError::Parameter("points"));
         }
         Ok((0..self.points.len()).map(|i| (table[i * TABLE_STEPS].1 / length * f64::from(LOOP_TIME)) as f32).collect())
+    }
+
+    /// The branches (their places in the list) whose roads are laid as solid
+    /// ground, because two others already run beside the lap's road there:
+    /// the game follows three roads at one place
+    /// ([`crate::generate::ROADS_BESIDE`]).
+    pub fn ground_branches(&self) -> Vec<usize> {
+        let shown: Vec<(usize, &crate::generate::Branch)> = self.branches.iter().enumerate().filter(|(_, b)| !b.hidden).collect();
+        crate::generate::laid_as_ground(&shown.iter().map(|(_, b)| *b).collect::<Vec<_>>()).into_iter().map(|i| shown[i].0).collect()
     }
 
     /// This layout without its hidden items: what is built and raced.
@@ -1504,24 +1722,46 @@ impl Layout {
         self.check()?;
         let mut notes = Vec::new();
         let mut out = self.clone();
-        out.roads.clear();
-        let loops = self.roads.iter().filter(|road| !road.hidden && road.closed).count();
+        out.roads.retain(|road| road.ground && !road.hidden);
+        let loops = self.roads.iter().filter(|road| road.is_raced() && road.closed).count();
+        let plate = |gap: &crate::generate::GapSection| crate::generate::SurfacePatch {
+            layer: gx_formats::coli_layout::SURFACE_JUMP,
+            from: gap.from - JUMP_PLATE - 5.0,
+            to: gap.from - 5.0,
+            lateral: 0.0,
+            width: self.width * 0.94,
+            hidden: false,
+        };
+        if let Some(road) = self.goal_road() {
+            let (open, place) = self.with_way(road)?;
+            let (mut lap, _, trace) = open.drivable_traced()?;
+            let raced = trace.roads.first().ok_or(GenerateError::Parameter("roads"))?;
+            let way = place(&raced.raced);
+            lap.gaps.extend(self.gaps.iter().copied());
+            lap.gaps.sort_by(|a, b| a.from.total_cmp(&b.from));
+            lap.way = Some(way);
+            if self.jump_at_ends {
+                lap.effects.surfaces.extend(self.gaps.iter().map(plate));
+                lap.jump_at_ends = true;
+                lap.route_jump_plates(&mut notes);
+            }
+            notes.push(format!("The goal is at the end of road {}, which leaves the lap at {:.0}. The lap itself never ends: race it with 1 lap.", road + 1, way.leaves));
+            lap.roads = out.roads;
+            let others = self.roads.iter().enumerate().filter(|(i, r)| *i != road && r.is_raced()).count();
+            if others > 0 {
+                notes.push(format!("{others} other road(s) are left out of the race."));
+            }
+            return Ok((lap, notes, trace));
+        }
         if !self.open {
-            let loose = self.roads.iter().filter(|road| !road.hidden).count();
+            let loose = self.roads.iter().filter(|road| road.is_raced()).count();
             if loose > 0 {
                 notes.push(format!("{loose} road(s) are not joined to the lap and are left out of the race. Join them to the lap, or cut the lap so they are bridged in."));
             }
             // The author's own gaps on a closed lap get the same jump plates.
             if self.jump_at_ends && !self.gaps.is_empty() {
                 for gap in &self.gaps {
-                    out.effects.surfaces.push(crate::generate::SurfacePatch {
-                        layer: gx_formats::coli_layout::SURFACE_JUMP,
-                        from: gap.from - JUMP_PLATE - 5.0,
-                        to: gap.from - 5.0,
-                        lateral: 0.0,
-                        width: self.width * 0.94,
-                        hidden: false,
-                    });
+                    out.effects.surfaces.push(plate(gap));
                 }
                 notes.push(format!("A jump plate is placed before each of the {} gap(s).", self.gaps.len()));
             }
@@ -1536,9 +1776,9 @@ impl Layout {
         let mut points: Vec<LayoutPoint> = self.points[self.start..].to_vec();
         let mut bridges = Vec::new(); // index of the point each gap starts at
         let (mut bridged, mut touching) = (0, 0);
-        let mut rest: Vec<Vec<LayoutPoint>> = self.roads.iter().filter(|road| !road.hidden && !road.closed).map(|road| road.points.clone()).collect();
-        let mut rest_items: Vec<RoadItems> = self.roads.iter().filter(|road| !road.hidden && !road.closed).map(|road| road.items.clone()).collect();
-        let mut rest_index: Vec<usize> = (0..self.roads.len()).filter(|&r| !self.roads[r].hidden && !self.roads[r].closed).collect();
+        let mut rest: Vec<Vec<LayoutPoint>> = self.roads.iter().filter(|road| road.is_raced() && !road.closed).map(|road| road.points.clone()).collect();
+        let mut rest_items: Vec<RoadItems> = self.roads.iter().filter(|road| road.is_raced() && !road.closed).map(|road| road.items.clone()).collect();
+        let mut rest_index: Vec<usize> = (0..self.roads.len()).filter(|&r| self.roads[r].is_raced() && !self.roads[r].closed).collect();
         // Every chained road: (its index, first point's index in the chain, its points, back to front, with items).
         let mut chained: Vec<(usize, usize, Vec<LayoutPoint>, bool, bool)> = Vec::new();
         // Each chained road's items with the index its first point has in the chain.
@@ -1550,6 +1790,7 @@ impl Layout {
                 .iter()
                 .enumerate()
                 .flat_map(|(i, road)| [(i, false, apart(&end, &road[0])), (i, true, apart(&end, &road[road.len() - 1]))])
+                .filter(|end| self.way.is_none() || !end.1)
                 .min_by(|a, b| a.2.total_cmp(&b.2))
                 .ok_or(GenerateError::Parameter("roads"))?;
             let mut road = rest.remove(index);
@@ -1559,6 +1800,7 @@ impl Layout {
                 road.reverse();
                 for p in &mut road {
                     p.bank = -p.bank;
+                    p.pitch = p.pitch.map(|pitch| -pitch);
                 }
                 if items.has_fixed() {
                     notes.push(format!("{} item(s) on a road raced back to front are left out (join that road the other way round).", items.len()));
@@ -1645,6 +1887,9 @@ impl Layout {
         out.profiles.retain(|i| on(i.from) && on(i.to));
         out.looks.retain(|i| on(i.span().0) && on(i.span().1 - 1.0));
         out.branches.retain(|i| on(i.from) && on(i.to));
+        if let Some(goal) = out.goal.take_if(|goal| goal.distances().iter().any(|&at| !on(at))) {
+            notes.push(format!("{} goal(s) lie beyond the road's ends: the race ends at the start line.", goal.distances().len()));
+        }
         for d in out.lap_distances_mut() {
             *d = place(*d);
         }
@@ -1670,14 +1915,7 @@ impl Layout {
             // Race g7: a plate over the last 70 units sent the machine 90
             // units up and across a 250-unit gap; a ramp alone did not.
             for gap in &gaps {
-                out.effects.surfaces.push(crate::generate::SurfacePatch {
-                    layer: gx_formats::coli_layout::SURFACE_JUMP,
-                    from: gap.from - JUMP_PLATE - 5.0,
-                    to: gap.from - 5.0,
-                    lateral: 0.0,
-                    width: self.width * 0.94,
-                    hidden: false,
-                });
+                out.effects.surfaces.push(plate(gap));
             }
             notes.push(format!("A jump plate is placed before each of the {} gap(s).", gaps.len()));
         }
@@ -1714,11 +1952,20 @@ impl Layout {
     /// Build the generated track (hidden sections and rail stretches are
     /// left out; see [`Layout::active`]).
     pub fn track(&self) -> Result<GeneratedTrack, GenerateError> {
+        self.track_with(&|_| {})
+    }
+
+    /// [`Self::track`], its bare road put through `change` before tubes,
+    /// barriers, raised road and branches are made of it.
+    pub(crate) fn track_with(&self, change: &dyn Fn(&mut GeneratedTrack)) -> Result<GeneratedTrack, GenerateError> {
         self.check()?;
         if self.open {
             return Err(GenerateError::OpenLap);
         }
-        let loose = self.roads.iter().filter(|road| !road.hidden).count();
+        if self.is_course_road() {
+            return Err(GenerateError::CourseRoad);
+        }
+        let loose = self.roads.iter().filter(|road| road.is_raced()).count();
         if loose > 0 {
             return Err(GenerateError::LooseRoads(loose));
         }
@@ -1762,7 +2009,14 @@ impl Layout {
         let mut roll = Vec::new();
         let (mut yaw_unwrapped, mut last_yaw) = (0.0f64, None::<f64>);
         let mut any_bank = false;
-        for i in 0..=keys {
+        if self.fine {
+            let at = |s: f64| spline.eval(u_at(s.rem_euclid(length)));
+            let distances: Vec<f64> = (0..self.points.len()).map(|i| table[(i * TABLE_STEPS).min(table.len() - 1)].1).collect();
+            let roll_of = crate::fine::Roll::new(at, &self.points, &distances, length, true);
+            (channels, roll) = crate::fine::keys(at, &roll_of, &self.points, &self.gaps.iter().map(|g| (f64::from(g.from), f64::from(g.to))).collect::<Vec<_>>(), &distances, length, f64::from(LOOP_TIME));
+            any_bank = true;
+        }
+        for i in (0..=keys).take_while(|_| !self.fine) {
             let s = length * i as f64 / keys as f64;
             let t = if i == keys { f64::from(LOOP_TIME) } else { s * time_per_length };
             let (value, tangent, yaw, pitch) = frame(s);
@@ -1788,20 +2042,25 @@ impl Layout {
         // Gaps: the road narrows to a sliver and loses its rails.
         let mut gaps = self.gaps.clone();
         gaps.sort_by(|a, b| a.from.total_cmp(&b.from));
-        let mut width_keys = vec![constant_key(0.0, self.width)];
+        let widths = Widths::along(&self.points, self.width, &(0..self.points.len()).map(|i| table[(i * TABLE_STEPS).min(table.len() - 1)].1).collect::<Vec<_>>(), Some(length));
+        let mut width_keys = Vec::new();
         let mut previous = 0.0f32;
         for gap in &gaps {
-            let fits = gap.from.is_finite() && gap.to.is_finite() && gap.from > previous && f64::from(gap.to) < length && gap.to - gap.from >= crate::generate::MIN_SECTION;
+            let fits = gap.from.is_finite() && gap.to.is_finite() && gap.from > previous && f64::from(gap.to) < length && gap.to - gap.from >= crate::generate::SHORTEST;
             if !fits {
                 return Err(GenerateError::Parameter("gaps (sorted, apart, at least 100 long, inside the lap)"));
             }
             let taper = crate::generate::GAP_TAPER;
-            for (d, value) in [(gap.from, self.width), (gap.from + taper, crate::generate::GAP_WIDTH), (gap.to - taper, crate::generate::GAP_WIDTH), (gap.to, self.width)] {
-                width_keys.push(constant_key((f64::from(d) * time_per_length) as f32, value));
+            width_keys.extend(widths.keys(f64::from(previous), f64::from(gap.from), time_per_length));
+            for d in [gap.from + taper, gap.to - taper] {
+                width_keys.push(constant_key((f64::from(d) * time_per_length) as f32, crate::generate::GAP_WIDTH));
             }
             previous = gap.to;
         }
-        width_keys.push(constant_key(LOOP_TIME, self.width));
+        width_keys.extend(widths.keys(f64::from(previous), length, time_per_length));
+        if let Some(last) = width_keys.last_mut() {
+            last.time = LOOP_TIME;
+        }
         let width = Channel { keys: width_keys };
         let mut path = SegmentCurves::default();
         for (index, keys) in channels.into_iter().enumerate() {
@@ -1819,21 +2078,84 @@ impl Layout {
             path.channels[0] = width;
             SegmentChain { segments: vec![path], leaf_flags: 0 }
         };
+        // (Where a tube changes size there is a node more: room for them is
+        // kept, up to a third of what there may be.)
+        let changes: usize = self.sections.iter().filter(|s| !s.hidden && !s.sizes.is_empty()).map(|s| s.pieces().len() + 4).sum();
         let nodes = ((length / f64::from(self.node_spacing)).round() as usize)
-            .min(self.max_nodes.unwrap_or(usize::MAX))
+            .min(self.max_nodes.map_or(usize::MAX, |most| most - changes.min(most / 3)))
             .clamp(4, 4096);
         let times = (0..=nodes)
             .map(|i| if i == nodes { LOOP_TIME } else { LOOP_TIME * i as f32 / nodes as f32 })
             .collect();
         // Lap order, whatever order the editor keeps them in.
-        let mut sections: Vec<_> = self.sections.iter().filter(|s| !s.hidden).copied().collect();
+        let mut sections: Vec<_> = self.sections.iter().filter(|s| !s.hidden).cloned().collect();
         sections.sort_by(|a, b| a.from.total_cmp(&b.from));
         let mut rails: Vec<_> = self.rails.iter().filter(|r| !r.hidden).copied().collect();
         rails.extend(gaps.iter().map(|gap| crate::generate::RailSection { from: gap.from, to: gap.to, rails: crate::generate::Rails::None, hidden: false }));
         rails.sort_by(|a, b| a.from.total_cmp(&b.from));
+        // A gap that meets a stretch without barriers is one with it.
+        rails.dedup_by(|next, last| {
+            let one = [&*next, &*last].iter().all(|r| r.rails == crate::generate::Rails::None) && next.from <= last.to;
+            if one && !gaps.is_empty() {
+                last.to = last.to.max(next.to);
+            }
+            one && !gaps.is_empty()
+        });
         let mut profiles: Vec<_> = self.profiles.iter().filter(|p| !p.hidden).copied().collect();
         profiles.sort_by(|a, b| a.from.total_cmp(&b.from));
-        GeneratedTrack { chain, times, shape: crate::generate::Shape::Road, sections: Vec::new(), rails: Vec::new(), profiles: Vec::new(), branches: Vec::new(), branch_apart: Vec::new(), branch_rails: Vec::new(), branch_route: Vec::new(), wall_frames: Vec::new() }
+        let mut bare = GeneratedTrack { chain, times, shape: crate::generate::Shape::Road, sections: Vec::new(), rails: Vec::new(), profiles: Vec::new(), branches: Vec::new(), branch_apart: Vec::new(), branch_rails: Vec::new(), branch_route: Vec::new(), ground: Vec::new(), ground_roads: Vec::new(), ground_open: Vec::new(), platforms: Vec::new(), wall_frames: Vec::new(), fine: self.fine };
+        if self.fine {
+            // What lies on such a road begins and ends exactly where it says:
+            // the nearest node end is moved there.
+            let to_time = f64::from(LOOP_TIME) / length;
+            let mut taken = std::collections::HashSet::from([0, nodes]);
+            let branches = self.branches.iter().filter(|b| !b.hidden).map(|b| (b.from, b.to));
+            let edges = branches.chain(sections.iter().map(|s| (s.from, s.to))).chain(rails.iter().map(|r| (r.from, r.to))).chain(profiles.iter().map(|p| (p.from, p.to)));
+            for edge in edges.flat_map(|(from, to)| [from, to]) {
+                let t = (f64::from(edge) * to_time) as f32;
+                let k = (f64::from(edge) / length * nodes as f64).round().clamp(0.0, nodes as f64) as usize;
+                if taken.insert(k) && bare.times[k - 1] < t && t < bare.times[k + 1] {
+                    bare.times[k] = t;
+                }
+            }
+        }
+        if self.fine {
+            // A jump is one step from its edge to its landing, as in the
+            // courses: the computer's racers steer from node to node.
+            let to_time = f64::from(LOOP_TIME) / length;
+            for gap in &gaps {
+                let [from, to] = [gap.from, gap.to].map(|d| (f64::from(d) * to_time) as f32);
+                let near = (4.0 * to_time) as f32;
+                bare.times.retain(|&t| t == 0.0 || t == LOOP_TIME || !(from - near..=to + near).contains(&t));
+                bare.times.extend([from, to]);
+            }
+            bare.times.sort_by(f32::total_cmp);
+        }
+        change(&mut bare);
+        if sections.iter().any(|s| !s.sizes.is_empty()) {
+            // A tube changes size at a node: where none is near, one more.
+            // (Distances are straight from node to node, which on a long lap
+            // is well short of the curve.)
+            let records = bare.checkpoints().0;
+            let time = |d: f32| {
+                let r = &records[records.partition_point(|r| r.distance_end < d).min(records.len() - 1)];
+                r.t0 + (r.t1 - r.t0) * ((d - r.distance_start) / (r.distance_end - r.distance_start).max(1e-6)).clamp(0.0, 1.0)
+            };
+            let near = (10.0 / length * f64::from(LOOP_TIME)) as f32;
+            let most = self.max_nodes.unwrap_or(4096);
+            for section in sections.iter().filter(|s| !s.sizes.is_empty()) {
+                let stages = crate::generate::section_stages(std::slice::from_ref(section));
+                for d in stages.iter().map(|stage| stage.from).chain(stages.last().map(|stage| stage.to)) {
+                    let t = time(d);
+                    let taken = bare.times.iter().any(|own| (own - t).abs() < near) || gaps.iter().any(|g| (g.from..g.to).contains(&d));
+                    if !taken && bare.times.len() <= most {
+                        let k = bare.times.partition_point(|&own| own < t);
+                        bare.times.insert(k, t);
+                    }
+                }
+            }
+        }
+        let track = bare
             .with_wall_frames(&self.studio.wall_frames)
             .with_sections(&sections)?
             .with_rails(&rails)?
@@ -1842,7 +2164,96 @@ impl Layout {
                 let mut branches: Vec<_> = self.branches.iter().filter(|b| !b.hidden).cloned().collect();
                 branches.sort_by(|a, b| a.from.total_cmp(&b.from));
                 branches
+            })?
+            .with_ground_roads(self.ground_roads()?)
+            .with_platforms(&self.studio.moving_cells)?;
+        Ok(track)
+    }
+
+    /// The free roads laid as solid ground, in their order.
+    fn ground_roads(&self) -> Result<Vec<crate::generate::ground::GroundRoad>, GenerateError> {
+        let laid = self.roads.iter().enumerate().filter(|(_, road)| road.ground && !road.hidden);
+        laid.map(|(i, road)| {
+            let path = self.path_of(crate::roads::RoadId::Free(i), crate::generate::SURFACE_STEP).ok_or(GenerateError::Parameter("roads"))?;
+            crate::generate::ground::GroundRoad::new(road, &path)
+        })
+        .collect()
+    }
+}
+
+impl Road {
+    /// Whether it is a road of the race: shown, and not solid ground.
+    pub fn is_raced(&self) -> bool {
+        !self.hidden && !self.ground
+    }
+}
+
+/// The road's width along a road: exact at the points, and between two of
+/// them it goes from one to the other without going beyond either.
+struct Widths {
+    /// (distance, width, change of width per unit), rising.
+    knots: Vec<(f64, f64, f64)>,
+}
+
+impl Widths {
+    /// Of a road through `points` at `distances`, `width` wide where a point
+    /// does not say; `lap` is the length of a loop.
+    fn along(points: &[LayoutPoint], width: f32, distances: &[f64], lap: Option<f64>) -> Widths {
+        let mut at: Vec<(f64, f64)> = Vec::new();
+        if points.iter().all(|p| p.width.is_none()) {
+            at.push((0.0, f64::from(width)));
+        } else {
+            at.extend(distances.iter().zip(points).map(|(&d, p)| (d, f64::from(p.width.unwrap_or(width)))));
+        }
+        if let Some(lap) = lap {
+            at.push((lap, at[0].1));
+        }
+        let n = at.len();
+        let rate = |i: usize| {
+            let (a, b) = (at[i], at[i + 1]);
+            (b.1 - a.1) / (b.0 - a.0).max(1e-6)
+        };
+        let knots = (0..n)
+            .map(|i| {
+                let into = if i > 0 { Some(rate(i - 1)) } else { (lap.is_some() && n > 1).then(|| rate(n - 2)) };
+                let out = if i + 1 < n { Some(rate(i)) } else { (lap.is_some() && n > 1).then(|| rate(0)) };
+                // The harmonic mean keeps each piece monotone.
+                let slope = match (into, out) {
+                    (Some(a), Some(b)) if a * b > 0.0 => 2.0 * a * b / (a + b),
+                    _ => 0.0,
+                };
+                (at[i].0, at[i].1, slope)
             })
+            .collect();
+        Widths { knots }
+    }
+
+    /// The width at `d`, and its change per unit.
+    fn at(&self, d: f64) -> (f64, f64) {
+        let i = self.knots.partition_point(|k| k.0 <= d);
+        let (Some(a), Some(b)) = (i.checked_sub(1).and_then(|i| self.knots.get(i)), self.knots.get(i)) else {
+            let end = if i == 0 { self.knots.first() } else { self.knots.last() };
+            return end.map_or((0.0, 0.0), |k| (k.1, k.2));
+        };
+        let h = (b.0 - a.0).max(1e-6);
+        let t = (d - a.0) / h;
+        let value = (2.0 * t.powi(3) - 3.0 * t * t + 1.0) * a.1 + (t.powi(3) - 2.0 * t * t + t) * h * a.2 + (3.0 * t * t - 2.0 * t.powi(3)) * b.1 + (t.powi(3) - t * t) * h * b.2;
+        let slope = ((6.0 * t * t - 6.0 * t) * a.1 + (6.0 * t - 6.0 * t * t) * b.1) / h + (3.0 * t * t - 4.0 * t + 1.0) * a.2 + (3.0 * t * t - 2.0 * t) * b.2;
+        (value, slope)
+    }
+
+    /// Curve keys of the width from distance `from` to `to`.
+    fn keys(&self, from: f64, to: f64, time_per_length: f64) -> Vec<Keyframe> {
+        let inside = self.knots.iter().map(|k| k.0).filter(|d| *d > from + 0.5 && *d < to - 0.5);
+        std::iter::once(from)
+            .chain(inside)
+            .chain(std::iter::once(to))
+            .map(|d| {
+                let (value, slope) = self.at(d);
+                let tangent = (slope / time_per_length) as f32;
+                Keyframe { interpolation: 2, time: (d * time_per_length) as f32, value: value as f32, tangent_in: tangent, tangent_out: tangent }
+            })
+            .collect()
     }
 }
 
@@ -1878,6 +2289,16 @@ pub struct PathSample {
     pub bank: f32,
     /// Distance along the road from its first point.
     pub distance: f32,
+    pub width: f32,
+}
+
+impl PathSample {
+    /// A control point here that leaves the road as it is; `own_width`: the
+    /// road's points have widths of their own.
+    pub fn point(&self, own_width: bool) -> LayoutPoint {
+        let [x, y, z] = self.position;
+        LayoutPoint { x, y, z, bank: self.bank, width: own_width.then_some(self.width), pitch: None, turn: None }
+    }
 }
 
 /// A road's centreline sampled by arc length.
@@ -1920,6 +2341,10 @@ impl RoadPath {
 /// `closed`, otherwise from the first point to the last. `None` when the
 /// points do not make a road (too few, or not finite).
 pub fn road_path(points: &[LayoutPoint], closed: bool, kind: SplineKind, width: f32, step: f32) -> Option<RoadPath> {
+    sampled(points, closed, kind, width, step, false)
+}
+
+fn sampled(points: &[LayoutPoint], closed: bool, kind: SplineKind, width: f32, step: f32, fine: bool) -> Option<RoadPath> {
     Layout::check_points(points, !closed).ok()?;
     let spline = Spline::with_ends(points, kind, !closed);
     let spans = spline.spans();
@@ -1932,6 +2357,9 @@ pub fn road_path(points: &[LayoutPoint], closed: bool, kind: SplineKind, width: 
         let ((u0, d0), (u1, d1)) = (table[i - 1], table[i]);
         if d1 > d0 { u0 + (u1 - u0) * (s - d0) / (d1 - d0) } else { u0 }
     };
+    let point_distances: Vec<f64> = (0..points.len()).map(|i| table[(i * TABLE_STEPS).min(table.len() - 1)].1).collect();
+    let widths = Widths::along(points, width, &point_distances, closed.then_some(length));
+    let roll = fine.then(|| crate::fine::Roll::new(|s| spline.eval(u_at(s)), points, &point_distances, length, closed));
     let count = ((length / f64::from(step)).ceil() as usize).clamp(1, 100_000);
     let samples = (0..=count)
         .map(|i| {
@@ -1943,19 +2371,26 @@ pub fn road_path(points: &[LayoutPoint], closed: bool, kind: SplineKind, width: 
             let flat = f[0].hypot(f[2]);
             let level = if flat > 1e-9 { [-f[2] / flat, 0.0, f[0] / flat] } else { [1.0, 0.0, 0.0] };
             let lift = [level[1] * f[2] - level[2] * f[1], level[2] * f[0] - level[0] * f[2], level[0] * f[1] - level[1] * f[0]];
-            let (sin, cos) = value[3].to_radians().sin_cos();
+            let bank = roll.as_ref().map_or(value[3], |roll| roll.bank(s, f));
+            let (sin, cos) = bank.to_radians().sin_cos();
             PathSample {
                 position: [value[0] as f32, value[1] as f32, value[2] as f32],
                 tangent: f.map(|v| v as f32),
                 right: std::array::from_fn(|k| (level[k] * cos - lift[k] * sin) as f32),
                 up: std::array::from_fn(|k| (lift[k] * cos + level[k] * sin) as f32),
-                bank: value[3] as f32,
+                bank: bank as f32,
                 distance: s as f32,
+                width: widths.at(s).0 as f32,
             }
         })
         .collect();
-    let point_distances = (0..points.len()).map(|i| table[(i * TABLE_STEPS).min(table.len() - 1)].1 as f32).collect();
-    Some(RoadPath { samples, point_distances, length: length as f32, width, closed })
+    Some(RoadPath { samples, point_distances: point_distances.iter().map(|&d| d as f32).collect(), length: length as f32, width, closed })
+}
+
+/// Which way a loop through `points` heads at each of them.
+pub(crate) fn headings(points: &[LayoutPoint], kind: SplineKind) -> Vec<[f64; 3]> {
+    let spline = Spline::new(points, kind);
+    (0..points.len()).map(|i| spline.eval(i as f64).1).map(|v| [v[0], v[1], v[2]]).collect()
 }
 
 /// Distance of each control point from the first along the road through
@@ -1977,41 +2412,156 @@ mod tests {
     use crate::curve::TrackFrame;
 
     fn layout(points: &[(f32, f32, f32, f32)]) -> Layout {
-        Layout {
-            points: points.iter().map(|&(x, y, z, bank)| LayoutPoint { x, y, z, bank }).collect(),
-            width: 96.0,
-            node_spacing: 50.0,
-            key_spacing: 32.0,
-            max_nodes: None,
-            open: false,
-            start: 0,
-            roads: Vec::new(),
-            jump_at_ends: false,
-            gaps: Vec::new(),
-            spline: SplineKind::CatmullRom,
-            effects: Default::default(),
-            sections: Vec::new(),
-            rails: Vec::new(),
-            profiles: Vec::new(),
-            branches: Vec::new(),
-            road_texture: None,
-            road_texture_tile: None,
-            barrier_texture: None,
-            barrier_texture_tile: None,
-            scenery: Vec::new(),
-            retail_scenery: Vec::new(),
-            paint: Vec::new(),
-            looks: Vec::new(),
-            designs: Vec::new(),
-            design_uses: Vec::new(),
-            ai_line: Default::default(),
-            atmosphere: Default::default(),
-            studio: Default::default(),
-        }
+        let points = points.iter().map(|&(x, y, z, bank)| LayoutPoint { x, y, z, bank, width: None, pitch: None, turn: None }).collect();
+        Layout { node_spacing: 50.0, key_spacing: 32.0, spline: SplineKind::CatmullRom, ..Layout::bare(points, 96.0) }
     }
 
     fn square() -> Layout {
         layout(&[(0.0, 0.0, 0.0, 0.0), (0.0, 0.0, -400.0, 0.0), (400.0, 0.0, -400.0, 10.0), (400.0, 0.0, 0.0, 0.0)])
+    }
+
+    fn plain(points: &[[f32; 3]]) -> Layout {
+        let mut layout: Layout = serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap();
+        layout.effects = Default::default();
+        layout.points = points.iter().map(|p| LayoutPoint { x: p[0], y: p[1], z: p[2], ..layout.points[0] }).collect();
+        layout
+    }
+
+    #[test]
+    fn a_look_with_marks_is_cut_without_moving_its_picture() {
+        let look = RoadLook { stage: 5, source_from: 1000.0, source_to: 1400.0, at: 300.0, laid: Some(500.0), marks: vec![[0.2, 0.5], [0.6, 0.7]], reversed: false, hidden: false };
+        // The retail place shown at a distance along the lap.
+        let shown = |look: &RoadLook, s: f32| {
+            let share = (s - look.at) / look.length();
+            let share = along_marks(&look.marks, if look.reversed { 1.0 - share } else { share }, 1);
+            look.source_from + share * (look.source_to - look.source_from)
+        };
+        for look in [look.clone(), RoadLook { reversed: true, ..look }] {
+            let (a, b) = look.split(520.0);
+            assert_eq!((a.span(), b.span()), ((300.0, 520.0), (520.0, 800.0)));
+            for s in [310.0, 400.0, 519.0, 521.0, 600.0, 640.0, 700.0, 790.0] {
+                let part = if s < 520.0 { &a } else { &b };
+                assert!((shown(&look, s) - shown(part, s)).abs() < 0.1, "{s}: {} and {}", shown(&look, s), shown(part, s));
+            }
+            let mut layout = plain(&[[0.0, 0.0, 0.0], [0.0, 0.0, -900.0], [900.0, 0.0, -900.0], [900.0, 0.0, 0.0]]);
+            layout.looks = vec![look];
+            assert!(!layout.validate(None).0.iter().any(|i| i.message.contains("marks")));
+            for marks in [vec![[f32::NAN, 0.5]], vec![[0.5, 0.5], [0.4, 0.6]], vec![[0.5, 1.0]], vec![[0.0, 0.5]]] {
+                layout.looks[0].marks = marks;
+                assert!(layout.validate(None).0.iter().any(|i| i.message.contains("marks")), "{:?}", layout.looks[0].marks);
+            }
+        }
+    }
+
+    #[test]
+    fn a_road_is_as_wide_as_each_of_its_points_says() {
+        let mut layout = plain(&[[0.0, 0.0, 0.0], [0.0, 0.0, -900.0], [900.0, 0.0, -900.0], [900.0, 0.0, 0.0]]);
+        layout.width = 90.0;
+        layout.points[1].width = Some(150.0);
+        for fine in [false, true] {
+            layout.fine = fine;
+            let track = layout.track().unwrap();
+            let (sampler, half) = (track.surface_sampler(), |p: LayoutPoint| {
+                (0..(track.lap_length() / 5.0) as usize)
+                    .filter_map(|k| track.surface_sampler().cross_section(k as f32 * 5.0))
+                    .min_by(|a, b| (a.centre[0] - p.x).hypot(a.centre[2] - p.z).total_cmp(&(b.centre[0] - p.x).hypot(b.centre[2] - p.z)))
+                    .unwrap()
+                    .half_width
+            });
+            assert!((half(layout.points[1]) - 75.0).abs() < 1.0 && (half(layout.points[3]) - 45.0).abs() < 1.0, "fine {fine}");
+            assert!(sampler.length() > 3000.0);
+        }
+    }
+
+    #[test]
+    fn a_fine_road_stays_upright_across_a_jump() {
+        // A drop of 300 within 100 units: machines fall the way the road
+        // says is down, so it must not say "backwards" there.
+        let p = |x: f32, y: f32, z: f32| LayoutPoint { x, y, z, bank: 0.0, width: Some(90.0), pitch: None, turn: None };
+        let mut layout = Layout::bare(vec![p(0.0, 300.0, 0.0), p(0.0, 300.0, -400.0), p(0.0, 300.0, -800.0), p(0.0, 300.0, -840.0), p(0.0, 0.0, -910.0), p(0.0, 0.0, -950.0), p(0.0, 0.0, -1300.0), p(800.0, 0.0, -1700.0), p(1600.0, 150.0, -800.0), p(800.0, 300.0, 400.0)], 90.0);
+        layout.spline = SplineKind::Cubic;
+        layout.fine = true;
+        let distances = point_distances(&layout.points, true, SplineKind::Cubic).unwrap().0.into_iter().map(|d| d as f32).collect::<Vec<_>>();
+        layout.gaps.push(crate::generate::GapSection { from: distances[2], to: distances[5] });
+        let sampler = layout.track().unwrap().surface_sampler();
+        let mut upright = 1.0f32;
+        for k in 0..=100 {
+            let d = distances[2] + (distances[5] - distances[2]) * k as f32 / 100.0;
+            upright = upright.min(sampler.cross_section(d).unwrap().up[1]);
+        }
+        assert!(upright > 0.9, "{upright}");
+        // A machine that drops below the hidden road is out of the race: it
+        // is down at once.
+        let third = sampler.cross_section(distances[2] + (distances[5] - distances[2]) * 0.9).unwrap();
+        assert!(third.centre[1] < 5.0, "{:?}", third.centre);
+        // It is far down, not far across: nothing to warn of.
+        assert!(layout.gaps[0].to - layout.gaps[0].from > MAX_RACED_GAP);
+        assert!(!layout.validate(None).0.iter().any(|i| i.message.contains("not likely to be jumped")));
+        // What lies after the jump stays where it is.
+        let shift = layout.track().unwrap().lap_length() - { let mut plain = layout.clone(); plain.gaps.clear(); plain.track().unwrap().lap_length() };
+        assert!(shift.abs() < 6.0, "{shift}");
+        // It falls as the landing leans, too: over a leaning one at once.
+        let mut leaning = layout.clone();
+        leaning.points[5..7].iter_mut().for_each(|p| p.bank = 30.0);
+        let samples = leaning.track().unwrap().surface_sampler();
+        let up = |part: f32| samples.cross_section(distances[2] + (distances[5] - distances[2]) * part).unwrap().up;
+        let same: f32 = up(0.9).iter().zip(up(0.99)).map(|(a, b)| a * b).sum();
+        assert!(up(0.99)[1] < 0.9 && same > 0.998, "{:?} {:?}", up(0.9), up(0.99));
+        // The computer's racers steer from node to node: it is one step.
+        let nodes = layout.track().unwrap().times.windows(2).filter(|t| t[1] - t[0] > 0.0).count();
+        let mut whole = layout.clone();
+        whole.gaps.clear();
+        assert!(nodes < whole.track().unwrap().times.len() - 1, "{nodes}");
+        // Points may say how the road stands: this hill's stays upright.
+        let mut hill = layout.clone();
+        hill.gaps.clear();
+        let steep = |l: &Layout| { let s = l.track().unwrap().surface_sampler(); (0..(s.length() / 10.0) as usize).filter_map(|k| s.cross_section(k as f32 * 10.0)).filter(|c| c.centre[0] > 900.0 && c.centre[2] < 300.0).map(|c| c.up[1]).fold(1.0f32, f32::min) };
+        assert!(steep(&hill) < 0.995);
+        hill.points.iter_mut().for_each(|p| p.pitch = Some(0.0));
+        assert!(steep(&hill) > 0.9995, "{}", steep(&hill));
+    }
+
+    #[test]
+    fn a_cross_section_may_turn_before_the_road_does() {
+        // A square corner to the right at (0, -800).
+        let mut layout = plain(&[[0.0, 0.0, 0.0], [0.0, 0.0, -600.0], [0.0, 0.0, -700.0], [0.0, 0.0, -795.0], [5.0, 0.0, -800.0], [100.0, 0.0, -800.0], [200.0, 0.0, -800.0], [900.0, 0.0, -800.0], [900.0, 0.0, 600.0], [0.0, 0.0, 600.0]]);
+        layout.fine = true;
+        let facing = |l: &Layout, x: f32, z: f32| {
+            let s = l.track().unwrap().surface_sampler();
+            let at = (0..(s.length() / 2.0) as usize).filter_map(|k| s.cross_section(k as f32 * 2.0)).min_by(|a, b| (a.centre[0] - x).hypot(a.centre[2] - z).total_cmp(&(b.centre[0] - x).hypot(b.centre[2] - z))).unwrap();
+            // Degrees to the right of -z.
+            at.right[2].atan2(at.right[0]).to_degrees()
+        };
+        let heading: Vec<f64> = headings(&layout.points, layout.spline).iter().map(|h| h[0].atan2(-h[2]).to_degrees()).collect();
+        for (i, faces) in [(2, 0.0), (3, 42.0), (4, 48.0), (5, 90.0)] {
+            layout.points[i].turn = Some((faces - heading[i]) as f32);
+        }
+        // Halfway there, it has turned half as far; the road is where it was.
+        let half = facing(&layout, 0.0, -747.0);
+        assert!((half - 21.0).abs() < 4.0, "{half}");
+        assert!((facing(&layout, 52.0, -800.0) - 69.0).abs() < 4.0);
+        // Past the points beside those, nothing has changed.
+        let mut along = layout.clone();
+        along.points.iter_mut().for_each(|p| p.turn = None);
+        for (x, z) in [(0.0, -600.0), (400.0, -800.0)] {
+            assert!((facing(&layout, x, z) - facing(&along, x, z)).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn a_fine_road_stands_upright_without_turning_over() {
+        // Up, over the top and down again.
+        let mut layout = plain(&[[0.0, 0.0, 0.0], [0.0, 0.0, -600.0], [0.0, 300.0, -900.0], [40.0, 600.0, -600.0], [80.0, 300.0, -300.0], [80.0, 0.0, -600.0], [80.0, 0.0, -1400.0], [900.0, 0.0, -1400.0], [900.0, 0.0, 0.0]]);
+        layout.fine = true;
+        // Upside down at the top: its right is still +x.
+        layout.points[3].bank = 180.0;
+        let track = layout.track().unwrap();
+        let samples = track.surface_sampler();
+        let rights: Vec<[f32; 3]> = (0..(samples.length() / 5.0) as usize).filter_map(|k| samples.cross_section(k as f32 * 5.0)).map(|c| c.right).collect();
+        let least = rights.windows(2).map(|w| (0..3).map(|k| w[0][k] * w[1][k]).sum::<f32>()).fold(1.0, f32::min);
+        assert!(least > 0.95, "the road never jumps to another side: {least}");
+        let warned = layout.validate(None).0.into_iter().filter(|i| i.message.contains("the road rolls")).count();
+        assert_eq!(warned, 0, "a bank of 180 at the top is no roll");
     }
 
     #[test]
@@ -2054,7 +2604,7 @@ mod tests {
         let two = &square().points[..2];
         assert!(road_path(two, false, SplineKind::Cubic, 96.0, 10.0).is_some(), "two points make an open road");
         assert!(road_path(two, true, SplineKind::Cubic, 96.0, 10.0).is_none(), "but not a loop");
-        let banked = [LayoutPoint { x: 0.0, y: 0.0, z: 0.0, bank: 90.0 }, LayoutPoint { x: 0.0, y: 0.0, z: -100.0, bank: 90.0 }];
+        let banked = [LayoutPoint { x: 0.0, y: 0.0, z: 0.0, bank: 90.0, width: None, pitch: None, turn: None }, LayoutPoint { x: 0.0, y: 0.0, z: -100.0, bank: 90.0, width: None, pitch: None, turn: None }];
         let s = road_path(&banked, false, SplineKind::Cubic, 96.0, 10.0).unwrap().samples[3];
         assert!(s.right[1] < -0.99, "bank 90 = right edge straight down");
     }
@@ -2079,7 +2629,7 @@ mod tests {
         l.start = 1;
         assert!(l.check().is_err(), "a closed lap road starts at point 0");
         l.start = 0;
-        l.roads.push(Road { points: vec![LayoutPoint { x: 900.0, y: 300.0, z: 0.0, bank: 0.0 }, LayoutPoint { x: 900.0, y: 400.0, z: -300.0, bank: 0.0 }], ..Road::default() });
+        l.roads.push(Road { points: vec![LayoutPoint { x: 900.0, y: 300.0, z: 0.0, bank: 0.0, width: None, pitch: None, turn: None }, LayoutPoint { x: 900.0, y: 400.0, z: -300.0, bank: 0.0, width: None, pitch: None, turn: None }], ..Road::default() });
         assert_eq!(l.track().unwrap_err(), GenerateError::LooseRoads(1));
         let (issues, track) = l.validate(None);
         assert!(track.is_some(), "the lap still previews");
@@ -2092,8 +2642,8 @@ mod tests {
         l.roads[0].closed = false;
         l.roads[0].points.truncate(1);
         assert!(l.check().is_err(), "a road needs two points");
-        l.roads = vec![Road { points: square().points, ..Road::default() }; MAX_ROADS + 1];
-        assert!(l.check().is_err());
+        l.roads = vec![Road { points: square().points, ..Road::default() }; 200];
+        assert!(l.check().is_ok(), "any number of roads");
     }
 
     /// A long open lap road with the start line in its middle, and a road
@@ -2110,7 +2660,7 @@ mod tests {
         l.open = true;
         l.start = 2;
         l.spline = SplineKind::Cubic;
-        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0 };
+        let p = |x, y, z| LayoutPoint { x, y, z, bank: 0.0, width: None, pitch: None, turn: None };
         // Drawn toward the lap's end: it is bridged in reversed.
         l.roads.push(Road { points: vec![p(3200.0, 300.0, 300.0), p(3000.0, 250.0, -600.0), p(2300.0, 200.0, -1300.0)], ..Road::default() });
         l.effects.dash = vec![serde_json::from_str(r#"{"at": 300}"#).unwrap(), serde_json::from_str(r#"{"at": -200}"#).unwrap(), serde_json::from_str(r#"{"at": 9000}"#).unwrap()];
@@ -2342,8 +2892,8 @@ mod tests {
             assert_eq!(l.asset_problems().len(), 1, "{bad:?}");
         }
         let mut l = layout.clone();
-        l.retail_scenery = vec![good; MAX_SCENERY + 1];
-        assert!(!l.asset_problems().is_empty());
+        l.retail_scenery = vec![good; 500];
+        assert!(l.asset_problems().is_empty(), "any number of them");
     }
 
     #[test]
@@ -2377,8 +2927,8 @@ mod tests {
             assert_eq!(l.asset_problems().len(), 1);
         }
         let mut l = layout.clone();
-        l.scenery = vec![layout.scenery[0].clone(); MAX_SCENERY + 1];
-        assert!(!l.asset_problems().is_empty());
+        l.scenery = vec![layout.scenery[0].clone(); 500];
+        assert!(l.asset_problems().is_empty(), "any number of them");
         for tile in [[0.0, 8.0], [8.0, -1.0], [f32::NAN, 8.0], [1e9, 8.0]] {
             let mut l = layout.clone();
             l.road_texture_tile = Some(tile);
@@ -2459,10 +3009,10 @@ mod tests {
         }).unwrap().distance;
         let frame = track.surface_frame(d, 0.0).unwrap();
         assert!(frame.up[1] < -0.9, "{:?}", frame.up);
-        // Too fast a roll is a warning, not an error; past ±720° is refused.
+        // Too fast a roll is a warning, not an error; past ±7200° is refused.
         let (issues, built) = layout.validate(None);
         assert!(built.is_some() && issues.iter().all(|i| i.severity != Severity::Error), "{issues:?}");
-        layout.points[i].bank = 721.0;
+        layout.points[i].bank = 7201.0;
         assert!(layout.track().is_err());
         layout.points[i].bank = 360.0;
         layout.points[i + 1].bank = 0.0;
@@ -2564,7 +3114,7 @@ mod tests {
             (b.centre, f.map(|v| v / n))
         };
         let branch = &layout.branches[0];
-        let line = branch.centre_line(at(branch.from), at(branch.to), 100);
+        let line = branch.centre_line(at(branch.from), at(branch.to), 100, false);
         assert_eq!(line.len(), 101);
         assert_eq!(line[0], at(branch.from).0);
         assert!(close(line[100], at(branch.to).0, 0.5));
@@ -2646,7 +3196,7 @@ mod tests {
     fn rejects_bad_layouts() {
         assert!(layout(&[(0.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)]).track().is_err());
         assert!(layout(&[(0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0), (5.0, 0.0, 0.0, 0.0)]).track().is_err());
-        assert!(layout(&[(0.0, 0.0, 0.0, 721.0), (100.0, 0.0, 0.0, 0.0), (0.0, 0.0, 100.0, 0.0)]).track().is_err());
+        assert!(layout(&[(0.0, 0.0, 0.0, 7201.0), (100.0, 0.0, 0.0, 0.0), (0.0, 0.0, 100.0, 0.0)]).track().is_err());
         assert!(layout(&[(f32::NAN, 0.0, 0.0, 0.0), (100.0, 0.0, 0.0, 0.0), (0.0, 0.0, 100.0, 0.0)]).track().is_err());
         let parsed: Layout = serde_json::from_str(r#"{"points":[{"x":0,"y":0,"z":0},{"x":100,"y":0,"z":0},{"x":0,"y":0,"z":100,"bank":5}]}"#).unwrap();
         assert_eq!((parsed.width, parsed.points[2].bank), (96.0, 5.0));
@@ -2801,5 +3351,23 @@ mod tests {
         let mut dashed = layout.clone();
         dashed.effects.dash.push(crate::generate::DashPlate { at: 2000.0, lateral: 0.0, length: 20.0, width: 20.0, hidden: false });
         assert!(!dashed.validate(None).0.iter().any(|i| i.severity == Severity::Error), "{:?}", dashed.validate(None).0);
+    }
+
+    #[test]
+    fn a_stretch_is_cleared_of_designs_and_imported_looks() {
+        let mut layout: Layout = serde_json::from_str(r#"{"points": [{"x":0,"y":0,"z":0}], "width": 80}"#).unwrap();
+        let used = |from, to, hidden| DesignUse { design: "d".into(), from, to, adjust: None, hidden };
+        layout.design_uses = vec![used(0.0, 1000.0, false), used(450.0, 700.0, true), used(1200.0, 1300.0, false)];
+        let look = |at, source_from, reversed| RoadLook { stage: 1, source_from, source_to: source_from + 300.0, at, reversed, hidden: false, laid: None, marks: Vec::new() };
+        layout.looks = vec![look(300.0, 5000.0, false), look(1000.0, 5000.0, true)];
+        layout.clear_road_look(400.0, 1100.0);
+        assert_eq!(layout.design_uses.iter().map(|u| (u.from, u.to)).collect::<Vec<_>>(), [(0.0, 400.0), (450.0, 700.0), (1200.0, 1300.0)]);
+        assert_eq!(layout.looks.iter().map(|l| (l.span(), l.source_from)).collect::<Vec<_>>(), [((300.0, 400.0), 5000.0), ((1100.0, 1300.0), 5000.0)]);
+        // The middle of one: both ends stay.
+        layout.clear_road_look(100.0, 200.0);
+        assert_eq!(layout.design_uses.iter().filter(|u| !u.hidden).map(|u| (u.from, u.to)).collect::<Vec<_>>(), [(0.0, 100.0), (200.0, 400.0), (1200.0, 1300.0)]);
+        // All of it: nothing but what is hidden.
+        layout.clear_road_look(0.0, 1.0e6);
+        assert!(layout.looks.is_empty() && layout.design_uses.len() == 1);
     }
 }

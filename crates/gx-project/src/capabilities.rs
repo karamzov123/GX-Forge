@@ -1,5 +1,6 @@
-//! GameCube hardware capability indicators (disc/slot space, RAM, and CPU)
-//! for building GameCube map sets. Indicators are advisory: a track that
+//! How a track stands against the game's own courses, all of which a GameCube
+//! runs: its files' size on the disc and in memory, its road and its objects.
+//! Indicators are advisory: a track that
 //! exceeds retail GameCube limits is flagged clearly, but building is still
 //! permitted.
 
@@ -19,6 +20,26 @@ pub enum CapabilityLevel {
     /// Exceeds retail GameCube limits (> 100%); may lag or crash on console,
     /// but building is still allowed.
     OverLimit,
+}
+
+/// The most checkpoint nodes a course of the game has (course 34).
+const RETAIL_NODES: usize = 620;
+/// The most objects a course of the game has (course 5).
+const RETAIL_OBJECTS: usize = 1_877;
+/// The most bytes a course's three files take on the disc (course 44).
+const RETAIL_COMPRESSED_MAX: usize = 3_730_954;
+
+/// The road and the objects on it, against the slot's nodes and the busiest
+/// courses of the game.
+fn load(nodes: usize, slot_cap: Option<usize>, objects: usize, more: &str) -> CapabilityGauge {
+    let most = slot_cap.unwrap_or(RETAIL_NODES);
+    let ratio = (nodes as f32 / most.max(1) as f32).max(objects as f32 / RETAIL_OBJECTS as f32);
+    CapabilityGauge {
+        ratio,
+        level: CapabilityLevel::from_ratio(ratio),
+        summary: format!("{nodes} / {most} nodes · {objects} objects"),
+        detail: format!("{} The game's own courses have up to {RETAIL_NODES} nodes and {RETAIL_OBJECTS} objects.{more}", slot_cap.map_or("This slot takes a road of any length.".into(), |cap| format!("This slot takes a road of {cap} nodes."))),
+    }
 }
 
 impl CapabilityLevel {
@@ -52,7 +73,7 @@ pub struct GcCapabilities {
     pub space: CapabilityGauge,
     /// RAM: MEM1 / ARAM stage heap (decompressed COLI + GMA + TPL vs retail max 5.37 MB / 8.1 MB ARAM cache).
     pub ram: CapabilityGauge,
-    /// CPU: Gekko 486 MHz load estimate (nodes, collision/surface polygons, scenery objects, effects).
+    /// What the game has to work through: the road's nodes and the objects.
     pub cpu: CapabilityGauge,
     /// True when numbers come from an actual build rather than a fast layout estimate.
     pub measured: bool,
@@ -71,8 +92,7 @@ impl GcCapabilities {
     pub fn estimate(layout: &Layout, slot: u8, node_count: usize, scenery_count: usize) -> Self {
         let slot_cap = gx_track::CourseSlot::new(u16::from(slot))
             .ok()
-            .and_then(crate::max_generated_nodes)
-            .unwrap_or(200);
+            .and_then(crate::max_generated_nodes);
         let nodes = node_count.max(layout.points.len());
 
         // Count distinct retail scenery models, custom GLBs, textures, looks, designs, and effects.
@@ -96,7 +116,8 @@ impl GcCapabilities {
         // - Each custom texture / paint / design adds ~64 KB TPL
         // - Each custom GLB adds ~90 KB GMA
         let est_coli = 170_000 + nodes * 2_400 + effect_count * 1_600 + active_scenery * 256;
-        let est_gma = 250_000 + nodes * 1_800 + distinct_models.len() * 60_000 + layout.scenery.len() * 90_000 + layout.looks.len() * 45_000;
+        let looks = layout.looks.len() + layout.roads.iter().filter(|road| road.ground && !road.hidden).map(|road| road.items.looks.len()).sum::<usize>();
+        let est_gma = 250_000 + nodes * 1_800 + distinct_models.len() * 60_000 + layout.scenery.len() * 90_000 + looks * 45_000;
         let est_tpl = 520_000 + distinct_models.len() * 140_000 + custom_tex_count * 64_000;
         let est_ram_total = est_coli + est_gma + est_tpl;
         let ram_limit = RETAIL_LIMITS.stage_decompressed_total;
@@ -107,31 +128,14 @@ impl GcCapabilities {
         // Retail max compressed stage bundle is ~3.2 MB; unused zero space on the
         // 1.46 GB ISO allows relocation well beyond a single slot's native extent.
         let est_compressed = (est_ram_total as f64 * 0.55) as usize;
-        const RETAIL_COMPRESSED_MAX: usize = 3_355_443; // ~3.2 MB
-        let node_ratio = nodes as f32 / slot_cap.max(1) as f32;
-        let space_ratio = (est_compressed as f32 / RETAIL_COMPRESSED_MAX as f32).max(node_ratio);
-
-        // CPU (Gekko 486 MHz) load estimate:
-        // Weighted against heaviest retail courses (~160 nodes, ~120 scenery objects, ~60 effects).
-        let cpu_nodes = nodes as f32 / 160.0;
-        let cpu_scenery = active_scenery as f32 / 120.0;
-        let cpu_effects = effect_count as f32 / 60.0;
-        let cpu_branches = layout.branches.len() as f32 / 6.0;
-        let cpu_ratio = (0.45 * cpu_nodes + 0.35 * cpu_scenery + 0.12 * cpu_effects + 0.08 * cpu_branches)
-            .max(cpu_nodes * 0.85)
-            .max(cpu_scenery * 0.85);
+        let space_ratio = est_compressed as f32 / RETAIL_COMPRESSED_MAX as f32;
 
         Self {
             space: CapabilityGauge {
                 ratio: space_ratio,
                 level: CapabilityLevel::from_ratio(space_ratio),
-                summary: format!(
-                    "~{:.2} MB compressed · {nodes}/{slot_cap} nodes",
-                    est_compressed as f64 / (1024.0 * 1024.0),
-                ),
-                detail: format!(
-                    "Slot {slot:02} node cap: {slot_cap}. Compressed stage files relocate into unused ISO space when larger than the slot's native extent (retail max ~3.2 MB)."
-                ),
+                summary: format!("~{:.2} / {:.2} MB", est_compressed as f64 / (1024.0 * 1024.0), RETAIL_COMPRESSED_MAX as f64 / (1024.0 * 1024.0)),
+                detail: "The course's files, packed. The most any of the game's courses takes is the full bar.".into(),
             },
             ram: CapabilityGauge {
                 ratio: ram_ratio,
@@ -143,25 +147,13 @@ impl GcCapabilities {
                     ram_ratio * 100.0,
                 ),
                 detail: format!(
-                    "Est. decompressed COLI {:.2} MB + GMA {:.2} MB + TPL {:.2} MB. GameCube has 24 MB MEM1 and ~8.1 MB ARAM stage cache (retail max 5.37 MB).",
+                    "Course {:.2} MB, models {:.2} MB, textures {:.2} MB, unpacked. The most any of the game's courses takes is the full bar.",
                     est_coli as f64 / (1024.0 * 1024.0),
                     est_gma as f64 / (1024.0 * 1024.0),
                     est_tpl as f64 / (1024.0 * 1024.0),
                 ),
             },
-            cpu: CapabilityGauge {
-                ratio: cpu_ratio,
-                level: CapabilityLevel::from_ratio(cpu_ratio),
-                summary: format!(
-                    "{:.0}% of Gekko 60 fps budget",
-                    cpu_ratio * 100.0,
-                ),
-                detail: format!(
-                    "{nodes} track nodes, {active_scenery} scenery objects ({} unique models), {effect_count} surface/pad effects, {} branch(es).",
-                    distinct_models.len(),
-                    layout.branches.len(),
-                ),
-            },
+            cpu: load(nodes, slot_cap, active_scenery, ""),
             measured: false,
         }
     }
@@ -170,8 +162,7 @@ impl GcCapabilities {
     pub fn from_report(report: &BuildReport, slot: u8, compressed_total: Option<usize>) -> Self {
         let slot_cap = gx_track::CourseSlot::new(u16::from(slot))
             .ok()
-            .and_then(crate::max_generated_nodes)
-            .unwrap_or(200);
+            .and_then(crate::max_generated_nodes);
         let coli = report.coli_after;
         let gma = report
             .scenery
@@ -191,31 +182,16 @@ impl GcCapabilities {
         let ram_ratio = ram_total as f32 / ram_limit as f32;
 
         let compressed = compressed_total.unwrap_or((ram_total as f64 * 0.55) as usize);
-        const RETAIL_COMPRESSED_MAX: usize = 3_355_443;
-        let node_ratio = report.nodes as f32 / slot_cap.max(1) as f32;
-        let space_ratio = (compressed as f32 / RETAIL_COMPRESSED_MAX as f32).max(node_ratio);
-
+        let space_ratio = compressed as f32 / RETAIL_COMPRESSED_MAX as f32;
         let scenery_objects = report.scenery.as_ref().map_or(0, |s| s.objects)
             + report.custom.as_ref().map_or(0, |c| c.scenery_models);
-        let cpu_nodes = report.nodes as f32 / 160.0;
-        let cpu_polys = report.surface_polygons as f32 / 600.0;
-        let cpu_scenery = scenery_objects as f32 / 120.0;
-        let cpu_ratio = (0.40 * cpu_nodes + 0.30 * cpu_polys + 0.30 * cpu_scenery)
-            .max(cpu_nodes * 0.85)
-            .max(cpu_scenery * 0.85);
 
         Self {
             space: CapabilityGauge {
                 ratio: space_ratio,
                 level: CapabilityLevel::from_ratio(space_ratio),
-                summary: format!(
-                    "{:.2} MB compressed · {}/{slot_cap} nodes",
-                    compressed as f64 / (1024.0 * 1024.0),
-                    report.nodes,
-                ),
-                detail: format!(
-                    "Slot {slot:02} node cap: {slot_cap}. Compressed stage files relocate into unused ISO space when larger than the slot's native extent."
-                ),
+                summary: format!("{:.2} / {:.2} MB", compressed as f64 / (1024.0 * 1024.0), RETAIL_COMPRESSED_MAX as f64 / (1024.0 * 1024.0)),
+                detail: "The course's files, packed. The most any of the game's courses takes is the full bar.".into(),
             },
             ram: CapabilityGauge {
                 ratio: ram_ratio,
@@ -227,21 +203,18 @@ impl GcCapabilities {
                     ram_ratio * 100.0,
                 ),
                 detail: format!(
-                    "Measured COLI {:.2} MB + GMA {:.2} MB + TPL {:.2} MB. GameCube has 24 MB MEM1 and ~8.1 MB ARAM stage cache (retail max 5.37 MB).",
+                    "Course {:.2} MB, models {:.2} MB, textures {:.2} MB, unpacked. The most any of the game's courses takes is the full bar.",
                     coli as f64 / (1024.0 * 1024.0),
                     gma as f64 / (1024.0 * 1024.0),
                     tpl as f64 / (1024.0 * 1024.0),
                 ),
             },
-            cpu: CapabilityGauge {
-                ratio: cpu_ratio,
-                level: CapabilityLevel::from_ratio(cpu_ratio),
-                summary: format!("{:.0}% of Gekko 60 fps budget", cpu_ratio * 100.0),
-                detail: format!(
-                    "{} track nodes, {} surface polygons, {scenery_objects} scenery objects, {} dash / {} recover.",
-                    report.nodes, report.surface_polygons, report.dash, report.recover,
-                ),
-            },
+            cpu: load(
+                report.nodes,
+                slot_cap,
+                scenery_objects,
+                &format!(" On the road: {} surface polygons, {} boost pads, {} recover strips.", report.surface_polygons, report.dash, report.recover),
+            ),
             measured: true,
         }
     }
@@ -257,6 +230,10 @@ mod tests {
             serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json")).unwrap();
         let normal = GcCapabilities::estimate(&layout, 1, 80, 5);
         assert!(!normal.any_over_limit(), "normal demo track should fit: {normal:#?}");
+        // As many nodes and objects as many of the game's own courses have.
+        // (Slot 1 takes 107 nodes, slot 5 any number.)
+        assert_eq!(GcCapabilities::estimate(&layout, 1, 193, 900).cpu.level, CapabilityLevel::OverLimit);
+        assert_ne!(GcCapabilities::estimate(&layout, 5, 500, 900).cpu.level, CapabilityLevel::OverLimit);
 
         // Push well past GameCube limits with 180 distinct scenery models and 260 nodes.
         for i in 0..180u16 {

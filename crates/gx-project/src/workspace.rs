@@ -4,6 +4,7 @@
 
 use crate::{BuildReport, ProjectError, ProjectFolder, TrackVisuals, max_generated_nodes};
 use gx_track::{CourseSlot, layout::Layout};
+use std::io::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -41,15 +42,15 @@ fn io(path: &Path, source: std::io::Error) -> ProjectError {
 }
 
 impl TrackWorkspace {
-    /// Import slot 1 of `iso` into `root/template`, write `starter` as
+    /// Import slot 1 of `iso`, or the course `starter` is made from, into `root/template`, write `starter` as
     /// `root/layout.json`, and create `builds/` and `traces/`. `root` must not
     /// exist yet.
     pub fn create(iso: &Path, root: &Path, starter: &Layout) -> Result<Self, ProjectError> {
         if root.exists() {
-            return Err(ProjectError::Verification(format!("{} already exists", root.display())));
+            return Err(ProjectError::Exists(root.to_path_buf()));
         }
         fs::create_dir_all(root).map_err(|e| io(root, e))?;
-        ProjectFolder::import_iso(iso, root.join("template"), 1)?;
+        ProjectFolder::import_iso(iso, root.join("template"), starter.course.as_ref().map_or(1, |course| course.stage))?;
         let workspace = Self { root: root.to_path_buf() };
         workspace.save_layout(starter)?;
         for dir in ["builds", "traces"] {
@@ -57,6 +58,11 @@ impl TrackWorkspace {
             fs::create_dir_all(&path).map_err(|e| io(&path, e))?;
         }
         Ok(workspace)
+    }
+
+    /// A track that is course `stage` of `iso`, exactly (`gx_track::course`).
+    pub fn create_from_course(iso: &Path, root: &Path, stage: u8) -> Result<Self, ProjectError> {
+        Self::create(iso, root, &crate::course::layout_of(iso, stage)?)
     }
 
     /// Open an existing track project.
@@ -89,9 +95,23 @@ impl TrackWorkspace {
     }
 
     pub fn load_layout(&self) -> Result<Layout, ProjectError> {
-        let path = self.layout_path();
-        let text = fs::read_to_string(&path).map_err(|e| io(&path, e))?;
-        serde_json::from_str(&text).map_err(|e| ProjectError::Verification(format!("{}: {e}", path.display())))
+        Self::read_layout(&self.layout_path())
+    }
+
+    fn read_layout(path: &Path) -> Result<Layout, ProjectError> {
+        let text = fs::read_to_string(path).map_err(|e| io(path, e))?;
+        let mut layout: Layout = serde_json::from_str(&text).map_err(|e| ProjectError::Verification(format!("{}: {e}", path.display())))?;
+        // Until 2026-12-29 a road imported from a course brought the node
+        // limit of that course's slot, too few to race it in another one.
+        if layout.fine && layout.course.is_none() {
+            layout.max_nodes = None;
+        }
+        // The other curve was offered for such roads too, and kinks between
+        // points that were fitted for this one.
+        if layout.fine {
+            layout.spline = gx_track::layout::SplineKind::Cubic;
+        }
+        Ok(layout)
     }
 
     /// Write `layout.json` through a sibling staging file and a rename. A
@@ -117,8 +137,7 @@ impl TrackWorkspace {
         if !path.exists() {
             return Ok(None);
         }
-        let text = fs::read_to_string(&path).map_err(|e| io(&path, e))?;
-        let autosaved: Layout = serde_json::from_str(&text).map_err(|e| ProjectError::Verification(format!("{}: {e}", path.display())))?;
+        let autosaved = Self::read_layout(&path)?;
         Ok((self.load_layout().ok().as_ref() != Some(&autosaved)).then_some(autosaved))
     }
 
@@ -134,8 +153,11 @@ impl TrackWorkspace {
         let staging = self.root.join(staging);
         let mut text = serde_json::to_string_pretty(layout)?;
         text.push('\n');
-        fs::write(&staging, text).map_err(|e| io(&staging, e))?;
-        fs::rename(&staging, path).map_err(|e| io(path, e))
+        // (On the disk before it takes the old one's place: a power cut
+        // leaves one or the other, never an empty file.)
+        fs::File::create(&staging).and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all())).map_err(|e| io(&staging, e))?;
+        fs::rename(&staging, path).map_err(|e| io(path, e))?;
+        gx_formats::disc_writer::settle(path).map_err(|e| io(path, e))
     }
 
     /// Remove old test builds: every `builds/<slot>-<stamp>.iso` but the
@@ -236,11 +258,13 @@ impl TrackWorkspace {
         allow_over_budget: bool,
     ) -> Result<BuiltTrack, ProjectError> {
         if output.exists() {
-            return Err(ProjectError::Verification(format!("{} already exists", output.display())));
+            return Err(ProjectError::Exists(output.to_path_buf()));
         }
         let mut visuals = visuals.clone();
         visuals.allow_over_budget = allow_over_budget;
-        let (project, report) = self.generate(layout, slot, iso, &visuals)?;
+        visuals.own_map_camera = true;
+        let (mut project, report) = self.generate(layout, slot, iso, &visuals)?;
+        project.set_map_camera(&gx_formats::disc::Disc::open(iso)?, slot, report.minimap_camera)?;
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         }
@@ -328,9 +352,14 @@ impl TrackWorkspace {
         let (project, _) = self.generate(layout, slot, iso, &visuals)?;
         let disc = gx_formats::disc::Disc::open(iso)?;
         let files = project.course_files_with_options(&disc, slot, allow_over_budget)?;
-        let active = layout.active().drivable().map_err(|e| ProjectError::Verification(e.to_string()))?.0;
-        let track = active.capped(max_generated_nodes(slot)).track().map_err(|e| ProjectError::Verification(e.to_string()))?;
-        let info_track = crate::pack::track_info(&track, layout.width);
+        let own = layout.is_course_road() || layout.course.as_ref().is_some_and(|c| c.converted.is_some());
+        let info_track = if own {
+            project.course_track_info()?
+        } else {
+            let active = layout.active().drivable().map_err(|e| ProjectError::Verification(e.to_string()))?.0;
+            let track = active.capped(max_generated_nodes(slot)).track().map_err(|e| ProjectError::Verification(e.to_string()))?;
+            crate::pack::track_info(&track, layout.width, &active)
+        };
         crate::pack::make_pack(&disc, slot, &files, info, info_track, Some(serde_json::to_value(layout)?))
     }
 
@@ -343,14 +372,54 @@ impl TrackWorkspace {
         iso: &Path,
         visuals: &TrackVisuals,
     ) -> Result<(crate::ProjectFolder, crate::BuildReport), ProjectError> {
+        let (mut project, mut report) = self.generate_road(layout, slot, iso, visuals)?;
+        if layout.goal.is_some() || layout.goal_road().is_some() {
+            project.apply_goal(layout, slot, iso, &mut report)?;
+        }
+        Ok((project, report))
+    }
+
+    /// The road and all that stands by it; its goal is the start line.
+    fn generate_road(
+        &self,
+        layout: &Layout,
+        slot: CourseSlot,
+        iso: &Path,
+        visuals: &TrackVisuals,
+    ) -> Result<(crate::ProjectFolder, crate::BuildReport), ProjectError> {
+        if layout.is_course_road() {
+            let mut project = self.template()?;
+            let report = project.build_course(&layout.active(), slot, iso, visuals, &self.root)?;
+            return Ok((project, report));
+        }
         layout.check_grid_start().map_err(|e| ProjectError::Verification(e.to_string()))?;
         // Hidden items are kept in the layout but not built; an incomplete
         // track is raced with gaps where its roads end.
         let layout = &layout.active().drivable().map_err(|e| ProjectError::Verification(e.to_string()))?.0;
-        let track = layout
-            .capped(max_generated_nodes(slot))
-            .track()
-            .map_err(|e| ProjectError::Verification(e.to_string()))?;
+        let mut project = self.template()?;
+        // What is still the road of the in-game course it was made from is
+        // built as that road.
+        let refuse = |e: &dyn std::fmt::Display| ProjectError::Verification(e.to_string());
+        let mut plan = None;
+        if let Some(was) = layout.course.as_ref().and_then(|course| course.converted.as_deref()) {
+            project.apply_lens(&was.lens(), gx_track::edit::EditOptions { allow_stale: true })?;
+            let graph = gx_formats::coli_layout::read_track_graph(project.coli.bytes())?;
+            plan = gx_track::keep::plan(layout, &graph).map_err(|e| refuse(&e))?.map(|plan| (plan, graph));
+        }
+        if let Some(own) = plan.as_ref().filter(|(plan, _)| plan.is_whole()).and_then(|_| gx_track::keep::as_course(layout)) {
+            let mut project = self.template()?;
+            let report = project.build_course(&own, slot, iso, visuals, &self.root)?;
+            return Ok((project, report));
+        }
+        let whole = layout;
+        let most = max_generated_nodes(slot);
+        let track = match &plan {
+            Some((plan, _)) => plan.track(most.is_some()),
+            None => layout.capped(most).track(),
+        }
+        .map_err(|e| refuse(&e))?;
+        let generated = plan.as_ref().map(|(plan, _)| Layout { looks: plan.looks(&track), ..plan.layout.clone() });
+        let layout = generated.as_ref().unwrap_or(layout);
         // The layout's own texture and scenery paths (relative to the
         // workspace folder) unless the caller already supplied assets.
         let mut resolved;
@@ -378,9 +447,37 @@ impl TrackWorkspace {
         } else {
             visuals
         };
-        let mut project = self.template()?;
+        // In the surroundings of an in-game course: its floor and walls.
+        let on_course = layout.course.is_some();
+        let floor = if on_course { project.course_floor()? } else { 0.0 };
+        let mut on_its_course;
+        let mut own_zones = Vec::new();
+        let mut seen = Vec::new();
+        let visuals = if on_course {
+            seen = project.scenery_seen()?;
+            own_zones = gx_formats::coli_layout::cpu_zones(project.coli.bytes())?;
+            on_its_course = TrackVisuals { kept_surfaces: project.prepare_converted(whole, plan.as_ref().map(|p| &p.0), &track, slot, iso)?, ..visuals.clone() };
+            if let Some((plan, _)) = &plan {
+                on_its_course.draw_beside_own_road(plan.undrawn());
+            }
+            &on_its_course
+        } else {
+            visuals
+        };
+        // Road that is there for the game only.
+        let with_unseen;
+        let unseen = whole.unseen(track.lap_length());
+        let visuals = if unseen.is_empty() {
+            visuals
+        } else {
+            let time = |d: f32| d / track.lap_length() * gx_track::generate::LOOP_TIME;
+            let mut own = visuals.clone();
+            own.kept_road.extend(unseen.iter().map(|&(a, b)| (time(a), time(b))));
+            with_unseen = own;
+            &with_unseen
+        };
         project.add_dash_board(iso)?;
-        for look in &visuals.custom.looks {
+        for look in visuals.custom.looks.iter().chain(visuals.custom.ground_looks.iter().map(|(_, look)| look)) {
             project.add_library_look(iso, look)?;
         }
         for item in visuals.custom.retail_scenery.iter().filter(|item| !item.hidden) {
@@ -389,23 +486,36 @@ impl TrackWorkspace {
         for (stage, texture) in visuals.custom.retail_textures() {
             project.add_library_texture(iso, stage, texture)?;
         }
-        let report = project.build_generated_track_with_ai_line(
+        let mut report = project.build_generated_track_with_ai_line(
             &track,
             &layout.effects,
             &layout.ai_line,
             visuals,
             Some(slot),
         )?;
-        // Apply COLI fog parameters from the track's VenueAtmosphere.
-        if !layout.atmosphere.is_default() {
-            let atmo = layout.atmosphere.resolve(slot.get());
-            let (start, end) = if atmo.fog_enabled {
-                (atmo.fog_start, atmo.fog_end)
-            } else {
-                (1_000_000.0, 2_000_000.0)
-            };
-            let _ = project.coli.set_fog_parameters(atmo.fog_type, start, end, atmo.fog_color);
+        if on_course {
+            let road: Vec<[f32; 3]> = track.road_samples().iter().map(|s| s.centre).collect();
+            report.sky = project.dress_course(layout, slot, iso, &self.root, !visuals.allow_over_budget, &road, floor)?;
+            if let Some((plan, graph)) = &plan {
+                let spliced = project.splice_course(plan, graph, &track, &own_zones, iso)?;
+                let own: Vec<bool> = spliced.parts.iter().flat_map(|p| std::iter::repeat_n(matches!(p.of, gx_track::keep::Source::Course(..)), p.nodes)).collect();
+                project.show_scenery(&seen, |node| own.get(node).copied().unwrap_or(false))?;
+                (report.nodes, report.lap) = (spliced.graph.nodes.len(), spliced.graph.track_length);
+                if report.sky.is_some() && !visuals.allow_over_budget {
+                    project.check_stage_budget()?;
+                }
+                report.coli_after = project.coli.bytes().len();
+                return Ok((project, report));
+            }
+            project.show_scenery(&seen, |_| false)?;
+            if report.sky.is_some() && !visuals.allow_over_budget {
+                project.check_stage_budget()?;
+            }
+            report.coli_after = project.coli.bytes().len();
+            return Ok((project, report));
         }
+        build_sky(&mut project, &mut report, layout, &track, slot, iso, &self.root, !visuals.allow_over_budget)?;
+        apply_fog(&mut project, layout, slot.get())?;
         // Apply Stage Studio COLI extensions (auto min_y, open track, anim range, volumes, spawns, gates).
         apply_stage_studio_to_coli(&mut project.coli, layout)?;
         Ok((project, report))
@@ -425,8 +535,7 @@ impl TrackWorkspace {
         let mut visuals = visuals.clone();
         visuals.allow_over_budget = true;
         let (project, report) = self.generate(layout, slot, retail_iso, &visuals)?;
-        let mut files = project.course_files_for_pc(slot)?;
-        files.extend(collect_venue_bg_files(layout, slot, retail_iso)?);
+        let files = project.course_files_for_pc(slot)?;
         fs::create_dir_all(out_dir).map_err(|e| io(out_dir, e))?;
         let mut written = Vec::with_capacity(files.len());
         for (rel, bytes) in &files {
@@ -456,8 +565,29 @@ pub fn fzgx_pc_mods_dir() -> Option<PathBuf> {
     }
 }
 
+/// Apply COLI fog parameters from the track's VenueAtmosphere.
+pub(crate) fn apply_fog(project: &mut ProjectFolder, layout: &Layout, slot: u8) -> Result<(), ProjectError> {
+    if !layout.atmosphere.is_default() {
+        let atmo = layout.atmosphere.resolve(slot);
+        let (start, end) = if atmo.fog_enabled {
+            (atmo.fog_start, atmo.fog_end)
+        } else {
+            (1_000_000.0, 2_000_000.0)
+        };
+        if project.coli.header().fog_curves != 0 {
+            let _ = project.coli.set_fog_parameters(atmo.fog_type, start, end, atmo.fog_color);
+        } else if atmo.fog_enabled {
+            // Five courses have no fog of their own to change.
+            let key = gx_formats::coli_layout::FogCurveKey { frame: 0.0, start, end, color: atmo.fog_color };
+            let bytes = gx_formats::coli_layout::set_fog_curves(project.coli.bytes(), atmo.fog_type, &[key])?;
+            project.coli = gx_formats::coli::ColiFile::from_bytes(&bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply Stage Studio rules, auto `min_y`, volumes, spawns, and gates to `coli`.
-fn apply_stage_studio_to_coli(coli: &mut gx_formats::coli::ColiFile, layout: &Layout) -> Result<(), ProjectError> {
+pub(crate) fn apply_stage_studio_to_coli(coli: &mut gx_formats::coli::ColiFile, layout: &Layout) -> Result<(), ProjectError> {
     let studio = &layout.studio;
     let mut bytes = coli.bytes().to_vec();
     let mut changed = false;
@@ -469,7 +599,13 @@ fn apply_stage_studio_to_coli(coli: &mut gx_formats::coli::ColiFile, layout: &La
         let lowest = layout
             .points
             .iter()
+            .chain(layout.roads.iter().filter(|road| road.ground && !road.hidden).flat_map(|road| &road.points))
             .map(|p| p.y)
+            .chain(layout.roads.iter().filter(|road| road.ground && !road.hidden).flat_map(|road| {
+                let down = road.motion.map_or(0.0, |motion| motion.travel[1].min(0.0));
+                road.points.iter().map(move |p| p.y + down)
+            }))
+            .chain(studio.moving_cells.iter().map(|cell| cell.position[1] - cell.amplitude[1].abs()))
             .fold(f32::INFINITY, f32::min);
         lowest.is_finite().then_some(lowest)
     } else {
@@ -537,35 +673,40 @@ fn apply_stage_studio_to_coli(coli: &mut gx_formats::coli::ColiFile, layout: &La
     Ok(())
 }
 
-/// When the track selects a specific retail venue different from `slot`'s native
-/// background archive, read the chosen venue's `bg/<src>.gma.lz` and `.tpl.lz`
-/// from `retail_iso` and remap them to `slot`'s expected `bg/<dst>.*` paths.
-fn collect_venue_bg_files(
+/// Put the track's sky round it (`gx_track::sky`): the one picked, or the
+/// slot's own. In a slot of the template's venue its own objects are that
+/// sky already, and are hidden when it is to have another.
+fn build_sky(
+    project: &mut crate::ProjectFolder,
+    report: &mut crate::BuildReport,
     layout: &Layout,
+    track: &gx_track::generate::GeneratedTrack,
     slot: CourseSlot,
-    retail_iso: &Path,
-) -> Result<Vec<(String, Vec<u8>)>, ProjectError> {
-    use gx_track::atmosphere::{Venue, bg_archive_for_slot};
-    if layout.atmosphere.venue == Venue::SlotDefault {
-        return Ok(Vec::new());
+    iso: &Path,
+    root: &Path,
+    enforce_budget: bool,
+) -> Result<(), ProjectError> {
+    use gx_track::atmosphere::Venue;
+    let atmosphere = &layout.atmosphere;
+    if crate::sky::is_the_slots_own(atmosphere, slot.get()) {
+        return Ok(());
     }
-    let src_stem = layout.atmosphere.venue.preset().bg_archive;
-    let Some(dst_stem) = bg_archive_for_slot(slot.get()) else {
-        return Ok(Vec::new());
-    };
-    if src_stem == dst_stem {
-        return Ok(Vec::new());
+    if crate::sky::loads_the_templates_venue(slot.get()) {
+        project.hide_own_venue(iso)?;
     }
-    let disc = gx_formats::disc::Disc::open(retail_iso)?;
-    let mut out = Vec::with_capacity(2);
-    for ext in ["gma.lz", "tpl.lz"] {
-        let src_path = format!("bg/{src_stem}.{ext}");
-        let dst_path = format!("bg/{dst_stem}.{ext}");
-        if let Ok(bytes) = disc.read_raw(src_path.as_bytes()) {
-            out.push((dst_path, bytes));
+    let before = project.clone();
+    let points: Vec<[f32; 3]> = track.road_samples().iter().map(|s| s.centre).collect();
+    match project.append_sky_that_fits(iso, root, &atmosphere.layers(slot.get()), &points, crate::road_unlit(slot), enforce_budget) {
+        Ok(sky) => report.sky = Some(sky),
+        // Nobody asked for this sky: a track that was built without it still is.
+        Err(error) if !atmosphere.has_own_layers() && atmosphere.venue == Venue::SlotDefault => {
+            *project = before;
+            report.sky_left_out = Some(error.to_string());
         }
+        Err(error) => return Err(ProjectError::Verification(format!("the sky: {error}. Hide a layer, or build for FZGX-Native, which has no such limit"))),
     }
-    Ok(out)
+    report.coli_after = project.coli.bytes().len();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -637,6 +778,44 @@ mod tests {
         let workspace = TrackWorkspace { root: dir.path().to_path_buf() };
         let error = workspace.load_layout().unwrap_err().to_string();
         assert!(error.contains("layout.json"), "{error}");
+    }
+
+    #[test]
+    fn a_road_imported_with_the_node_limit_of_its_course_loses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = TrackWorkspace { root: dir.path().to_path_buf() };
+        let points = [[0.0, 0.0], [0.0, -900.0], [900.0, -900.0], [900.0, 0.0]].map(|[x, z]| gx_track::layout::LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None });
+        let mut layout = Layout::bare(points.to_vec(), 90.0);
+        let mut limit = |fine: bool, course: Option<u8>| {
+            (layout.fine, layout.max_nodes) = (fine, Some(19));
+            layout.course = course.map(|stage| gx_track::course::CourseStart { stage, road: None, converted: None, objects: Vec::new(), known: Default::default() });
+            workspace.save_layout(&layout).unwrap();
+            workspace.load_layout().unwrap().max_nodes
+        };
+        assert_eq!(limit(true, None), None);
+        assert_eq!(limit(false, None), Some(19), "one set by hand");
+        assert_eq!(limit(true, Some(29)), Some(19), "the course itself");
+        let mut kept = layout.clone();
+        (kept.fine, kept.max_nodes, kept.course) = (true, Some(19), None);
+        kept.points[1].y = 5.0;
+        workspace.save_autosave(&kept).unwrap();
+        assert_eq!(workspace.load_autosave().unwrap().unwrap().max_nodes, None, "work not saved yet");
+    }
+
+    /// The points of a road made from a course are fitted for the cubic
+    /// curve; the other one kinks between them.
+    #[test]
+    fn a_road_made_from_a_course_opens_with_the_curve_it_was_fitted_for() {
+        use gx_track::layout::SplineKind;
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = TrackWorkspace { root: dir.path().to_path_buf() };
+        let points = [[0.0, 0.0], [0.0, -900.0], [900.0, -900.0], [900.0, 0.0]].map(|[x, z]| gx_track::layout::LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None });
+        let mut layout = Layout { spline: SplineKind::CatmullRom, fine: true, ..Layout::bare(points.to_vec(), 90.0) };
+        workspace.save_layout(&layout).unwrap();
+        assert_eq!(workspace.load_layout().unwrap().spline, SplineKind::Cubic);
+        layout.fine = false;
+        workspace.save_layout(&layout).unwrap();
+        assert_eq!(workspace.load_layout().unwrap().spline, SplineKind::CatmullRom, "a road of its own");
     }
 
     #[test]

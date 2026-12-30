@@ -411,6 +411,7 @@ fn builds_generated_road_barriers_and_hides_retail_models() -> TestResult {
         surface: None,
         road_unlit: false,
         undrawn: Vec::new(),
+        tube_undrawn: Vec::new(),
         barrier_undrawn: Vec::new(),
         custom: Default::default(),
     };
@@ -463,6 +464,7 @@ fn a_pipe_track_draws_a_tube_without_barriers_and_still_patches() -> TestResult 
         surface: None,
         road_unlit: false,
         undrawn: Vec::new(),
+        tube_undrawn: Vec::new(),
         barrier_undrawn: Vec::new(),
         custom: Default::default(),
     };
@@ -582,7 +584,7 @@ fn a_pipe_section_builds_with_pads_on_road_and_on_its_wall() -> TestResult {
     let track = LoopParams::default()
         .stadium()
         .unwrap()
-        .with_sections(&[ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: 60.0 }, transition: gx_track::generate::DEFAULT_TRANSITION, hidden: false }])?;
+        .with_sections(&[ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: 60.0 }, transition: gx_track::generate::DEFAULT_TRANSITION, hidden: false, sizes: Vec::new() }])?;
     let dash = |at: f32| Effects { dash: vec![DashPlate { at, lateral: 0.0, length: 20.0, width: 20.0, hidden: false }], recover: vec![], ..Default::default() };
     let path = temporary.path().join("section");
     ProjectFolder::import_iso(&iso, &path, 1)?;
@@ -675,18 +677,72 @@ fn build_generated_track_reproduces_the_accepted_slot9_build() -> TestResult {
     let track = layout.capped(gx_project::max_generated_nodes(slot)).track()?;
     let report = project.build_generated_track(&track, &layout.effects, &gx_project::TrackVisuals::course01_default(), Some(slot))?;
     assert_eq!((report.nodes, report.dash, report.recover), (114, 2, 1));
-    assert_eq!(sha256_hex(project.coli.bytes()), "0b843ce304eb796634279c4a824b840801760e9dcded540743b1881e0493c606");
+    // Since 2026-12-29 the racers' list of pads is this track's own; without
+    // it the file is 0b843ce3… as before.
+    assert_eq!(sha256_hex(project.coli.bytes()), "bda1978f8d0cd2db138632a3a3df0ad4ebd2f42a9b207d5008d0263cc73ec9f3");
     let asset = |name: &str| sha256_hex(&project.assets.iter().find(|a| a.name == name).unwrap().bytes);
     // The accepted build (2b6e76bf…) with the road submesh drawn unlit, as
     // slot 9's venue draws its roads (flags 1, white): only those 12 header
     // bytes differ; reverting them reproduces 2b6e76bf….
-    assert_eq!(asset("stage/st01.gma.lz"), "4c78aeaba9708a4a49da634929f0eb62e85511263bc54afe37db084051ade140");
+    // Since 2026-12-29 the recover lanes (`C01_ROAD02`) reach exactly to their
+    // ends and lie on the road as drawn; every other model is as it was
+    // (4c78aeab…).
+    assert_eq!(asset("stage/st01.gma.lz"), "5cf2de8d2a3f8b7822764a9d8ae42dfd0f7be67efbac21db79d64c59a9d4ba86");
     // The minimap textures: since 2026-10-06 the band is the road's own
     // width through the map camera (was 8 pixels to each side; 27aeed6a…),
     // accepted in race g8. Since 2026-12-27 pictures no model uses are left
     // out, and ten COLI values differ by rounding (under 1e-14).
     assert_eq!(asset("stage/st01.tpl.lz"), "953b601a1c34b80c8472e363c193eff3b486440173e2e06c1198c4ddf8cddf1b");
     assert_eq!(asset("stage/selst01.gma.lz"), "f1214777d953ec0b63a9f236d5e445ffd9015d812812dad901673a63288f8137");
+    Ok(())
+}
+
+/// A track too large for its slot's map camera is built with a camera of its
+/// own on the disc, one that fits leaves the game's module as it is, and the
+/// courses built onto a disc before it keep theirs.
+#[test]
+fn a_large_track_gets_a_map_camera_of_its_own() -> TestResult {
+    use gx_formats::{line, minimap};
+    let Some((_, iso)) = required_retail() else { return Ok(()) };
+    let dir = tempfile::tempdir()?;
+    let small: gx_track::layout::Layout =
+        serde_json::from_str(include_str!("../../../examples/layouts/demo-effects.json"))?;
+    let mut large = small.clone();
+    for p in &mut large.points {
+        (p.x, p.z) = (p.x * 6.0, p.z * 6.0);
+    }
+    large.effects = Default::default();
+    let workspace = gx_project::TrackWorkspace::create(&iso, &dir.path().join("track"), &small)?;
+    let visuals = gx_project::TrackVisuals::course01_default();
+    let rel = |path: &std::path::Path| -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+        let file = Disc::open(path)?.read("enemy_line/line__.bin")?;
+        let rel = line::decode_main_rel(&file, line::Region::Int)?;
+        Ok((file, rel))
+    };
+    let (file, retail) = rel(&iso)?;
+    let [nine, seven] = [9, 7].map(|k| gx_track::CourseSlot::new(k).unwrap());
+    let first = workspace.build(&large, nine, &iso, &visuals, "large")?;
+    let (own_file, own) = rel(&first.iso)?;
+    assert_eq!((own_file.len(), own.len()), (file.len(), retail.len()));
+    let camera = minimap::camera(&own, 9)?;
+    let line = gx_track::minimap::centreline(&large.track()?);
+    assert!(!gx_track::minimap::frames(&line, &minimap::camera(&retail, 9)?));
+    assert!(gx_track::minimap::frames(&line, &camera), "{camera:?}");
+    assert!(first.report.minimap_extent.iter().all(|v| v.abs() < 1.0), "{:?}", first.report.minimap_extent);
+    let changed: Vec<usize> = (0..own.len()).filter(|&i| own[i] != retail[i]).collect();
+    assert!(!changed.is_empty() && changed[changed.len() - 1] - changed[0] < 0x1c, "one record only");
+    // The next course on that disc keeps the first one's camera.
+    let second = workspace.build(&small, seven, &first.iso, &visuals, "second")?;
+    let (_, both) = rel(&second.iso)?;
+    assert_eq!((minimap::camera(&both, 9)?, minimap::camera(&both, 7)?), (camera, minimap::camera(&retail, 7)?));
+    fs::remove_file(&second.iso)?;
+    // A small track in the slot again: the game's own camera again.
+    let third = workspace.build(&small, nine, &first.iso, &visuals, "third")?;
+    assert_eq!(rel(&third.iso)?.1, retail);
+    fs::remove_file(&first.iso)?;
+    fs::remove_file(&third.iso)?;
+    let plain = workspace.build(&small, nine, &iso, &visuals, "plain")?;
+    assert_eq!(rel(&plain.iso)?.0, file);
     Ok(())
 }
 
@@ -711,7 +767,12 @@ fn track_workspace_builds_a_patchable_iso() -> TestResult {
     // board model (was 5890caea…: the venue's `DASH01_BOARD` objects moved,
     // which Lightning, this slot's venue, has no model for). Since 2026-12
     // the height machines fall off at follows the track (one value, 0xfc).
-    assert_eq!(sha256_hex(&coli), "ee6a85e364cb644cc04e2bc1cabf60da47e2db0245d828ffa585dc9db2d2aa5e");
+    // Since 2026-12-28 the slot's own sky is built in: two objects more;
+    // without them the file is ee6a85e3… as before.
+    assert_eq!(built.report.sky.as_ref().map(|sky| (sky.layers, sky.objects)), Some((2, 2)));
+    // Since 2026-12-29 the racers' list of pads is this track's own; without
+    // it the file is d1747f06… as before.
+    assert_eq!(sha256_hex(&coli), "c33e3fac9c04d0cce8746cd426320a161c0db7283ec2c106cf1566c8a8888ae3");
     // build_refuses_existing_output
     assert!(workspace.build(&layout, slot, &iso, &visuals, "t1").is_err());
     // a moved start line is refused before any output is written
@@ -804,7 +865,7 @@ fn a_generated_road_is_unlit_on_a_slot_whose_venue_draws_roads_unlit() -> TestRe
     };
     let temporary = tempfile::tempdir()?;
     let track = LoopParams::default().stadium().unwrap();
-    let piped = track.clone().with_sections(&[ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: 60.0 }, transition: gx_track::generate::DEFAULT_TRANSITION, hidden: false }])?;
+    let piped = track.clone().with_sections(&[ShapeSection { from: 1000.0, to: 2000.0, shape: Shape::Pipe { radius: 60.0 }, transition: gx_track::generate::DEFAULT_TRANSITION, hidden: false, sizes: Vec::new() }])?;
     // (destination slot, track, expected per-submesh unlit flags of C01_ROAD01)
     for (name, slot, track, expected) in [("mute", 1, &track, vec![0]), ("lightning", 9, &track, vec![1]), ("lightning-pipe", 9, &piped, vec![1])] {
         let path = temporary.path().join(name);

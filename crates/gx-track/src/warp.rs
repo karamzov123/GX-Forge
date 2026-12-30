@@ -73,13 +73,22 @@ fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
 /// The frame of `chain` at `t`: forward is the checkpoint plane normal,
 /// up and right are the chain's local y and x made orthogonal to it (in
 /// that order), width is [`TrackFrame::width`]. `None` when degenerate.
+/// Under a path that is not scaled evenly the road lies along its x, and
+/// what faces ahead is not its z ([`SegmentChain::facing`]).
 pub fn frame(chain: &SegmentChain, t: f32) -> Option<Frame> {
     let (m, origin) = chain.world(t);
-    let forward = unit(apply(m, [0.0, 0.0, -1.0]))?;
-    let y = apply(m, [0.0, 1.0, 0.0]);
-    let up = unit(sub(y, scaled(forward, dot(y, forward))))?;
-    let x = apply(m, [1.0, 0.0, 0.0]);
-    let right = unit(sub(sub(x, scaled(forward, dot(x, forward))), scaled(up, dot(x, up))))?;
+    let (x, y) = (apply(m, [1.0, 0.0, 0.0]), apply(m, [0.0, 1.0, 0.0]));
+    let square = |v: [f64; 3], a: [f64; 3]| unit(sub(v, scaled(a, dot(v, a))));
+    let (forward, right, up);
+    if chain.is_uneven(t) {
+        forward = unit(chain.facing(t))?;
+        right = square(x, forward)?;
+        up = unit(sub(sub(y, scaled(forward, dot(y, forward))), scaled(right, dot(y, right))))?;
+    } else {
+        forward = unit(apply(m, [0.0, 0.0, -1.0]))?;
+        up = square(y, forward)?;
+        right = unit(sub(sub(x, scaled(forward, dot(x, forward))), scaled(up, dot(x, up))))?;
+    }
     let width = f64::from(TrackFrame::width(chain, t)).abs();
     origin.iter().all(|v| v.is_finite()).then_some(Frame { origin, right, up, forward, width })
 }
@@ -420,6 +429,22 @@ impl Mapped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_under_a_wide_path_faces_along_its_road() {
+        // A path scaled to its road's width, and a lane turned 2 degrees
+        // under it: with the scales it would face 70 degrees aside.
+        let mut path = crate::curve::SegmentCurves::default();
+        path.statics[0] = 80.0;
+        let mut lane = crate::curve::SegmentCurves::default();
+        (lane.statics[0], lane.statics[4], lane.statics[5]) = (0.5, 2.0, 1.0);
+        let chain = SegmentChain { segments: vec![path, lane], leaf_flags: 0 };
+        let f = frame(&chain, 0.0).unwrap();
+        let near = |a: [f64; 3], b: [f64; 3]| dot(a, b) > 0.999;
+        assert!(near(f.forward, [0.0, 0.0, -1.0]) && near(f.right, [1.0, 0.0, 0.0]) && near(f.up, [0.0, 1.0, 0.0]), "{f:?}");
+        assert!((f.width - 40.0).abs() < 0.1);
+        assert!(near(crate::curve::TrackFrame::forward(&chain, 0.0).map(f64::from), [0.0, 0.0, -1.0]));
+    }
     use gx_formats::coli_layout::{TrackGraphNode, TrackSegment};
 
     fn key(time: f32, value: f32) -> [u8; 20] {

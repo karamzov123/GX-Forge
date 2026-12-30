@@ -77,18 +77,23 @@ pub struct Helper {
     pub port: u16,
 }
 
+/// Whether tests start without sound.
+pub const MUTED_SETTING: crate::settings::Pref = crate::settings::Pref { name: "test_muted", legacy: "gx_test_muted" };
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub dolphin: PathBuf,
     /// The Dolphin user folder to run with.
     pub profile: PathBuf,
     pub args: Vec<String>,
+    /// Start it without sound, whatever the profile says.
+    pub muted: bool,
     /// Without it Dolphin is started by itself and no trace is written.
     pub helper: Option<Helper>,
 }
 
 impl LaunchConfig {
-    pub fn new(paths: &crate::paths::Paths, controls: &Controls) -> Result<Self, String> {
+    pub fn new(paths: &crate::paths::Paths, controls: &Controls, muted: bool) -> Result<Self, String> {
         let dolphin = paths.dolphin.clone().ok_or("Choose Dolphin in File → Paths…")?;
         if !dolphin.is_file() {
             return Err(format!("Dolphin is not at {}: choose it in File → Paths…", dolphin.display()));
@@ -104,7 +109,12 @@ impl LaunchConfig {
             }
             _ => None,
         };
-        Ok(Self { dolphin, profile: controls.profile(paths.dolphin_user.as_deref())?, args: paths.dolphin_args.clone(), helper })
+        Ok(Self { dolphin, profile: controls.profile(paths.dolphin_user.as_deref())?, args: paths.dolphin_args.clone(), muted, helper })
+    }
+
+    /// (For this run only: `-C` does not go into the profile.)
+    fn sound_args(&self) -> &'static [&'static str] {
+        if self.muted { &["-C", "Dolphin.DSP.Muted=True"] } else { &[] }
     }
 }
 
@@ -399,13 +409,16 @@ fn kill_group(child: &mut Child) {
 }
 
 /// Format [`crate::direct::Start`] for FZGX-Native's `FZGX_START` environment
-/// variable (`stage:mode:racers:machine`).
+/// variable (`stage:mode:racers:machine`, and `:laps` if they are not 3; games up to 0.2.4 take no notice of the
+/// laps and race 3).
 pub fn pc_start_env(start: crate::direct::Start) -> String {
     let (mode, racers) = match start.race {
         crate::direct::Race::TimeAttack => (2u8, 1u8),
         crate::direct::Race::Practice { rivals } => (3u8, rivals.clamp(1, 29) + 1),
     };
-    format!("{}:{mode}:{racers}:{}", start.stage, start.machine)
+    // (A practice race that is given laps ends after them.)
+    let laps = if start.laps == 3 { String::new() } else { format!(":{}", start.laps) };
+    format!("{}:{mode}:{racers}:{}{laps}", start.stage, start.machine)
 }
 
 impl Session {
@@ -415,12 +428,16 @@ impl Session {
     /// not set the game keeps the records of changed courses apart from
     /// the player's own save. It runs in its own process group so
     /// [`Self::stop`] ends it cleanly.
-    pub fn start_pc(program: &Path, mods: &Path, start: Option<crate::direct::Start>, log: &Path) -> Result<Session, String> {
+    pub fn start_pc(program: &Path, mods: &Path, start: Option<crate::direct::Start>, muted: bool, log: &Path) -> Result<Session, String> {
         let mods = std::path::absolute(mods).map_err(|e| format!("{}: {e}", mods.display()))?;
         let mut cmd = Command::new(program);
         cmd.env("FZGX_MODS", mods).env_remove("FZGX_CHANGED_FILES").env_remove("FZGX_START");
         if let Some(start) = start {
             cmd.env("FZGX_START", pc_start_env(start));
+        }
+        if muted {
+            // SDL's silent device: the player's volume settings stay.
+            cmd.env("SDL_AUDIO_DRIVER", "dummy");
         }
         let mut child = spawn_logged(cmd, log).map_err(|e| format!("starting {}: {e}", program.display()))?;
         // One that gives up at once says why in its last line.
@@ -438,7 +455,7 @@ impl Session {
     pub fn start_dolphin(config: &LaunchConfig, iso: &Path, trace_out: &Path, log: &Path) -> Result<Session, String> {
         let Some(helper) = &config.helper else {
             let mut cmd = Command::new(&config.dolphin);
-            cmd.arg("-u").arg(&config.profile).args(&config.args).args(["-b", "-e"]).arg(iso);
+            cmd.arg("-u").arg(&config.profile).args(&config.args).args(config.sound_args()).args(["-b", "-e"]).arg(iso);
             let child = spawn_logged(cmd, log).map_err(|e| format!("starting {}: {e}", config.dolphin.display()))?;
             return Ok(Session { children: vec![child] });
         };
@@ -487,7 +504,8 @@ impl Session {
             .arg(&helper.dol)
             .args(["--", "-u"])
             .arg(&config.profile)
-            .args(&config.args);
+            .args(&config.args)
+            .args(config.sound_args());
         let server = spawn_logged(server, log).map_err(|e| format!("starting gcmem-server: {e}"))?;
         let mut session = Session { children: vec![server] };
         let deadline = Instant::now() + timeout;
@@ -611,6 +629,7 @@ mod tests {
             dolphin: dir.join("fake-dolphin"),
             profile: dir.to_path_buf(),
             args: Vec::new(),
+            muted: false,
             helper: Some(helper(dir)),
         }
     }
@@ -649,6 +668,37 @@ mod tests {
         let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
         assert_eq!(args.trim(), format!("-u {} -C A.B=1 -b -e /x/a.iso", dir.path().display()));
         session.stop();
+    }
+
+    #[test]
+    fn a_muted_test_makes_no_sound_in_either_game() {
+        let dir = tempfile::tempdir().unwrap();
+        // (Waited for, and taken away: the next round must not read it again.)
+        let said = |name: &str| {
+            let path = dir.path().join(name);
+            for _ in 0..500 {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                if text.ends_with('\n') {
+                    std::fs::remove_file(&path).unwrap();
+                    return text.trim().to_owned();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("{name} was not written");
+        };
+        let game = script(dir.path(), "game", "echo \"driver:$SDL_AUDIO_DRIVER\" > \"$(dirname \"$0\")/sound\"; sleep 300");
+        let dolphin = script(dir.path(), "dolphin", "echo \"$@\" > \"$(dirname \"$0\")/args\"; sleep 300");
+        for muted in [true, false] {
+            let _session = Session::start_pc(&game, dir.path(), None, muted, &dir.path().join("log")).unwrap();
+            assert_eq!(said("sound") == "driver:dummy", muted);
+            let config = LaunchConfig { dolphin: dolphin.clone(), helper: None, muted, ..config(dir.path()) };
+            let _session = Session::start_dolphin(&config, Path::new("/x/a.iso"), Path::new("/x/t"), &dir.path().join("log")).unwrap();
+            assert_eq!(said("args").contains("-C Dolphin.DSP.Muted=True -b"), muted);
+        }
+        // Through the helper too.
+        let config = LaunchConfig { muted: true, helper: Some(Helper { port: 18779, ..helper(dir.path()) }), ..config(dir.path()) };
+        let _session = Session::start(&config, config.helper.as_ref().unwrap(), Path::new("/x/a.iso"), Path::new("/x/t"), &dir.path().join("log"), |_| Ok(dir.path().join("server.args").exists())).unwrap();
+        assert!(said("server.args").ends_with("-C Dolphin.DSP.Muted=True"));
     }
 
     #[test]

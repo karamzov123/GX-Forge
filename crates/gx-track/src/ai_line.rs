@@ -15,11 +15,64 @@
 //!   record with `dist_end <= -1.0`. `kind = 1` is recover, `kind = 3` is
 //!   dash; entries with `kind != 1` guide AI targeting.
 
-use crate::generate::{Effects, GeneratedTrack, Side, SurfaceSampler};
+use crate::generate::{Effects, GeneratedTrack, RailSection, Rails, Side, SurfaceSampler};
 
 pub const AI_LINE_LANES: usize = 4;
 pub const AI_LINE_SAMPLES: usize = 512;
 pub const AI_LINE_BYTES: usize = AI_LINE_LANES * AI_LINE_SAMPLES;
+
+/// Says that a line has no point here: the game's racers steer for the next
+/// one there is.
+pub const NO_POINT: i8 = -128;
+
+/// A jump plate this far before a gap is there to jump it.
+const JUMP_REACH: f32 = 150.0;
+
+/// A square corner: the road turns this much at least (degrees), with a radius
+/// of less than this many times its half width.
+const SQUARE_TURN: f32 = 50.0;
+const SQUARE_RADIUS: f32 = 2.2;
+/// How far before and after it racers have no point to steer for, and over
+/// what length they come to its inside before that and leave it after.
+const SQUARE_BEFORE: f32 = 20.0;
+const SQUARE_AFTER: f32 = 20.0;
+const SQUARE_GATHER: f32 = 150.0;
+const SQUARE_SPREAD: f32 = 80.0;
+/// How far inside, as a share of the way to the margin.
+const SQUARE_INSIDE: f32 = 0.6;
+
+/// The square corners of a road with an open edge on their outside: (from,
+/// to, 1 to the right or -1), lap distances. (Along a barrier racers slide
+/// round; past an open edge they fall.)
+fn square_corners(sampler: &SurfaceSampler, lap: f32, rails: &[RailSection]) -> Vec<(f32, f32, f32)> {
+    let step = 10.0f32;
+    let count = (lap / step) as usize;
+    let mut found: Vec<(f32, f32, f32)> = Vec::new();
+    let mut last = sampler.cross_section(0.0);
+    for k in 1..=count {
+        let s = k as f32 * step;
+        let next = sampler.cross_section(s);
+        if let (Some(a), Some(b)) = (last, next) {
+            let ([ax, ay, az], [bx, by, bz]) = (a.forward, b.forward);
+            let turned = -((ay * bz - az * by) * b.up[0] + (az * bx - ax * bz) * b.up[1] + (ax * by - ay * bx) * b.up[2]);
+            let turn = turned.atan2(ax * bx + ay * by + az * bz).to_degrees();
+            let sharp = turn.abs() > (step / (SQUARE_RADIUS * b.half_width).max(1.0)).to_degrees();
+            if sharp && !sampler.in_tube(s) && b.half_width > crate::generate::GAP_WIDTH {
+                match found.last_mut() {
+                    Some(corner) if s - step - corner.1 < 30.0 && corner.2 * turn > 0.0 => (corner.1, corner.2) = (s, corner.2 + turn),
+                    _ => found.push((s - step, s, turn)),
+                }
+            }
+        }
+        last = next;
+    }
+    found.retain(|&(from, to, turn)| {
+        let outside = if turn > 0.0 { Rails::Right } else { Rails::Left };
+        let open = |r: &RailSection| !r.hidden && r.from < to + 100.0 && r.to > from - 100.0 && (r.rails == Rails::None || r.rails == outside);
+        turn.abs() > SQUARE_TURN && rails.iter().any(open)
+    });
+    found.into_iter().map(|(from, to, turn)| (from, to, turn.signum())).collect()
+}
 
 /// Tunable parameters for generating the 4 parallel AI racing lines.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -77,6 +130,53 @@ fn default_ai_point_radius() -> f32 {
     160.0
 }
 
+/// A place on the road that a line was laid along, and where its four lanes
+/// lie there (`-1.0` left edge .. `+1.0` right edge). `None`: no point there,
+/// racers steer for the next.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LaidPoint {
+    pub place: [f32; 3],
+    pub lanes: [Option<f32>; AI_LINE_LANES],
+}
+
+/// A laid line counts where the road is within this of it, and between two of
+/// its places that are not farther apart than that.
+const LAID_NEAR: f32 = 12.0;
+const LAID_APART: f32 = 160.0;
+
+/// Where the lanes of a laid line lie at a place on the road (`-0.5..0.5`),
+/// if it was laid there.
+fn laid_at(laid: &[LaidPoint], centre: [f32; 3], forward: [f32; 3], tube: bool) -> Option<[Option<f32>; AI_LINE_LANES]> {
+    let sub = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| a[k] - b[k]) };
+    let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f32>();
+    let mut best: Option<(f32, usize, f32)> = None;
+    for (i, a) in laid.iter().enumerate() {
+        let way = sub(laid[(i + 1) % laid.len()].place, a.place);
+        let long = dot(way, way);
+        // (Another road may cross here.)
+        if !(1e-3..LAID_APART * LAID_APART).contains(&long) || dot(way, forward) < 0.5 * long.sqrt() {
+            continue;
+        }
+        let share = (dot(sub(centre, a.place), way) / long).clamp(0.0, 1.0);
+        let off = sub(centre, std::array::from_fn(|k| a.place[k] + way[k] * share));
+        let off = dot(off, off);
+        if off < LAID_NEAR * LAID_NEAR && best.is_none_or(|b| off < b.0) {
+            best = Some((off, i, share));
+        }
+    }
+    let (_, i, share) = best?;
+    let (a, b) = (laid[i].lanes, laid[(i + 1) % laid.len()].lanes);
+    Some(std::array::from_fn(|lane| match (a[lane], b[lane]) {
+        // (Round a tube the way on may be over its edge, which is one.)
+        (Some(a), Some(b)) if tube && (b - a).abs() > 1.0 => {
+            let v = a + (b - a - 2.0 * (b - a).signum()) * share;
+            Some((if v.abs() > 1.0 { v - 2.0 * v.signum() } else { v }) * 0.5)
+        }
+        (Some(a), Some(b)) => Some((a + (b - a) * share) * 0.5),
+        (a, b) => (if share < 0.5 { a } else { b }).map(|v| v * 0.5),
+    }))
+}
+
 /// Editable AI racing line settings stored in `layout.json` and exported into
 /// `enemy_line/lineNN.bin`.
 #[derive(Debug, Clone, PartialEq, Default, serde::Deserialize, serde::Serialize)]
@@ -86,11 +186,15 @@ pub struct AiLineSettings {
     pub config: AiLineConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<AiLinePoint>,
+    /// A line that came with the road: an in-game course's own. Followed
+    /// wherever the road is still where it was, in place of a made one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub laid: Vec<LaidPoint>,
 }
 
 impl AiLineSettings {
     pub fn is_default(&self) -> bool {
-        self.config.is_default() && self.points.is_empty()
+        self.config.is_default() && self.points.is_empty() && self.laid.is_empty()
     }
 }
 
@@ -100,12 +204,17 @@ impl AiLineSettings {
 pub fn sample_ai_lane(bytes: &[u8; AI_LINE_BYTES], lane: usize, fraction: f32) -> f32 {
     let lane = lane.min(AI_LINE_LANES - 1);
     let f = fraction.rem_euclid(1.0) * AI_LINE_SAMPLES as f32;
-    let i0 = (f.floor() as usize) % AI_LINE_SAMPLES;
-    let i1 = (i0 + 1) % AI_LINE_SAMPLES;
-    let t = f - f.floor();
-    let base = lane * AI_LINE_SAMPLES;
-    let v0 = bytes[base + i0] as i8 as f32 / 128.0;
-    let v1 = bytes[base + i1] as i8 as f32 / 128.0;
+    let i = (f.floor() as usize) % AI_LINE_SAMPLES;
+    let value = |i: usize| bytes[lane * AI_LINE_SAMPLES + i % AI_LINE_SAMPLES] as i8;
+    // The points before and after it: some places have none.
+    let back = (0..AI_LINE_SAMPLES).find(|k| value(i + AI_LINE_SAMPLES - k) != NO_POINT).unwrap_or(0);
+    let on = (1..=AI_LINE_SAMPLES).find(|k| value(i + k) != NO_POINT).unwrap_or(1);
+    let t = (back as f32 + f - f.floor()) / (back + on) as f32;
+    let (v0, v1) = (f32::from(value(i + AI_LINE_SAMPLES - back)) / 128.0, f32::from(value(i + on)) / 128.0);
+    // (Over the edge of a tube: not through its middle.)
+    if (v1 - v0).abs() > 1.0 {
+        return if t < 0.5 { v0 } else { v1 };
+    }
     v0 + (v1 - v0) * t
 }
 
@@ -129,7 +238,7 @@ pub fn generate_ai_lines_with_settings(
 ) -> [u8; AI_LINE_BYTES] {
     let sampler = track.surface_sampler();
     let lap = track.lap_length().max(1.0);
-    generate_ai_lines_from_sampler_with_settings(&sampler, lap, effects, settings)
+    generate_ai_lines_from_sampler_with_settings(&sampler, lap, effects, track.rail_sections(), settings)
 }
 
 /// Generate a 2,048-byte `enemy_line/line%02d.bin` buffer directly from a
@@ -143,9 +252,9 @@ pub fn generate_ai_lines_from_sampler(
 ) -> [u8; AI_LINE_BYTES] {
     let settings = AiLineSettings {
         config: *config,
-        points: Vec::new(),
+        ..Default::default()
     };
-    generate_ai_lines_from_sampler_with_settings(sampler, lap_length, effects, &settings)
+    generate_ai_lines_from_sampler_with_settings(sampler, lap_length, effects, &[], &settings)
 }
 
 /// Generate a 2,048-byte `enemy_line/line%02d.bin` buffer directly from a
@@ -154,6 +263,7 @@ pub fn generate_ai_lines_from_sampler_with_settings(
     sampler: &SurfaceSampler,
     lap_length: f32,
     effects: &Effects,
+    rails: &[RailSection],
     settings: &AiLineSettings,
 ) -> [u8; AI_LINE_BYTES] {
     let config = &settings.config;
@@ -163,13 +273,15 @@ pub fn generate_ai_lines_from_sampler_with_settings(
     // Sample road cross-sections along the lap to compute signed horizontal turn rate.
     let mut sections = Vec::with_capacity(AI_LINE_SAMPLES);
     for i in 0..AI_LINE_SAMPLES {
-        let s = ((i as f32 + 0.5) * step).min(lap);
+        let s = (i as f32 * step).min(lap);
         sections.push(
             sampler
                 .cross_section(s)
                 .expect("sample distance within 0..=lap"),
         );
     }
+    let in_tube: Vec<bool> = (0..AI_LINE_SAMPLES).map(|i| sampler.in_tube((i as f32 * step).min(lap))).collect();
+    let laid: Vec<_> = sections.iter().zip(&in_tube).map(|(at, &tube)| laid_at(&settings.laid, at.centre, at.forward, tube)).collect();
     let mut curvature = vec![0.0f32; AI_LINE_SAMPLES];
     for i in 0..AI_LINE_SAMPLES {
         let prev = &sections[(i + AI_LINE_SAMPLES - 1) % AI_LINE_SAMPLES];
@@ -198,16 +310,41 @@ pub fn generate_ai_lines_from_sampler_with_settings(
         })
         .collect();
 
+    // Whether a gap begins soon after `s`: as far as a plate carries.
+    let gap_after = |s: f32| {
+        let near = (0..=(JUMP_REACH / 10.0) as usize).map(|k| (s + 10.0 * k as f32) % lap);
+        near.filter_map(|s| sampler.cross_section(s)).any(|road| road.half_width <= crate::generate::GAP_WIDTH)
+    };
+    // Around square corners, unless the line does not lean at all: how much
+    // racers are drawn to a side there, and where they have no point.
+    let corners = if config.apex_strength > 0.0 { square_corners(sampler, lap, rails) } else { Vec::new() };
+    let gathered = |s: f32| -> (f32, f32, bool) {
+        let near = corners.iter().map(|&(from, to, side)| {
+            // How far before or after it, the short way round the lap.
+            let before = (from - s).rem_euclid(lap);
+            let after = (s - to).rem_euclid(lap);
+            if to - from >= lap || (s - from).rem_euclid(lap) <= to - from {
+                return (1.0, side, true);
+            }
+            let (off, clear, over) = if before < after { (before, SQUARE_BEFORE, SQUARE_GATHER) } else { (after, SQUARE_AFTER, SQUARE_SPREAD) };
+            let w = (1.0 - (off - clear - 2.0 * step).max(0.0) / over).clamp(0.0, 1.0);
+            (w * w * (3.0 - 2.0 * w), side, off <= clear)
+        });
+        near.max_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2))).unwrap_or((0.0, 0.0, false))
+    };
     let margin = config.edge_margin.clamp(0.05, 0.48);
     let mut out = [0u8; AI_LINE_BYTES];
 
     for lane in 0..AI_LINE_LANES {
         let base = config.base_lanes[lane];
         for i in 0..AI_LINE_SAMPLES {
-            let s = (i as f32 + 0.5) * step;
-            // Inside apex lean: `curr.right` points toward driver's left in gx-track's
-            // right-handed frame, while `enemy_line` uses negative = left, positive = right.
-            let mut lat = base - smoothed[i] * config.apex_strength;
+            let s = i as f32 * step;
+            // Inside apex lean: `right` is the driver's right, as positive is in
+            // `enemy_line` (retail lines go to the inside of corners the same way).
+            // Not in a tube: machines ride up its wall by themselves, and one
+            // drawn to the inside falls off it.
+            let lean = if in_tube[i] { 0.0 } else { smoothed[i] };
+            let mut lat = base + lean * config.apex_strength;
 
             // Pull AI smoothly toward the nearest dash plate or jump plate within the pull window.
             if config.dash_pull_window > 0.0 {
@@ -234,6 +371,10 @@ pub fn generate_ai_lines_from_sampler_with_settings(
                     if surf.hidden || surf.layer != gx_formats::coli_layout::SURFACE_JUMP {
                         continue;
                     }
+                    // (Elsewhere a plate throws them off the road.)
+                    if !gap_after(surf.to) {
+                        continue;
+                    }
                     let mid = 0.5 * (surf.from + surf.to);
                     let mut ds = (s - mid).abs();
                     ds = ds.min(lap - ds);
@@ -250,6 +391,10 @@ pub fn generate_ai_lines_from_sampler_with_settings(
                     lat = lat * (1.0 - best_weight) + target_lat * best_weight;
                 }
             }
+
+            // Into a square corner all come from its inside, and look past it.
+            let (pull, side, mut blank) = gathered(s);
+            lat += (side * margin * SQUARE_INSIDE + base * 0.2 - lat) * pull;
 
             // Gently steer AI clear of partial-width dirt/damage hazards (`SURFACE_DIRT`, `SURFACE_DAMAGE`).
             let road_hw = sections[i].half_width.max(1.0);
@@ -279,6 +424,12 @@ pub fn generate_ai_lines_from_sampler_with_settings(
                         lat = lat * (1.0 - sw) + safe * sw;
                     }
                 }
+            }
+
+            // A line that came with the road knows all this already.
+            if let Some(own) = laid[i] {
+                blank = own[lane].is_none();
+                lat = own[lane].unwrap_or(0.0);
             }
 
             // Apply user-authored AI racing line waypoints (smoothstep blend).
@@ -311,14 +462,21 @@ pub fn generate_ai_lines_from_sampler_with_settings(
                     }
                 }
                 if w_sum > 0.0 {
+                    blank = false;
                     let blend = max_w.clamp(0.0, 1.0);
                     lat = lat * (1.0 - blend) + (target_sum / w_sum) * blend;
                 }
             }
 
+            let margin = if laid[i].is_some() { 0.5 } else { margin };
             let clamped = lat.clamp(-margin, margin);
-            let encoded = (clamped * 256.0).round().clamp(-128.0, 127.0) as i8;
+            let encoded = if blank { NO_POINT } else { (clamped * 256.0).round().clamp(-127.0, 127.0) as i8 };
             out[lane * AI_LINE_SAMPLES + i] = encoded as u8;
+        }
+        // (The game looks for a point until it finds one.)
+        let own = &mut out[lane * AI_LINE_SAMPLES..][..AI_LINE_SAMPLES];
+        if own.iter().all(|&v| v as i8 == NO_POINT) {
+            own.fill((base * 256.0) as i8 as u8);
         }
     }
     out
@@ -469,5 +627,159 @@ mod tests {
         assert_eq!(areas.len(), 4); // 1 dash + 2 recover (Both) + 1 sentinel
         let last_end = f32::from_be_bytes(areas.last().unwrap()[4..8].try_into().unwrap());
         assert!(last_end <= -1.0);
+    }
+
+    /// The mean way of the four lanes round `track`, against its centre line.
+    fn way_round(sampler: &SurfaceSampler, bytes: &[u8; AI_LINE_BYTES]) -> (f32, f32) {
+        let lap = sampler.length();
+        let place = |i: usize, share: f32| {
+            let s = (i % AI_LINE_SAMPLES) as f32 + 0.5;
+            let road = sampler.cross_section(s / AI_LINE_SAMPLES as f32 * lap).unwrap();
+            let mean = (0..AI_LINE_LANES).map(|l| f32::from(bytes[l * AI_LINE_SAMPLES + i % AI_LINE_SAMPLES] as i8)).sum::<f32>() / AI_LINE_LANES as f32;
+            let across = share * mean / 128.0 * road.half_width;
+            std::array::from_fn::<f32, 3, _>(|k| road.centre[k] + across * road.right[k])
+        };
+        let long = |share: f32| -> f32 { (0..AI_LINE_SAMPLES).map(|i| { let (a, b) = (place(i, share), place(i + 1, share)); (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt() }).sum() };
+        (long(1.0), long(0.0))
+    }
+
+    #[test]
+    fn the_line_leans_to_the_inside_of_corners() {
+        // Whichever way round: the inside is the shorter way.
+        for mirror in [1.0, -1.0] {
+            let corners = [[0.0, 0.0], [0.0, -600.0], [700.0, -600.0], [700.0, 500.0], [0.0, 500.0]];
+            let points = corners.map(|[x, z]| crate::layout::LayoutPoint { x: mirror * x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None }).to_vec();
+            let sampler = crate::layout::Layout::bare(points, 90.0).track().unwrap().surface_sampler();
+            let bytes = generate_ai_lines_from_sampler(&sampler, sampler.length(), &Effects::default(), &AiLineConfig::default());
+            let (line, centre) = way_round(&sampler, &bytes);
+            assert!(line < centre - 5.0, "{line} round, {centre} along the centre");
+        }
+    }
+
+    /// A lap with a square corner to the right at (0, -900).
+    fn square_corner() -> SurfaceSampler {
+        let points = [[0.0, 0.0], [0.0, -450.0], [0.0, -800.0], [0.0, -895.0], [5.0, -900.0], [100.0, -900.0], [600.0, -900.0], [1500.0, -300.0], [1500.0, 900.0], [600.0, 1200.0], [0.0, 700.0]];
+        let points = points.map(|[x, z]| crate::layout::LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None }).to_vec();
+        let mut layout = crate::layout::Layout::bare(points, 90.0);
+        layout.fine = true;
+        layout.track().unwrap().surface_sampler()
+    }
+
+    const OPEN: [RailSection; 1] = [RailSection { from: 600.0, to: 1300.0, rails: Rails::None, hidden: false }];
+
+    #[test]
+    fn a_laid_line_is_followed_where_the_road_still_is() {
+        let sampler = square_corner();
+        let lap = sampler.length();
+        // Laid along the whole lap, a little left of the middle; no point
+        // for the first lane between 800 and 1000.
+        let laid = |sampler: &SurfaceSampler| -> Vec<LaidPoint> {
+            (0..(sampler.length() / 40.0) as usize)
+                .map(|k| (k as f32 * 40.0, sampler.cross_section(k as f32 * 40.0).unwrap().centre))
+                .map(|(s, place)| LaidPoint { place, lanes: [(!(800.0..1000.0).contains(&s)).then_some(-0.25), Some(-0.25), Some(-0.25), Some(-0.25)] })
+                .collect()
+        };
+        let mut settings = AiLineSettings { laid: laid(&sampler), ..Default::default() };
+        let made = |settings: &AiLineSettings| generate_ai_lines_from_sampler_with_settings(&sampler, lap, &Effects::default(), &[], settings);
+        let at = |bytes: &[u8], lane: usize, s: f32| bytes[lane * AI_LINE_SAMPLES + (s / lap * AI_LINE_SAMPLES as f32) as usize] as i8;
+        let bytes = made(&settings);
+        for s in [100.0, 700.0, 900.0, 1500.0, lap - 100.0] {
+            assert_eq!(at(&bytes, 1, s), -32, "at {s}");
+            assert_eq!(at(&bytes, 0, s), if s == 900.0 { NO_POINT } else { -32 }, "at {s}");
+        }
+        // Points of one's own count more than it does.
+        settings.points = vec![AiLinePoint { at: 900.0, lateral: 0.6, lane: None, radius: 100.0 }];
+        assert!(at(&made(&settings), 0, 900.0) > 20);
+        settings.points.clear();
+        // Where the road was elsewhere, a line is made.
+        for p in settings.laid.iter_mut().filter(|p| p.place[2] < -600.0) {
+            p.place[1] += 40.0;
+        }
+        let (bytes, plain) = (made(&settings), made(&AiLineSettings::default()));
+        let far = (0..AI_LINE_SAMPLES).filter(|&i| sampler.cross_section(i as f32 / AI_LINE_SAMPLES as f32 * lap).unwrap().centre[2] < -700.0).collect::<Vec<_>>();
+        assert!(!far.is_empty() && far.iter().all(|&i| bytes[i] == plain[i]));
+        assert_eq!(at(&bytes, 1, 100.0), -32);
+    }
+
+    #[test]
+    fn a_line_that_runs_round_a_tube_does_not_cut_through_its_middle() {
+        let lanes = |v: f32| [Some(v), Some(0.0), None, Some(v)];
+        let laid = [LaidPoint { place: [0.0, 0.0, 0.0], lanes: lanes(0.9) }, LaidPoint { place: [0.0, 0.0, -100.0], lanes: lanes(-0.9) }];
+        let at = |z: f32, tube: bool| laid_at(&laid, [0.0, 0.0, z], [0.0, 0.0, -1.0], tube).unwrap()[0].unwrap() * 2.0;
+        // Its edges are one: 0.9 to 1.0, which is -1.0, to -0.9.
+        assert!((at(-25.0, true) - 0.95).abs() < 0.01 && (at(-75.0, true) + 0.95).abs() < 0.01);
+        assert!((at(-50.0, false)).abs() < 0.01, "a road has two edges");
+        // The line as it is shown, too.
+        let mut bytes = [0u8; AI_LINE_BYTES];
+        (bytes[10], bytes[11]) = (120, -120i8 as u8);
+        assert!((sample_ai_lane(&bytes, 0, 10.4 / AI_LINE_SAMPLES as f32) - 0.9375).abs() < 0.01);
+    }
+
+    #[test]
+    fn racers_gather_inside_a_square_corner_and_look_past_it() {
+        let sampler = square_corner();
+        let lap = sampler.length();
+        let settings = AiLineSettings::default();
+        // With barriers they slide along them; past an open edge they fall.
+        let railed = generate_ai_lines_from_sampler_with_settings(&sampler, lap, &Effects::default(), &[], &settings);
+        assert!(railed.iter().all(|&v| v as i8 != NO_POINT));
+        let bytes = generate_ai_lines_from_sampler_with_settings(&sampler, lap, &Effects::default(), &OPEN, &settings);
+        for lane in 0..AI_LINE_LANES {
+            let value = |i: usize| bytes[lane * AI_LINE_SAMPLES + i] as i8;
+            let blank: Vec<usize> = (0..AI_LINE_SAMPLES).filter(|&i| value(i) == NO_POINT).collect();
+            let (first, last) = (blank[0], blank[blank.len() - 1]);
+            assert_eq!(last - first + 1, blank.len(), "one corner, one gap");
+            let at = |i: usize| (i as f32 + 0.5) / AI_LINE_SAMPLES as f32 * lap;
+            assert!((820.0..890.0).contains(&at(first)) && (910.0..1020.0).contains(&at(last)), "{} to {}", at(first), at(last));
+            // Inside, on the right, before it and after it.
+            assert!(value(first - 1) > 40 && value(last + 1) > 40, "{} {}", value(first - 1), value(last + 1));
+            // And across the road's lane again farther off.
+            let far = |d: f32| value((d / lap * AI_LINE_SAMPLES as f32) as usize) as f32 / 256.0;
+            assert!((far(500.0) - settings.config.base_lanes[lane]).abs() < 0.08);
+            // What shows the line goes straight across the gap.
+            assert!(sample_ai_lane(&bytes, lane, (first + last) as f32 / 2.0 / AI_LINE_SAMPLES as f32) > 0.3);
+        }
+    }
+
+    #[test]
+    fn a_point_of_ones_own_in_a_square_corner_is_kept() {
+        let sampler = square_corner();
+        let own = AiLineSettings { points: vec![AiLinePoint { at: 900.0, lateral: -0.5, lane: None, radius: 160.0 }], ..Default::default() };
+        let bytes = generate_ai_lines_from_sampler_with_settings(&sampler, sampler.length(), &Effects::default(), &OPEN, &own);
+        let at = (900.0 / sampler.length() * AI_LINE_SAMPLES as f32) as usize;
+        assert!((-100..-20).contains(&(bytes[at] as i8)), "{}", bytes[at] as i8);
+    }
+
+    #[test]
+    fn the_line_keeps_its_way_inside_a_tube() {
+        // Machines ride up the wall by themselves there: one that is drawn to
+        // the inside falls off it.
+        let corners = [[0.0, 0.0], [0.0, -900.0], [1200.0, -900.0], [1200.0, 900.0], [0.0, 900.0]];
+        let points = corners.map(|[x, z]| crate::layout::LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None }).to_vec();
+        let mut layout = crate::layout::Layout::bare(points, 90.0);
+        layout.sections.push(crate::generate::ShapeSection { from: 1200.0, to: 3600.0, shape: crate::generate::Shape::Pipe { radius: 45.0 }, transition: 100.0, hidden: false, sizes: Vec::new() });
+        let sampler = layout.track().unwrap().surface_sampler();
+        let bytes = generate_ai_lines_from_sampler(&sampler, sampler.length(), &Effects::default(), &AiLineConfig::default());
+        let lane = |i: usize| bytes[i] as i8;
+        let inside = |i: &usize| (1015.0..3785.0).contains(&(*i as f32 / AI_LINE_SAMPLES as f32 * sampler.length()));
+        assert!((0..AI_LINE_SAMPLES).filter(inside).all(|i| lane(i) == -75));
+        assert!((0..AI_LINE_SAMPLES).any(|i| lane(i) != -75), "the bends on the road still lean");
+    }
+
+    #[test]
+    fn racers_go_for_a_jump_plate_only_where_there_is_a_gap_to_jump() {
+        let corners = [[0.0, 0.0], [0.0, -900.0], [900.0, -900.0], [900.0, 500.0], [0.0, 500.0]];
+        let points = corners.map(|[x, z]| crate::layout::LayoutPoint { x, y: 0.0, z, bank: 0.0, width: None, pitch: None, turn: None }).to_vec();
+        let mut layout = crate::layout::Layout::bare(points, 90.0);
+        let plate = crate::generate::SurfacePatch { layer: gx_formats::coli_layout::SURFACE_JUMP, from: 380.0, to: 450.0, lateral: 0.7, width: 20.0, hidden: false };
+        let effects = Effects { surfaces: vec![plate], ..Effects::default() };
+        let pulled = |layout: &crate::layout::Layout| {
+            let sampler = layout.track().unwrap().surface_sampler();
+            let line = |effects: &Effects| generate_ai_lines_from_sampler(&sampler, sampler.length(), effects, &AiLineConfig::default())[(415.0 / sampler.length() * AI_LINE_SAMPLES as f32) as usize] as i8;
+            i32::from(line(&effects)) - i32::from(line(&Effects::default()))
+        };
+        assert_eq!(pulled(&layout), 0, "it throws them off the road");
+        layout.gaps.push(crate::generate::GapSection { from: 455.0, to: 655.0 });
+        assert!(pulled(&layout) > 60, "it carries them over: {}", pulled(&layout));
     }
 }

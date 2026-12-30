@@ -4,27 +4,34 @@
 //! Exact imports retain the parsed [`gx_formats::coli::ColiFile`] alongside
 //! opaque assets for future editor work.
 
-use gx_formats::coli::ColiFile;
 use thiserror::Error;
 
 pub mod ai_line;
 pub mod atmosphere;
+pub mod convert;
+pub mod course;
 pub mod courses;
 pub mod budget;
 pub mod checkpoints;
 pub mod curve;
 pub mod edit;
+mod fine;
 pub mod generate;
+pub mod goal;
 pub mod layout;
 pub mod lens;
 pub mod machines;
 pub mod maneuver;
 pub mod look;
 pub mod minimap;
+pub mod motion;
 pub mod name_rules;
 pub mod refit;
+pub mod keep;
 pub mod roads;
+pub mod sky;
 pub mod stage_studio;
+pub mod start;
 pub mod warp;
 
 const MAX_CENTERLINE_SAMPLES: usize = 1_000_000;
@@ -265,50 +272,9 @@ pub struct OpaqueAsset {
     pub bytes: Vec<u8>,
 }
 
-/// Lossless project container for one target course slot.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrackProject {
-    pub target_slot: CourseSlot,
-    pub coli: ColiFile,
-    pub opaque_assets: Vec<OpaqueAsset>,
-}
-
-impl TrackProject {
-    /// Parse a decompressed COLI_COURSE while retaining its exact bytes.
-    pub fn from_coli_bytes(course_id: u16, bytes: &[u8]) -> Result<Self, TrackError> {
-        let target_slot = CourseSlot::new(course_id)?;
-        let coli = ColiFile::from_bytes(bytes)?;
-        Ok(Self {
-            target_slot,
-            coli,
-            opaque_assets: Vec::new(),
-        })
-    }
-
-    /// Export the unchanged COLI attachment exactly as imported.
-    pub fn export_coli_bytes(&self) -> Vec<u8> {
-        self.coli.bytes().to_vec()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gx_formats::coli::HEADER_SIZE;
-
-    fn synthetic_coli() -> Vec<u8> {
-        let mut bytes = vec![0; HEADER_SIZE];
-        let track_end = HEADER_SIZE + 12;
-        bytes[0x08..0x0c].copy_from_slice(&1u32.to_be_bytes());
-        bytes[0x0c..0x10].copy_from_slice(&(HEADER_SIZE as u32).to_be_bytes());
-        bytes[0x20..0x24].copy_from_slice(&(HEADER_SIZE as u32).to_be_bytes());
-        bytes[0x24..0x28].copy_from_slice(&0xFCu32.to_be_bytes());
-        bytes[0x58..0x5c].copy_from_slice(&1u32.to_be_bytes());
-        bytes[0x90..0x94].copy_from_slice(&(track_end as u32).to_be_bytes());
-        bytes.extend_from_slice(&[0; 12]);
-        bytes.extend_from_slice(b"opaque-tail");
-        bytes
-    }
 
     #[test]
     fn oval_centerline_has_cardinal_points_and_periodic_parameter() {
@@ -369,16 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_import_export_is_identity() {
-        let input = synthetic_coli();
-        let project = TrackProject::from_coli_bytes(1, &input).unwrap();
-        assert_eq!(project.target_slot.get(), 1);
-        assert_eq!(project.export_coli_bytes(), input);
-    }
-
-    #[test]
     fn invalid_target_slot_is_rejected_explicitly() {
-        let error = TrackProject::from_coli_bytes(2, &synthetic_coli()).unwrap_err();
-        assert!(matches!(error, TrackError::InvalidCourseSlot(2)));
+        assert!(matches!(CourseSlot::new(2), Err(TrackError::InvalidCourseSlot(2))));
     }
 }

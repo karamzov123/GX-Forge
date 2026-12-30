@@ -66,9 +66,15 @@ pub fn copy_in(root: &Path, file: &Path) -> Result<String, String> {
         return Ok(relative(inside));
     }
     let bytes = std::fs::read(&file_abs).map_err(|e| format!("{}: {e}", file.display()))?;
+    store(root, &file_abs.file_name().ok_or("the file has no name")?.to_string_lossy(), &bytes)
+}
+
+/// Keep `bytes` in `root/assets/` as `name`, or as another when that name
+/// holds something else; the path a layout uses for it.
+pub fn store(root: &Path, name: &str, bytes: &[u8]) -> Result<String, String> {
     let assets = root.join("assets");
     std::fs::create_dir_all(&assets).map_err(|e| e.to_string())?;
-    let name = file_abs.file_name().ok_or("the file has no name")?.to_string_lossy().into_owned();
+    let name = name.to_owned();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) => (s.to_owned(), format!(".{e}")),
         None => (name.clone(), String::new()),
@@ -81,7 +87,7 @@ pub fn copy_in(root: &Path, file: &Path) -> Result<String, String> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
             Ok(mut out) => {
                 use std::io::Write;
-                out.write_all(&bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+                out.write_all(bytes).map_err(|e| format!("{}: {e}", target.display()))?;
                 return Ok(format!("assets/{candidate}"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

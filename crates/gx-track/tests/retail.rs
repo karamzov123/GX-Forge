@@ -1,5 +1,6 @@
 use gx_formats::lz;
-use gx_track::TrackProject;
+use gx_formats::coli::ColiFile;
+use gx_track::CourseSlot;
 use std::fs;
 use std::path::PathBuf;
 
@@ -40,9 +41,9 @@ fn every_retail_coli_imports_and_exports_identically() {
             .unwrap_or_else(|e| panic!("{name}: invalid course id: {e}"));
         let compressed = fs::read(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
         let decompressed = lz::decompress(&compressed).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let project = TrackProject::from_coli_bytes(id, &decompressed)
-            .unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
-        assert_eq!(project.export_coli_bytes(), decompressed, "{name}");
+        CourseSlot::new(id).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let coli = ColiFile::from_bytes(&decompressed).unwrap_or_else(|e| panic!("{name}: import failed: {e}"));
+        assert_eq!(coli.bytes(), decompressed, "{name}");
     }
 }
 
@@ -95,7 +96,8 @@ fn retail_limits_are_the_maxima_over_every_retail_course() {
             .max(footprint.stage_decompressed_total().unwrap());
         maxima.static_records = maxima.static_records.max(footprint.static_records);
     }
-    assert_eq!(maxima, RETAIL_LIMITS);
+    // (More are moving parts, which no retail course has.)
+    assert_eq!(maxima, StageLimits { static_records: 1, ..RETAIL_LIMITS });
 }
 
 #[test]
@@ -120,6 +122,11 @@ fn compiled_checkpoints_match_retail_on_simple_root_segments() {
         for node in 0..u(0x08) as usize {
             let entry = nodes + node * 12;
             let (count, record, segment) = (u(entry), u(entry + 4) as usize, u(entry + 8) as usize);
+            // (`Channel::evaluate` finds its key by halves.)
+            if segment != 0 {
+                let curves = SegmentCurves::read(&bytes, segment).unwrap();
+                assert!(curves.channels.iter().all(|c| c.keys.is_sorted_by(|a, b| a.time <= b.time)), "course {slot} node {node}");
+            }
             if count != 1 || segment == 0 || (u(segment + 0xc) as i32) > 0 {
                 skipped += 1;
                 continue;
@@ -323,7 +330,7 @@ fn a_generated_graph_can_point_nodes_at_several_chains() {
     // One contiguous run per chain: the loader re-relocates a root unless it
     // equals the previous node's (coli_relocation, text+0x13a28).
     let half = graph.checkpoints.len() / 2;
-    graph.node_chains = (0..graph.checkpoints.len()).map(|node| u8::from(node >= half)).collect();
+    graph.node_chains = (0..graph.checkpoints.len()).map(|node| u16::from(node >= half)).collect();
     let path = PathBuf::from(root).join("stage/COLI_COURSE01.lz");
     let original = lz::decompress(&fs::read(&path).unwrap()).unwrap();
     let generated = append_generated_track(&original, &graph).unwrap();
@@ -375,4 +382,38 @@ fn tunnel_checkpoints_compile_on_the_axis_with_their_capsule_width() {
         per_course.push(count);
     }
     assert_eq!(per_course, [54, 130, 1]);
+}
+
+/// Lanes beside each other hang under a path as wide as their road: the
+/// courses' checkpoints say which way they face.
+#[test]
+fn lanes_at_a_fork_face_as_the_retail_checkpoints_do() {
+    let Some(root) = std::env::var_os("GX_RETAIL_FILES") else {
+        assert_ne!(std::env::var("GX_REQUIRE_RETAIL").ok().as_deref(), Some("1"));
+        return;
+    };
+    let (mut same, mut all) = (0, 0);
+    for entry in fs::read_dir(PathBuf::from(root).join("stage")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !(name.starts_with("COLI_COURSE") && name.ends_with(".lz")) {
+            continue;
+        }
+        let graph = gx_formats::coli_layout::read_track_graph(&lz::decompress(&fs::read(&path).unwrap()).unwrap()).unwrap();
+        for node in &graph.nodes {
+            for (k, record) in node.checkpoints.iter().enumerate() {
+                let value = |at: usize| f64::from(f32::from_be_bytes(record[at..at + 4].try_into().unwrap()));
+                let Some(chain) = gx_track::edit::record_chain(&graph.roots[node.root], k) else { continue };
+                let t = value(0) as f32;
+                if !chain.is_uneven(t) {
+                    continue;
+                }
+                // (Some lanes begin with no width at all.)
+                let Some(gx_track::warp::Frame { forward: faces, .. }) = gx_track::warp::frame(&chain, t) else { continue };
+                all += 1;
+                same += usize::from((0..3).map(|i| faces[i] * value(0xc + 4 * i)).sum::<f64>() > 0.9999);
+            }
+        }
+    }
+    assert!(all > 1000 && same * 1000 >= all * 995, "{same} of {all}");
 }

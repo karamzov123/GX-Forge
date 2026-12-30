@@ -1,13 +1,14 @@
-//! The Filter tab: everything in the track by kind, in groups the owner
+//! The Outliner: everything in the track by kind, in groups the owner
 //! orders, locks in place and pins open. With a stretch of road marked it
 //! shows only what lies on that stretch, and the groups that have
 //! something there open by themselves.
 
+use crate::kit::Choices as _;
 use super::{Rows, TrackTab};
 use crate::layout_doc::EffectRef;
 use eframe::egui;
 
-/// One group of the Filter tab.
+/// One group of the Outliner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Group {
     Course,
@@ -21,13 +22,14 @@ pub(super) enum Group {
     Recover,
     Surfaces,
     Gaps,
+    Surroundings,
     History,
 }
 
 impl Group {
     /// The order a track starts with.
-    pub const ALL: [Group; 12] =
-        [Group::Course, Group::Points, Group::Roads, Group::Tubes, Group::Rails, Group::Branches, Group::Profiles, Group::Boosts, Group::Recover, Group::Surfaces, Group::Gaps, Group::History];
+    pub const ALL: [Group; 13] =
+        [Group::Course, Group::Points, Group::Roads, Group::Tubes, Group::Rails, Group::Branches, Group::Profiles, Group::Boosts, Group::Recover, Group::Surfaces, Group::Gaps, Group::Surroundings, Group::History];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -42,6 +44,7 @@ impl Group {
             Group::Recover => "Recover strips",
             Group::Surfaces => "Surfaces",
             Group::Gaps => "Gaps",
+            Group::Surroundings => "Surroundings",
             Group::History => "History",
         }
     }
@@ -52,7 +55,7 @@ impl Group {
 
     /// Whether the group lists items that lie along the road.
     pub fn lists_items(self) -> bool {
-        !matches!(self, Group::Course | Group::Points | Group::Roads | Group::Gaps | Group::History)
+        !matches!(self, Group::Course | Group::Points | Group::Roads | Group::Gaps | Group::Surroundings | Group::History)
     }
 
     /// Whether item `id` is listed in this group (a branch's own pads and
@@ -67,7 +70,7 @@ impl Group {
             Group::Recover => matches!(id, E::Recover(_)),
             Group::Surfaces => matches!(id, E::Surface(_)),
             Group::Branches => matches!(id, E::Branch(_)) || id.branch().is_some(),
-            Group::Course | Group::Points | Group::Roads | Group::Gaps | Group::History => false,
+            Group::Course | Group::Points | Group::Roads | Group::Gaps | Group::Surroundings | Group::History => false,
         }
     }
 }
@@ -92,12 +95,12 @@ impl OutlinerKind {
             OutlinerKind::Surfaces => matches!(g, Group::Surfaces | Group::Gaps),
             OutlinerKind::Geometry => matches!(g, Group::Points | Group::Roads | Group::Tubes | Group::Rails | Group::Profiles),
             OutlinerKind::Branches => matches!(g, Group::Branches),
-            OutlinerKind::Course => matches!(g, Group::Course | Group::History),
+            OutlinerKind::Course => matches!(g, Group::Course | Group::Surroundings | Group::History),
         }
     }
 }
 
-/// How the Track Outliner (formerly Filter tab) is arranged. Order and locks
+/// How the Track Outliner is arranged. Order and locks
 /// are kept in the project's `editor.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FilterState {
@@ -210,6 +213,14 @@ impl TrackTab {
         crate::timeline::items_in(&crate::timeline::build_with(&self.doc.layout, lap, &self.route_lengths()), 0..=usize::MAX, (from, to))
     }
 
+    /// What `group` lists: with a stretch marked, only what lies on it. (Of
+    /// a branch, the branch itself: hidden, what is on its road goes with it.)
+    pub(super) fn items_of(&self, group: Group) -> Vec<EffectRef> {
+        let marked = self.timeline.range.is_some() || self.route_stretch().is_some();
+        let all = if marked { self.stretch_items() } else { crate::items::all(&self.doc.layout) };
+        all.into_iter().filter(|id| group.holds(id) && (group != Group::Branches || matches!(id, EffectRef::Branch(_)))).collect()
+    }
+
     /// Branch `k`'s own items that lie on `from`..`to` of its road (from the fork).
     pub(super) fn route_items_on(&self, k: usize, from: f32, to: f32) -> Vec<EffectRef> {
         {
@@ -241,6 +252,7 @@ impl TrackTab {
             Group::Recover => l.effects.recover.len(),
             Group::Surfaces => l.effects.surfaces.len(),
             Group::Gaps => l.gaps.len(),
+            Group::Surroundings => l.course.as_ref().map_or(0, |c| c.known.0.len()),
             Group::History => self.doc.history().len(),
         })
     }
@@ -261,6 +273,7 @@ impl TrackTab {
             Group::Recover => self.recover_panel(ui),
             Group::Surfaces => self.surfaces_panel(ui),
             Group::Gaps => self.gaps_panel(ui),
+            Group::Surroundings => self.surroundings_panel(ui),
             Group::History => self.history_panel(ui),
         }
     }
@@ -289,7 +302,7 @@ impl TrackTab {
             });
         }
         let mut plates = self.doc.layout.jump_at_ends;
-        if ui.checkbox(&mut plates, "Jump plate before each gap").on_hover_text("Raced on 2026-10-06: a plate carries a machine across 250 units; a level gap without one does not").changed() {
+        if ui.check(&mut plates, "Jump plate before each gap").on_hover_text("Raced on 2026-10-06: a plate carries a machine across 250 units; a level gap without one does not").changed() {
             done = Some(self.doc.set_jump_at_ends(plates));
         }
         let at = self.timeline.range.or(self.timeline.cursor.map(|cursor| (cursor, cursor + 250.0)));
@@ -313,7 +326,7 @@ impl TrackTab {
         }
         let inside = self.stretch_items();
         let title = match (on_route, self.timeline.range) {
-            (Some((k, from, to)), _) => format!("On branch {k}'s road, {from:.0} – {to:.0}"),
+            (Some((k, from, to)), _) => format!("On branch B{}, {from:.0} – {to:.0}", k + 1),
             (None, Some((from, to))) => format!("On the stretch {from:.0} – {to:.0}"),
             (None, None) => return None,
         };
@@ -344,7 +357,7 @@ impl TrackTab {
                     }
                     if ui.small_button("Clear stretch").on_hover_text("Clear the marked stretch").clicked() {
                         match on_route {
-                            Some(_) => self.timeline.route_state.2 = None,
+                            Some(_) => self.timeline.route_range = None,
                             None => self.timeline.range = None,
                         }
                     }
@@ -353,11 +366,11 @@ impl TrackTab {
         Some(inside)
     }
 
-    /// The unified Track Outliner (replaces the old Filter tab).
+    /// The unified Track Outliner.
     pub(super) fn filter_tab(&mut self, ui: &mut egui::Ui) {
         if !self.filter.started {
             // As a track opens: the lists that have something, and the points.
-            self.filter.open = Group::ALL.into_iter().filter(|&g| g == Group::Points || !matches!(g, Group::Course | Group::History | Group::Roads) && self.group_count(g).unwrap_or(0) > 0).collect();
+            self.filter.open = Group::ALL.into_iter().filter(|&g| g == Group::Points || !matches!(g, Group::Course | Group::Surroundings | Group::History | Group::Roads) && self.group_count(g).unwrap_or(0) > 0).collect();
             self.filter.started = true;
         }
         // Quick kind filter chips + hide-empty toggle.
@@ -374,7 +387,7 @@ impl TrackTab {
                     self.filter.kind = kind;
                 }
             }
-            ui.checkbox(&mut self.filter.hide_empty, egui::RichText::new("Non-empty").small())
+            ui.check(&mut self.filter.hide_empty, egui::RichText::new("Non-empty").small())
                 .on_hover_text("Hide groups with 0 items");
         });
         ui.add_space(4.0);
@@ -419,6 +432,21 @@ impl TrackTab {
                 let head = if placed { head } else { head.on_hover_cursor(egui::CursorIcon::ResizeVertical) };
                 if head.clicked() && !pinned {
                     toggle(&mut self.filter.open, group);
+                }
+                if group.lists_items() {
+                    let ids = self.items_of(group);
+                    head.clone().on_hover_text("Right-click: hide, show or select all of them");
+                    head.context_menu(|ui| {
+                        if ui.add_enabled(!ids.is_empty(), egui::Button::new("Hide all")).on_hover_text("They are kept but left off the track and out of the build").clicked() {
+                            self.doc.set_hidden(&ids, true);
+                        }
+                        if ui.add_enabled(!ids.is_empty(), egui::Button::new("Show all")).clicked() {
+                            self.doc.set_hidden(&ids, false);
+                        }
+                        if ui.add_enabled(!ids.is_empty(), egui::Button::new("Select all")).clicked() {
+                            self.doc.select_effects(ids);
+                        }
+                    });
                 }
                 if head.drag_started() {
                     self.filter.dragged = Some(group);

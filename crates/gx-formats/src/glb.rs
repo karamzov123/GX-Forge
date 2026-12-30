@@ -20,7 +20,7 @@ use std::collections::HashMap;
 pub const MAX_GLB_BYTES: usize = 32 << 20;
 /// Most triangles one model may carry (a budget guard; the stage heap is the
 /// real limit and is checked when the model is written).
-pub const MAX_TRIANGLES: usize = 30_000;
+pub const MAX_TRIANGLES: usize = 200_000;
 const MAX_VISITS: usize = 4096;
 const MAX_DEPTH: usize = 32;
 const MAX_ACCESSOR_COUNT: usize = 1 << 22;

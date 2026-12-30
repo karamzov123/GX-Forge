@@ -1,47 +1,45 @@
-//! The lap timeline's drawing and input, Ableton-style: a ruler that zooms
-//! and scrolls, lanes with activators, double-click to add, click / Ctrl /
-//! Shift / marquee selection, group drags with snapping, and the usual
-//! editing keys. The pure model is `crate::timeline`.
+//! The lap strip's drawing and input: the whole lap on a few thin rows
+//! under the 3D view, for finding a place, and for moving and resizing what
+//! is there. The pure model is `crate::timeline`.
 
-use super::{RowMap, TrackTab};
+use super::{StripMap, TrackTab};
 use crate::items::Clip;
 use crate::layout_doc::EffectRef;
-use crate::timeline::{self, LaneKind};
+use crate::timeline::{self, Axis, Grip, LaneKind, RoadScale};
 use eframe::egui;
-use gx_track::generate::{Branch, DashPlate, ProfileKind, ProfileSection, RailSection, Rails, RecoverStrip, Shape, ShapeSection, Side, SurfacePatch};
+use gx_track::generate::{Branch, DashPlate, ProfileKind, ProfileSection, RailSection, Rails, RecoverStrip, RoadSample, Shape, ShapeSection, Side, SurfacePatch};
 use gx_track::layout::Layout;
 
-const TOP: f32 = 20.0;
-/// The strip under the ruler with the control points and checkpoint nodes.
-const POINTS: f32 = 18.0;
-/// How near (px) the pointer must be to pick a point marker.
-const POINT_PICK: f32 = 7.0;
-const LANE: f32 = 24.0;
-pub(super) const GUTTER: f32 = 96.0;
-/// Width of a lane's activator (eye) at the left of the gutter.
-const EYE: f32 = 20.0;
+const RULER: f32 = 15.0;
+/// Height of one thing on the strip.
+const LEVEL: f32 = 14.0;
+/// Most a row takes for things lying over each other.
+const DEEPEST: f32 = 56.0;
+/// A row's own room above and below its things, together.
+const PAD: f32 = 4.0;
+/// Width of the fold arrow.
+const FOLD: f32 = 18.0;
+/// The furthest off the camera is when a click on the strip brings it somewhere.
+const NEAR: f32 = 600.0;
 /// Put on the system clipboard by Copy so that Ctrl+V reaches the editor
 /// (egui only reports a paste when the system clipboard holds text).
 const CLIPBOARD_MARKER: &str = "gx-forge timeline items";
 
-pub(in crate::track_tab) const SHORTCUTS: &str = "Double-click a lane: add · Click: select · Ctrl+click: add to / take from selection · \
-Shift+click: select the block between · Drag empty space: scroll · Ctrl+drag: box select (Shift+drag: add a box) · Drag items: move (all selected) · Drag edges: resize · \
-Alt while dragging: no snap · Right-click: item menu\n\
+pub(in crate::track_tab) const SHORTCUTS: &str = "Click: select it, or put the cursor there; the camera goes along · Double-click: frame it in 3D · Drag: move (all selected) · Drag an end: resize · \
+Alt while dragging: no snap · Right-click: menu (Add here, …) · Wheel: zoom · Drag empty strip, or Shift+wheel: scroll\n\
+Ctrl+click: add to / take from selection · Shift+click: select everything between · Ctrl+drag: box select (Shift+drag: add a box)\n\
+Shift+click the ruler, a branch, or the road in 3D: mark a stretch from the cursor; right-click it to make it a surface, tube, recover strip or rail change\n\
 Delete: remove · H: hide/show · Ctrl+D: duplicate · Ctrl+C / Ctrl+X / Ctrl+V: copy / cut / paste at the cursor · \
 Ctrl+E: split at the cursor · ←/→: nudge (Shift: a tick) · Ctrl+A: select all · Esc: select none\n\
-Ctrl+wheel or +/−: zoom · Wheel: scroll · Drag the ruler: down/up zooms, sideways scrolls · Click the ruler: place the cursor · \
-Shift+click the ruler (or the road in 3D): mark a stretch from the cursor; right-click it to make it a surface, tube, recover strip or rail change\n\
-Route A / B1 / B2 … (header): flip between the lap and each branch's route B. A route B view shows that route's own lanes on the lap's ruler: the lit band from its fork to its merge is route B (it is longer than the lap stretch it replaces); items go only there, and rails and profiles only where the two roads are apart\n\
-Points strip (under the ruler): ◆ control points (click selects, double-click frames in 3D, right-click for options), ticks are the game's checkpoint nodes\n\
-Z: zoom to selection (or the whole lap) · F: frame the selection in 3D · Ctrl+4: snap on/off · Ctrl+Z / Ctrl+Shift+Z: undo / redo";
+Z: zoom to selection (or the whole lap) · + / −: zoom · F: frame the selection in 3D · Ctrl+4: snap on/off · Ctrl+Z / Ctrl+Shift+Z: undo / redo";
 
-/// Timeline state kept between frames.
+/// Strip state kept between frames.
 pub(super) struct TimelineState {
     /// Visible lap span; `None` = the whole lap.
     pub view: Option<(f32, f32)>,
     pub drag: Option<TimelineDrag>,
     pub menu: Option<MenuTarget>,
-    /// The insert cursor (click the ruler or an empty lane): where paste and
+    /// The insert cursor (click the ruler or empty strip): where paste and
     /// split act. Shown in the 3D view too.
     pub cursor: Option<f32>,
     /// A marked stretch of road (Shift+click the ruler or the road in 3D
@@ -49,29 +47,16 @@ pub(super) struct TimelineState {
     /// surface, a tube, a recover strip or a rail change.
     pub range: Option<(f32, f32)>,
     pub snap: bool,
-    /// Surface layer a double-click on the Surfaces lane adds.
+    /// The surface the next `add.…` surface command lays.
     pub surface: usize,
-    /// The route shown: `None` = route A (the lap), `Some(k)` = branch
-    /// `k`'s route B, a view of its own measured from the fork.
+    /// The road the cursor and the marked stretch are on: the lap (`None`),
+    /// or branch `k`'s.
     pub route: Option<usize>,
-    /// The other view's `view`, `cursor` and `range`, swapped in while the
-    /// panel shows a route B (each view keeps its own).
-    pub route_state: RouteState,
-    /// While the panel runs on a route B view: its branch, that branch's
-    /// fork (the lap distance its items are drawn from) and route B's
-    /// length. The view is on the lap's ruler: route B is the band from the
-    /// fork to the fork plus its length; the rest is greyed out.
-    pub active: Option<(usize, f32, f32)>,
-    /// The shown route B's last previewed length: kept while an edit's
-    /// preview is still on its way, so the view does not flicker.
-    pub route_length: Option<f32>,
-    /// A route picked in the header, shown from the next frame.
-    pub flip: Option<Option<usize>>,
-    /// Zoom a newly shown route B view to its band.
-    pub frame_route: bool,
+    /// On branch `route`'s road: the cursor and the marked stretch, as its
+    /// fork's lap distance plus the distance along that road.
+    pub route_cursor: Option<f32>,
+    pub route_range: Option<(f32, f32)>,
 }
-
-type RouteState = (Option<(f32, f32)>, Option<f32>, Option<(f32, f32)>);
 
 /// A cut lap seen as its raced lap: the timeline edits `doc` (that lap),
 /// and each edit goes back through `lens` onto the roads.
@@ -97,11 +82,8 @@ impl Default for TimelineState {
             snap: true,
             surface: gx_formats::coli_layout::SURFACE_JUMP,
             route: None,
-            route_state: (None, None, None),
-            active: None,
-            route_length: None,
-            flip: None,
-            frame_route: false,
+            route_cursor: None,
+            route_range: None,
         }
     }
 }
@@ -112,23 +94,20 @@ pub(super) enum TimelineDrag {
     Item { id: EffectRef, grip: timeline::Grip, grab: f32, start: Box<Layout>, group: bool },
     /// Box selection from `from`, added to `base`.
     Marquee { from: egui::Pos2, to: egui::Pos2, base: Vec<EffectRef> },
-    /// Ruler drag from `press` with the view and pointer distance then.
-    Ruler { press: egui::Pos2, view: (f32, f32), anchor: f32 },
-    /// A drag on empty lane space (or a middle-drag): scroll the view from `view`.
+    /// A drag on empty strip (or a middle-drag): scroll the view from `view`.
     Pan { press: egui::Pos2, view: (f32, f32) },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MenuTarget {
     Item(EffectRef),
-    Empty { kind: LaneKind, at: f32 },
-    /// A control point's marker in the points strip.
+    /// A control point.
     Point(usize),
     /// The marked stretch of road.
     Range(f32, f32),
-    /// A spot on the road in the 3D view.
+    /// A spot on the road.
     Road(f32),
-    /// A spot on branch `.0`'s route B in the 3D view, `.1` along it from
+    /// A spot on branch `.0`'s route B, `.1` along it from
     /// the fork.
     Route(usize, f32),
     /// The stretch marked on branch `.0`'s route B, along it from the fork.
@@ -146,10 +125,6 @@ pub(super) enum MenuTarget {
     Object(crate::objects::ObjectId),
     /// A saved camera view's box.
     View(usize),
-}
-
-fn route_is_none<T>(active: &Option<T>) -> bool {
-    active.is_none()
 }
 
 /// The first line of every right-click menu: what the menu is for.
@@ -177,6 +152,8 @@ impl Make {
             Make::Tube(Shape::Pipe { radius: 60.0 }),
             Make::Tube(Shape::Cylinder { radius: 60.0 }),
             Make::Tube(Shape::Tunnel { radius: gx_track::generate::TUNNEL_RADIUS, flat: gx_track::generate::TUNNEL_FLAT }),
+            Make::Tube(Shape::HalfPipe { radius: 60.0, outside: false }),
+            Make::Tube(Shape::HalfPipe { radius: 60.0, outside: true }),
             Make::Recover,
             Make::Rails(Rails::None),
             Make::Rails(Rails::Left),
@@ -192,6 +169,8 @@ impl Make {
             Make::Surface(layer) => format!("{} surface", crate::layout_doc::surface_name(layer).unwrap_or("surface")),
             Make::Tube(Shape::Pipe { .. }) => "pipe (tube, inside)".into(),
             Make::Tube(Shape::Cylinder { .. }) => "cylinder (tube, outside)".into(),
+            Make::Tube(Shape::HalfPipe { outside: false, .. }) => "half pipe (open trough)".into(),
+            Make::Tube(Shape::HalfPipe { outside: true, .. }) => "half cylinder (over the top)".into(),
             Make::Tube(_) => "tunnel".into(),
             Make::Recover => "recover strip".into(),
             Make::Rails(rails) => timeline::rails_label(rails).into(),
@@ -206,7 +185,7 @@ impl Make {
             Make::Surface(layer) => Clip::Surface(SurfacePatch { layer, from, to, lateral: 0.0, width, hidden: false }),
             Make::Tube(shape) => {
                 let transition = if matches!(shape, Shape::Tunnel { .. }) { 0.0 } else { gx_track::generate::DEFAULT_TRANSITION };
-                Clip::Section(ShapeSection { from, to, shape, transition, hidden: false })
+                Clip::Section(ShapeSection { from, to, shape, transition, hidden: false, sizes: Vec::new() })
             }
             Make::Recover => Clip::Recover(RecoverStrip { from, to, side: Side::Both, width: None, lateral: None, hidden: false }),
             Make::Rails(rails) => Clip::Rail(RailSection { from: from.max(1.0), to, rails, hidden: false }),
@@ -216,11 +195,11 @@ impl Make {
     }
 }
 
-/// What double-clicking a lane adds at lap distance `at`.
+/// What adding a `kind` at lap distance `at` lays.
 pub(super) fn default_clip(kind: LaneKind, at: f32, surface: usize) -> Clip {
     match kind.pad() {
         LaneKind::RouteBoost | LaneKind::RouteRecover | LaneKind::RouteSurface | LaneKind::RouteRails | LaneKind::RouteProfiles | LaneKind::RouteShape => unreachable!("pad() maps route lanes to lap lanes"),
-        LaneKind::Shape => Clip::Section(ShapeSection { from: at, to: at + 400.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false }),
+        LaneKind::Shape => Clip::Section(ShapeSection { from: at, to: at + 400.0, shape: Shape::Pipe { radius: 60.0 }, transition: 150.0, hidden: false, sizes: Vec::new() }),
         LaneKind::Boost => Clip::Dash(DashPlate { at, lateral: 0.0, length: 20.0, width: 20.0, hidden: false }),
         LaneKind::Recover => Clip::Recover(RecoverStrip { from: at, to: at + 150.0, side: Side::Both, width: None, lateral: None, hidden: false }),
         LaneKind::Surface => Clip::Surface(SurfacePatch { layer: surface, from: at, to: at + 120.0, lateral: 0.0, width: 20.0, hidden: false }),
@@ -235,7 +214,7 @@ pub(super) fn default_clip(kind: LaneKind, at: f32, surface: usize) -> Clip {
         // A branch's points come from the road: `TrackTab::add_default` asks
         // the document (`LayoutDoc::add_branch_at`). This placeholder has
         // none, and `add_clip` refuses it.
-        LaneKind::Branches => Clip::Branch(Box::new(Branch { from: at.max(50.0), to: at.max(50.0) + 600.0, points: Vec::new(), width: None, hidden: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() })),
+        LaneKind::Branches => Clip::Branch(Box::new(Branch { from: at.max(50.0), to: at.max(50.0) + 600.0, points: Vec::new(), width: None, hidden: false, ground: false, style: Default::default(), effects: Default::default(), rails: Vec::new(), profiles: Vec::new(), sections: Vec::new(), gaps: Vec::new(), paint: Vec::new() })),
     }
 }
 
@@ -250,49 +229,27 @@ pub(super) fn profile_clip(kind: ProfileKind, from: f32, to: f32) -> ProfileSect
     ProfileSection { from, to, kind, height, blend: gx_track::generate::DEFAULT_PROFILE_BLEND, hidden: false }
 }
 
-fn lane_default_name(kind: LaneKind, surface: usize) -> String {
-    if kind.on_route() {
-        return format!("{} on route B", lane_default_name(kind.pad(), surface));
-    }
-    match kind {
-        LaneKind::RouteBoost | LaneKind::RouteRecover | LaneKind::RouteSurface | LaneKind::RouteRails | LaneKind::RouteProfiles | LaneKind::RouteShape => unreachable!("handled above"),
-        LaneKind::Shape => "pipe section".into(),
-        LaneKind::Boost => "boost pad".into(),
-        LaneKind::Recover => "recover strip".into(),
-        LaneKind::Surface => crate::layout_doc::surface_name(surface).unwrap_or("surface").into(),
-        LaneKind::Rails => "no-rails stretch".into(),
-        LaneKind::Profiles => "bowl profile".into(),
-        LaneKind::Branches => "branch".into(),
-    }
-}
-
 impl TrackTab {
-    /// Add the default item of lane `kind` at lap distance `at`.
-    pub(super) fn add_default(&mut self, kind: LaneKind, at: f32) -> Result<(), String> {
+    /// Add the default item of `kind` at lap distance `at`; for a kind on a
+    /// branch's road, on `route`: (branch, its fork, its road's length),
+    /// `at` counted on from the fork.
+    pub(super) fn add_default(&mut self, kind: LaneKind, at: f32, route: Option<(usize, f32, f32)>) -> Result<(), String> {
         if kind == LaneKind::Branches {
             return self.doc.add_branch_at(at).map(|_| ());
         }
         if kind.on_route() {
-            // In a route B view `at` is already along that route; otherwise
-            // the pad goes to the branch forking last before `at`.
-            let (k, d) = match self.timeline.active {
-                Some((k, fork, length)) => {
-                    // Only inside route B's band; rail and profile
-                    // stretches only where the two roads are apart.
-                    let d = at - fork;
-                    let apart = super::live_routes(&self.preview.routes, &self.doc.layout).find(|r| r.k == k).and_then(|r| r.apart);
-                    let (from, to) = timeline::route_zone(kind, length, apart);
-                    if !(from..=to).contains(&d) {
-                        return Err(if (0.0..=length).contains(&d) {
-                            "rails, profiles and tubes on route B go where the two roads are apart (the lit part of the lane)".into()
-                        } else {
-                            "that is off route B: add between its fork and its merge (the lit band)".into()
-                        });
-                    }
-                    (k, d)
-                }
-                None => timeline::route_spot(&self.doc.layout, &self.route_lengths(), at)?,
-            };
+            let (k, fork, length) = route.ok_or("click a branch's road first")?;
+            // Rail and profile stretches only where the two roads are apart.
+            let d = at - fork;
+            let apart = super::live_routes(&self.preview.routes, &self.doc.layout).find(|r| r.k == k).and_then(|r| r.apart);
+            let (from, to) = timeline::route_zone(kind, length, apart);
+            if !(from..=to).contains(&d) {
+                return Err(if (0.0..=length).contains(&d) {
+                    "rails, profiles and tubes on a branch go where the two roads are apart, away from its fork and merge".into()
+                } else {
+                    "that is off the branch's road: add between its fork and its merge".into()
+                });
+            }
             // (A rail stretch may start right at the fork.)
             let clip = match default_clip(kind, d, self.timeline.surface) {
                 Clip::Rail(r) => Clip::Rail(RailSection { from: d, to: d + (r.to - r.from), ..r }),
@@ -308,48 +265,63 @@ impl TrackTab {
         self.doc.add_clip(default_clip(kind, at, self.timeline.surface)).map(|_| ())
     }
 
-    /// The route B views there are: each visible branch with a previewed
-    /// route B, as (branch, fork, length).
-    pub(super) fn route_views(&self) -> Vec<(usize, f32, f32)> {
-        self.route_lengths().into_iter().filter_map(|(k, length)| Some((k, self.doc.layout.branches.get(k)?.from, length))).collect()
-    }
-
-    /// Show route A (`None`) or branch `k`'s route B in the timeline.
+    /// The cursor and the marked stretch go to the lap (`None`) or to branch
+    /// `k`'s road.
     pub(super) fn show_route(&mut self, route: Option<usize>) {
         if self.timeline.route != route {
             self.timeline.route = route;
-            // Each route B view starts whole; route A keeps its own state.
-            self.timeline.route_state = (None, None, None);
-            self.timeline.route_length = None;
-            self.timeline.frame_route = route.is_some();
-            self.timeline.drag = None;
-            // A lane's own menu belongs to the view that is leaving; a menu
-            // opened in the 3D view (a node, a pad, a road) stays: its click
-            // is often what flipped the route.
-            if matches!(self.timeline.menu, Some(MenuTarget::Empty { .. } | MenuTarget::Range(..))) {
-                self.timeline.menu = None;
+            (self.timeline.route_cursor, self.timeline.route_range) = (None, None);
+        }
+    }
+
+    /// Where item `id` is drawn on the strip, in the lap's distances: what
+    /// is on a branch's road lies between its fork and merge.
+    pub(super) fn strip_span(&self, id: EffectRef) -> Option<(f32, f32)> {
+        let layout = &self.doc.layout;
+        let (from, to) = crate::items::extent_on_lap(layout, &[id])?;
+        match id.branch() {
+            None => Some((from, to)),
+            Some(k) => {
+                let scale = RoadScale::of(layout, k, self.route_length(k))?;
+                Some((scale.on_lap(from), scale.on_lap(to)))
             }
         }
     }
 
-    /// The model of the view shown: the lap (route A), or the active route B.
-    fn view_model(&self, lap: f32) -> timeline::Timeline {
-        let lengths = self.route_lengths();
-        let full = timeline::build_with(&self.doc.layout, lap, &lengths);
-        match self.timeline.active {
-            Some((k, _, length)) => timeline::route_view(&full, &self.doc.layout, k, length),
-            None => timeline::lap_view(&full),
+    /// Show `view` on the strip (all of the lap: no zoom).
+    fn set_strip_view(&mut self, view: (f32, f32), lap: f32) {
+        let view = timeline::clamp_view(view, lap);
+        self.timeline.view = (view.1 - view.0 < lap - 0.5).then_some(view);
+    }
+
+    /// Bring the camera to `d` along the lap, or along branch `route`'s
+    /// road, looking the same way; no further off than `most`.
+    fn go_there(&mut self, route: Option<usize>, d: f32, most: f32) {
+        let near = |samples: &[RoadSample]| samples.iter().min_by(|a, b| (a.distance - d).abs().total_cmp(&(b.distance - d).abs())).map(|s| s.centre);
+        let at = match route {
+            None => self.samples().and_then(|track| near(&track.1)),
+            Some(k) => super::live_routes(&self.preview.routes, &self.doc.layout).find(|r| r.k == k).and_then(|r| near(&r.samples)),
+        };
+        if let Some(target) = at {
+            self.camera = crate::camera::Camera { target, distance: self.camera.distance.min(most), ..self.camera };
+            self.free_camera = false;
         }
     }
 
-    /// The timeline: route A (the lap) by default, or one branch's route B
-    /// as a view of its own, with its own zoom, cursor and marked stretch.
+    /// [`Self::go_there`], to the middle of item `id`.
+    fn go_to_item(&mut self, id: EffectRef) {
+        if let Some((from, to)) = crate::items::clip(&self.doc.layout, id).map(|c| c.span()) {
+            self.go_there(id.branch(), (from + to) / 2.0, NEAR.max((to - from) * 1.5));
+        }
+    }
+
+    /// The strip under the 3D view.
     pub(super) fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         if self.doc.layout.open {
             return self.cut_lap_timeline(ui);
         }
         self.lens = None;
-        self.lap_timeline(ui);
+        self.lap_strip(ui);
     }
 
     /// The timeline of a cut lap: the lap as it is raced (the open lap road
@@ -368,16 +340,27 @@ impl TrackTab {
                 }
             };
         }
-        let Some(mut view) = self.lens.take() else { return };
+        let refused = self.lens.as_ref().and_then(|view| view.refused.clone());
         let mut close = false;
         ui.horizontal(|ui| {
             ui.strong("Lap road open").on_hover_text("Shown as it is raced: the lap road from the start line, the roads chained to it, a gap wherever two road ends are apart. Pads, tubes, rails and profiles are edited as on a closed lap and stay on their own road; the roads themselves are edited in the 3D view");
             close = ui.add_enabled(self.doc.layout.points.len() >= 3, egui::Button::new("Close road").small()).on_hover_text("Join the lap road's two ends with a new stretch").clicked();
-            if let Some(reason) = &view.refused {
-                ui.colored_label(egui::Color32::from_rgb(255, 150, 60), reason);
+            if let Some(reason) = &refused {
+                ui.colored_label(crate::theme::palette(ui.ctx()).warn, reason);
             }
         });
-        // The timeline's ruler, markers and routes are the raced lap's.
+        self.on_raced_lap(|tab| tab.lap_strip(ui));
+        if close {
+            let result = self.doc.close_road(gx_track::roads::RoadId::Lap);
+            self.edited(result);
+        }
+    }
+
+    /// Run `act` with a cut lap's raced lap in place of the document and the
+    /// preview, and put what it changed back on the roads. `None`, and `act`
+    /// not run: there is no raced lap in step with the document.
+    pub(super) fn on_raced_lap<T>(&mut self, act: impl FnOnce(&mut TrackTab) -> T) -> Option<T> {
+        let mut view = self.lens.take_if(|view| view.revision == self.doc.revision())?;
         let mut raced = self.preview.raced.clone().map(|raced| (Some(raced.track), raced.markers, raced.routes));
         let mut lend = |tab: &mut TrackTab| {
             std::mem::swap(&mut tab.doc, &mut view.doc);
@@ -388,7 +371,7 @@ impl TrackTab {
             }
         };
         lend(self);
-        self.lap_timeline(ui);
+        let result = act(self);
         lend(self);
         if view.doc.layout != view.lens.lap {
             match view.lens.write_back(&self.doc.layout, &view.doc.layout) {
@@ -414,349 +397,229 @@ impl TrackTab {
             view.gesture = false;
         }
         self.lens = Some(view);
-        if close {
-            let result = self.doc.close_road(gx_track::roads::RoadId::Lap);
-            self.edited(result);
+        Some(result)
+    }
+
+    /// The arrow that folds the strip away, or opens it.
+    fn fold_arrow(&mut self, ui: &mut egui::Ui, open: bool) {
+        let arrow = egui::Button::new(if open { "⏷" } else { "⏵" }).frame(false).min_size(egui::vec2(FOLD, 0.0));
+        if ui.add(arrow).on_hover_text(if open { "Fold the lap strip away" } else { "Show the lap strip" }).clicked() {
+            let ctx = ui.ctx().clone();
+            self.set_strip_open(&ctx, !open);
         }
     }
 
-    /// A closed lap's timeline (or a cut lap's raced lap, see above).
-    fn lap_timeline(&mut self, ui: &mut egui::Ui) {
-        let views = self.route_views();
-        if let Some(route) = self.timeline.flip.take() {
-            self.show_route(route);
-        }
-        // The branch went or is hidden: back to route A.
+    /// The whole lap as a strip: a ruler, the pads, the road's own shape,
+    /// and the branches under it (a closed lap, or a cut lap's raced lap).
+    fn lap_strip(&mut self, ui: &mut egui::Ui) {
+        // The branch went or is hidden: back to the lap.
         if self.timeline.route.is_some_and(|k| self.doc.layout.branches.get(k).is_none_or(|b| b.hidden)) {
             self.show_route(None);
         }
-        self.timeline.active = self.timeline.route.and_then(|k| {
-            let length = views.iter().find(|v| v.0 == k).map(|v| v.2).or(self.timeline.route_length)?;
-            self.timeline.route_length = Some(length);
-            Some((k, self.doc.layout.branches.get(k)?.from, length))
-        });
-        if self.timeline.active.is_none() {
-            // Route A, or a route B not previewed yet (shown once it is).
-            return self.timeline_body(ui, &views);
-        }
-        if std::mem::take(&mut self.timeline.frame_route)
-            && let (Some((_, fork, length)), Some(lap)) = (self.timeline.active, self.samples().and_then(|t| t.1.last().map(|s| s.distance)))
-        {
-            self.timeline.route_state.0 = Some(timeline::frame((fork, fork + length), lap));
-        }
-        let swap = |t: &mut TimelineState| {
-            std::mem::swap(&mut t.view, &mut t.route_state.0);
-            std::mem::swap(&mut t.cursor, &mut t.route_state.1);
-            std::mem::swap(&mut t.range, &mut t.route_state.2);
-        };
-        swap(&mut self.timeline);
-        self.timeline_body(ui, &views);
-        swap(&mut self.timeline);
-        self.timeline.active = None;
-    }
-
-    /// A header, then a ruler and one row per lane of the view shown.
-    fn timeline_body(&mut self, ui: &mut egui::Ui, views: &[(usize, f32, f32)]) {
-        let ctx = ui.ctx().clone();
-        let open = self.timeline_open(&ctx);
-        let full_lap = self.samples().and_then(|t| t.1.last().map(|s| s.distance)).filter(|lap| *lap > 0.0);
-        let active = self.timeline.active;
-        // Both views are on the lap's ruler.
-        let lap = full_lap;
-        let view = lap.map(|lap| timeline::clamp_view(self.timeline.view.unwrap_or((0.0, lap)), lap));
-        let mut flip = None;
-        ui.horizontal(|ui| {
-            if ui.button(if open { "Hide timeline" } else { "Show timeline" }).on_hover_text("Show or hide the lap timeline").clicked() {
-                self.set_timeline_open(&ctx, !open);
-            }
-            if !views.is_empty() {
-                ui.label("Route").on_hover_text("Flip between the lap (A) and each branch's route B; each has its own timeline");
-                if ui.selectable_label(active.is_none(), "A").on_hover_text("Route A: the lap").clicked() {
-                    flip = Some(None);
-                }
-                for &(k, fork, length) in views {
-                    let hint = format!("Route B of branch {k}: leaves the lap at {fork:.0}, {length:.0} long");
-                    if ui.selectable_label(active.map(|a| a.0) == Some(k), format!("B{}", k + 1)).on_hover_text(hint).clicked() {
-                        flip = Some(Some(k));
-                    }
-                }
-                ui.separator();
-            }
-            ui.label(match (active, lap) {
-                (Some((k, fork, length)), Some(_)) => format!("route B of branch {k} · {length:.0} long from its fork at lap {fork:.0}"),
-                (_, Some(lap)) => format!("lap {lap:.0}"),
-                _ => "no lap yet".to_string(),
-            });
-            let (true, Some(lap), Some(view)) = (open, lap, view) else { return };
-            ui.separator();
-            ui.checkbox(&mut self.timeline.snap, "Snap").on_hover_text("Snap drags and adds to the grid (Ctrl+4); hold Alt to drag freely");
-            if ui.small_button("−").on_hover_text("Zoom out (−)").clicked() {
-                self.timeline.view = Some(timeline::zoom_about(view, lap, (view.0 + view.1) / 2.0, 1.5));
-            }
-            if ui.small_button("+").on_hover_text("Zoom in (+)").clicked() {
-                self.timeline.view = Some(timeline::zoom_about(view, lap, (view.0 + view.1) / 2.0, 1.0 / 1.5));
-            }
-            if ui.small_button("Fit").on_hover_text("Show the whole lap").clicked() {
-                self.timeline.view = None;
-            }
-            ui.weak(format!("{:.0} – {:.0}", view.0, view.1));
-            if let Some(cursor) = self.timeline.cursor {
-                ui.separator();
-                ui.label(format!("cursor {cursor:.0}"));
-            }
-            let n = self.doc.selected().len();
-            if n > 0 {
-                ui.separator();
-                ui.label(format!("{n} selected"));
-            }
-            ui.separator();
-            ui.weak("shortcuts (?)").on_hover_text(SHORTCUTS);
-        });
-        if let Some(route) = flip {
-            // Applied by the next frame's panel (this one is mid-swap).
-            self.timeline.flip = Some(route);
-            ctx.request_repaint();
-        }
-        let (true, Some(lap), Some(view), Some(full_lap)) = (open, lap, view, full_lap) else {
+        let open = self.strip_open(ui.ctx());
+        let lap = self.samples().and_then(|t| t.1.last().map(|s| s.distance)).filter(|lap| *lap > 0.0);
+        let (Some(lap), true) = (lap, open) else {
             self.timeline_geometry = None;
-            self.timeline.drag = None;
+            self.view3d.timeline_hover = None;
+            if matches!(self.timeline.drag.take(), Some(TimelineDrag::Item { .. })) {
+                self.doc.end_gesture();
+            }
+            ui.horizontal(|ui| {
+                self.fold_arrow(ui, open);
+                ui.weak(if open { "no lap yet" } else { "Lap strip" });
+            });
             return;
         };
-        let route_lengths = self.route_lengths();
-        let t = self.view_model(full_lap);
-        let rows: Vec<(usize, usize)> = timeline::rows(&t).collect();
-        let (response, painter) =
-            ui.allocate_painter(egui::vec2(ui.available_width(), TOP + POINTS + LANE * rows.len() as f32 + 4.0), egui::Sense::click_and_drag());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            self.fold_arrow(ui, open);
+            self.strip_body(ui, lap);
+        });
+    }
+
+    fn strip_body(&mut self, ui: &mut egui::Ui, lap: f32) {
+        let ctx = ui.ctx().clone();
+        let view = timeline::clamp_view(self.timeline.view.unwrap_or((0.0, lap)), lap);
+        let full = timeline::build_with(&self.doc.layout, lap, &self.route_lengths());
+        let rows = timeline::strip(&full);
+        // Things stacked many deep are drawn thinner, not ever taller.
+        let level = |row: &timeline::StripRow| LEVEL.min(DEEPEST / row.levels as f32);
+        let height = |row: &timeline::StripRow| level(row) * row.levels as f32 + PAD;
+        let size = egui::vec2(ui.available_width(), RULER + rows.iter().map(height).sum::<f32>());
+        let (response, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
         let rect = response.rect;
-        let axis = timeline::Axis { lap, view, x0: rect.left() + GUTTER, width: (rect.width() - GUTTER - 10.0).max(1.0) };
-        let map = RowMap { top: rect.top() + TOP + POINTS, height: LANE };
-        let band = (rect.top() + TOP)..=map.top;
-        let markers = self.preview.markers.clone();
-        // Branch (route B) nodes, shown on the lap's strip between their fork
-        // and merge, evenly spaced in order.
-        let route_marks: Vec<(usize, usize, f32)> = if self.timeline.active.is_none() {
-            self.doc.layout.branches.iter().enumerate().flat_map(|(k, branch)| {
-                let n = branch.points.len() as f32;
-                (0..branch.points.len()).map(move |i| (k, i, branch.from + (branch.to - branch.from) * (i as f32 + 1.0) / (n + 1.0)))
-            }).collect()
-        } else {
-            Vec::new()
-        };
-        let route_point_at = |pos: egui::Pos2| -> Option<(usize, usize)> {
-            if !band.contains(&pos.y) || pos.x < axis.x0 {
-                return None;
+        let axis = Axis { lap, view, x0: rect.left(), width: (rect.width() - 6.0).max(1.0) };
+        let ruler = rect.top() + RULER;
+        let scales: Vec<Option<RoadScale>> = (0..self.doc.layout.branches.len()).map(|k| RoadScale::of(&self.doc.layout, k, self.route_length(k))).collect();
+        // The ruler something on branch `route`'s road is measured on.
+        let axis_on = |route: Option<usize>, axis: &Axis| route.and_then(|k| *scales.get(k)?).map_or(*axis, |scale| scale.axis(axis));
+        // Everything on the strip with the heights it covers, back to front.
+        let mut top = ruler;
+        let mut tops = Vec::new();
+        let mut drawn: Vec<(&timeline::Placed, egui::Rangef)> = Vec::new();
+        for row in &rows {
+            tops.push(top);
+            for placed in &row.items {
+                let y = top + PAD / 2.0 + placed.level as f32 * level(row);
+                let tall = if placed.kind == LaneKind::Branches { height(row) - PAD } else { level(row) };
+                drawn.push((placed, egui::Rangef::new(y + 0.5, y + tall - 0.5)));
             }
-            route_marks.iter().map(|&(k, i, d)| ((k, i), (axis.x(d) - pos.x).abs())).filter(|&(_, dx)| dx <= POINT_PICK).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(at, _)| at)
+            top += height(row);
+        }
+        self.timeline_geometry = Some(StripMap {
+            axis,
+            ruler: rect.top() + RULER / 2.0,
+            empty: [tops[0] + 1.0, tops[1] + 1.0],
+            items: drawn.iter().map(|(p, y)| (p.item.id, axis_on(p.item.id.branch(), &axis), if p.kind == LaneKind::Branches { y.min + 1.0 } else { y.center() })).collect(),
+        });
+        let hit_at = |pos: egui::Pos2| -> Option<(EffectRef, Grip)> {
+            drawn.iter().rev().filter(|(_, y)| y.contains(pos.y)).find_map(|(p, _)| timeline::hit(&axis_on(p.item.id.branch(), &axis), &p.item, pos.x).map(|grip| (p.item.id, grip)))
         };
-        let point_at = |pos: egui::Pos2| -> Option<usize> {
-            if !band.contains(&pos.y) || pos.x < axis.x0 {
-                return None;
-            }
-            markers
-                .points
-                .iter()
-                .enumerate()
-                .map(|(i, &d)| (i, (axis.x(d) - pos.x).abs()))
-                .filter(|&(_, dx)| dx <= POINT_PICK)
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i)
-        };
-        self.timeline_geometry = Some((axis, map));
-        let row_at = |y: f32| -> Option<usize> {
-            let row = ((y - map.top) / LANE).floor();
-            (row >= 0.0 && (row as usize) < rows.len()).then_some(row as usize)
-        };
-        let kind_of = |row: usize| rows.get(row).map(|&(p, l)| t.paths[p].lanes[l].kind);
-        let lane_ids = |row: usize| -> Vec<EffectRef> { rows.get(row).map_or(Vec::new(), |&(p, l)| t.paths[p].lanes[l].items.iter().map(|i| i.id).collect()) };
-        let hit_at = |pos: egui::Pos2| -> Option<(EffectRef, timeline::Grip)> {
-            if pos.x < axis.x0 {
-                return None;
-            }
-            let (p, l) = *rows.get(row_at(pos.y)?)?;
-            // Topmost drawn (last) item first.
-            t.paths[p].lanes[l].items.iter().rev().find_map(|item| timeline::hit(&axis, item, pos.x).map(|grip| (item.id, grip)))
+        // The branch whose road is under the pointer, and how far along it.
+        let road_at = |pos: egui::Pos2| -> Option<(usize, f32)> {
+            drawn.iter().filter(|(p, y)| p.kind == LaneKind::Branches && !p.item.hidden && y.contains(pos.y)).find_map(|(p, _)| {
+                let EffectRef::Branch(k) = p.item.id else { return None };
+                timeline::hit(&axis, &p.item, pos.x)?;
+                Some((k, (axis_on(Some(k), &axis).distance(pos.x) - p.item.from).max(0.0)))
+            })
         };
         let modifiers = ui.input(|i| i.modifiers);
-        let grid = (self.timeline.snap && !modifiers.alt).then(|| axis.grid());
-        let snapped = |d: f32| grid.map_or(d, |g| timeline::snap(d, g).clamp(0.0, lap));
+        let snapping = self.timeline.snap && !modifiers.alt;
+        let snapped = |axis: &Axis, d: f32| if snapping { timeline::snap(d, axis.grid()).clamp(0.0, axis.lap) } else { d };
 
-        // Wheel: Ctrl zooms about the pointer, otherwise scrolls.
+        // The wheel zooms about the pointer; sideways (or with Shift) it scrolls.
         if let Some(pos) = response.hover_pos() {
             let (zoom, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-            if zoom != 1.0 {
-                self.timeline.view = Some(timeline::zoom_about(view, lap, axis.distance(pos.x), 1.0 / zoom));
-            } else if scroll.x != 0.0 || scroll.y != 0.0 {
-                self.timeline.view = Some(timeline::pan(view, lap, -(scroll.x + scroll.y) * axis.per_px()));
+            let factor = if zoom != 1.0 { 1.0 / zoom } else { (-scroll.y * 0.005).exp() };
+            if factor != 1.0 {
+                self.set_strip_view(timeline::zoom_about(view, lap, axis.distance(pos.x), factor), lap);
+            } else if scroll.x != 0.0 {
+                self.set_strip_view(timeline::pan(view, lap, -scroll.x * axis.per_px()), lap);
             }
         }
 
-        // Press: grab an item, start a box, or grab the ruler.
-        let middle = response.drag_started_by(egui::PointerButton::Middle);
+        // Press: take hold of an item, start a box, or scroll.
         if response.drag_started()
             && let Some(press) = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos())
         {
-            let empty = press.y >= map.top && press.x >= axis.x0 && hit_at(press).is_none();
             let boxing = modifiers.command || modifiers.shift;
-            if middle || (empty && !boxing) {
-                self.timeline.drag = Some(TimelineDrag::Pan { press, view });
-            } else if press.y < map.top {
-                if press.x >= axis.x0 {
-                    self.timeline.drag = Some(TimelineDrag::Ruler { press, view, anchor: axis.distance(press.x) });
-                }
-            } else if let Some((id, grip)) = hit_at(press) {
-                if !self.doc.is_selected(id) {
-                    if modifiers.command || modifiers.shift {
-                        self.doc.extend_selection(vec![id]);
-                    } else {
-                        self.doc.select_effect(Some(id));
+            self.timeline.drag = Some(match hit_at(press) {
+                Some((id, grip)) if !response.drag_started_by(egui::PointerButton::Middle) => {
+                    if !self.doc.is_selected(id) {
+                        if boxing {
+                            self.doc.extend_selection(vec![id]);
+                        } else {
+                            self.doc.select_effect(Some(id));
+                        }
                     }
+                    let group = grip == Grip::Body && self.doc.selected().len() > 1;
+                    self.doc.begin_gesture();
+                    let grab = axis_on(id.branch(), &axis).distance(press.x);
+                    TimelineDrag::Item { id, grip, grab, start: Box::new(self.doc.layout.clone()), group }
                 }
-                let group = grip == timeline::Grip::Body && self.doc.selected().len() > 1;
-                self.doc.begin_gesture();
-                self.timeline.drag =
-                    Some(TimelineDrag::Item { id, grip, grab: axis.distance(press.x), start: Box::new(self.doc.layout.clone()), group });
-            } else if press.x >= axis.x0 {
-                // Ctrl+drag: a new box; Shift(+Ctrl)+drag: add a box.
-                let additive = modifiers.shift;
-                let base = if additive { self.doc.selected().to_vec() } else { Vec::new() };
-                if !additive {
-                    self.doc.select_effect(None);
+                None if boxing && press.y >= ruler => {
+                    // Ctrl+drag: a new box; Shift(+Ctrl)+drag: add a box.
+                    let base = if modifiers.shift { self.doc.selected().to_vec() } else { Vec::new() };
+                    if !modifiers.shift {
+                        self.doc.select_effect(None);
+                    }
+                    TimelineDrag::Marquee { from: press, to: press, base }
                 }
-                self.timeline.drag = Some(TimelineDrag::Marquee { from: press, to: press, base });
-            }
+                _ => TimelineDrag::Pan { press, view },
+            });
         }
         if response.dragged()
             && let Some(pos) = response.interact_pointer_pos()
+            && let Some(mut drag) = self.timeline.drag.take()
         {
-            let mut result = None;
-            match &mut self.timeline.drag {
-                Some(TimelineDrag::Item { id, grip, grab, start, group }) => {
-                    let now = timeline::snapped(start, *id, *grip, *grab, axis.distance(pos.x), grid);
-                    result = Some(if *group {
-                        self.doc.move_selected_live(start, now - *grab, lap)
-                    } else {
-                        // A route B pad stays inside its route B (once previewed).
-                        let length = match id.branch() {
-                            Some(k) => route_lengths.iter().find(|r| r.0 == k).map_or(1.0e7, |r| r.1),
-                            None => lap,
-                        };
-                        match timeline::dragged(start, *id, *grip, *grab, now, length) {
-                            Some(timeline::Edit::Item(id, clip)) => self.doc.set_item_live(id, clip),
-                            Some(timeline::Edit::Dash(k, plate)) => self.doc.set_dash_live(k, plate),
-                            Some(timeline::Edit::Recover(k, strip)) => self.doc.set_recover_live(k, strip),
-                            Some(timeline::Edit::Section(k, section)) => self.doc.set_section_live(k, section),
-                            Some(timeline::Edit::Surface(k, patch)) => self.doc.set_surface_live(k, patch),
-                            Some(timeline::Edit::Rail(k, stretch)) => self.doc.set_rail_live(k, stretch),
-                            Some(timeline::Edit::Profile(k, profile)) => self.doc.set_profile_live(k, profile),
-                            Some(timeline::Edit::Branch(k, branch)) => self.doc.set_branch_live(k, branch),
-                            None => Ok(()),
-                        }
-                    });
+            match &mut drag {
+                TimelineDrag::Item { id, grip, grab, start, group } => {
+                    let own = axis_on(id.branch(), &axis);
+                    let now = timeline::snapped(start, *id, *grip, *grab, own.distance(pos.x), snapping.then(|| own.grid()));
+                    let result = if *group { self.doc.move_selected_live(start, now - *grab, lap) } else { self.drag_item_live(start, *id, *grip, *grab, now, lap) };
+                    self.edited(result);
                 }
-                Some(TimelineDrag::Marquee { from, to, base }) => {
+                TimelineDrag::Marquee { from, to, base } => {
                     *to = pos;
-                    let top = row_at(from.y.min(pos.y).max(map.top)).unwrap_or(0);
-                    let bottom = row_at(from.y.max(pos.y)).unwrap_or(rows.len().saturating_sub(1));
+                    let boxed = egui::Rect::from_two_pos(*from, pos);
                     let mut ids = base.clone();
-                    ids.extend(timeline::items_in(&t, top..=bottom, (axis.distance(from.x), axis.distance(pos.x))));
+                    // (A branch only by its fork or merge: else any box on its road takes it.)
+                    ids.extend(drawn.iter().filter(|(p, y)| {
+                        let (a, b) = timeline::item_px(&axis_on(p.item.id.branch(), &axis), &p.item);
+                        let ends = p.kind != LaneKind::Branches || boxed.x_range().contains(a) || boxed.x_range().contains(b);
+                        ends && boxed.intersects(egui::Rect::from_x_y_ranges(a..=b, *y))
+                    }).map(|(p, _)| p.item.id));
                     self.doc.select_effects(ids);
                 }
-                Some(TimelineDrag::Pan { press, view }) => {
-                    self.timeline.view = Some(timeline::pan(*view, lap, -(pos.x - press.x) * axis.per_px()));
-                }
-                Some(TimelineDrag::Ruler { press, view, anchor }) => {
-                    // Ableton: drag down to zoom in, sideways to scroll.
-                    let zoomed = timeline::zoom_about(*view, lap, *anchor, (-(pos.y - press.y) * 0.01).exp());
-                    let per_px = (zoomed.1 - zoomed.0) / axis.width;
-                    self.timeline.view = Some(timeline::pan(zoomed, lap, -(pos.x - press.x) * per_px));
-                }
-                None => {}
+                TimelineDrag::Pan { press, view } => self.set_strip_view(timeline::pan(*view, lap, -(pos.x - press.x) * axis.per_px()), lap),
             }
-            if let Some(result) = result {
-                self.edited(result);
-            }
+            self.timeline.drag = Some(drag);
         }
-        if response.drag_stopped() {
-            if matches!(self.timeline.drag, Some(TimelineDrag::Item { .. })) {
-                self.doc.end_gesture();
-            }
-            self.timeline.drag = None;
+        if response.drag_stopped() && matches!(self.timeline.drag.take(), Some(TimelineDrag::Item { .. })) {
+            self.doc.end_gesture();
         }
 
-        // Clicks: select, place the cursor, lane activators.
-        if response.clicked()
+        // Click: select, or put the cursor there; the camera goes along.
+        // (Two quick clicks on different things are not a double-click.)
+        let again = response.interact_pointer_pos().and_then(hit_at).is_some_and(|(id, _)| self.doc.selected() == [id]);
+        if response.double_clicked() && again && !modifiers.any() {
+            self.frame_selection_in_3d();
+        } else if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            if let Some(point) = point_at(pos) {
-                self.doc.select_point(Some(point));
-            } else if let Some((k, i)) = route_point_at(pos) {
-                self.doc.select_route_point(k, i);
-            } else if pos.y < map.top {
-                if pos.x >= axis.x0 {
-                    self.cursor_or_range(snapped(axis.distance(pos.x)), modifiers.shift);
-                }
-            } else if pos.x < axis.x0 {
-                if let Some(row) = row_at(pos.y) {
-                    let ids = lane_ids(row);
-                    if pos.x < rect.left() + EYE {
-                        let all_hidden = ids.iter().all(|&id| crate::items::clip(&self.doc.layout, id).is_some_and(|c| c.hidden()));
-                        self.doc.set_hidden(&ids, !all_hidden);
-                    } else if modifiers.command || modifiers.shift {
-                        self.doc.extend_selection(ids);
-                    } else {
-                        self.doc.select_effects(ids);
+            let extend = modifiers.command || modifiers.shift;
+            match (hit_at(pos), road_at(pos)) {
+                (Some((id, _)), _) if modifiers.command => self.doc.toggle_effect(id),
+                // A branch's bar is its road, as in 3D.
+                (Some((EffectRef::Branch(_), _)), Some((k, along))) => {
+                    self.click_route_road(k, along, modifiers.shift);
+                    if !extend {
+                        self.go_there(Some(k), along, NEAR);
                     }
                 }
-            } else if let Some((id, _)) = hit_at(pos) {
-                if modifiers.command {
-                    self.doc.toggle_effect(id);
-                } else if modifiers.shift {
-                    let anchor = self.doc.effect().unwrap_or(id);
-                    self.doc.extend_selection(timeline::range(&t, anchor, id));
+                (Some((id, _)), _) if modifiers.shift => {
+                    let anchor = self.doc.effect().filter(|a| a.branch() == id.branch()).unwrap_or(id);
+                    self.doc.extend_selection(timeline::range(&full, anchor, id));
                     self.doc.extend_selection(vec![id]);
-                } else {
+                }
+                (Some((id, _)), _) => {
                     self.doc.select_effect(Some(id));
+                    self.show_route(id.branch());
+                    self.go_to_item(id);
                 }
-            } else {
-                if !(modifiers.command || modifiers.shift) {
-                    self.doc.select_effect(None);
+                (None, _) => {
+                    // (The ruler leaves the selection: split acts on it at the cursor.)
+                    if !extend && pos.y >= ruler {
+                        self.doc.select_effect(None);
+                    }
+                    let d = snapped(&axis, axis.distance(pos.x));
+                    self.show_route(None);
+                    self.cursor_or_range(d, modifiers.shift);
+                    if !extend {
+                        self.go_there(None, d, NEAR);
+                    }
                 }
-                self.timeline.cursor = Some(snapped(axis.distance(pos.x)));
             }
         }
-        if response.double_clicked()
-            && let Some(point) = response.interact_pointer_pos().and_then(point_at)
-        {
-            self.frame_point_in_3d(point);
-        }
-        if response.double_clicked()
-            && let Some(pos) = response.interact_pointer_pos()
-            && pos.y >= map.top
-            && pos.x >= axis.x0
-            && hit_at(pos).is_none()
-            && let Some(kind) = row_at(pos.y).and_then(kind_of)
-        {
-            let result = self.add_default(kind, snapped(axis.distance(pos.x)));
-            self.edited(result);
-        }
         if response.secondary_clicked() {
-            self.timeline.menu = response.interact_pointer_pos().and_then(|pos| {
-                if let Some(point) = point_at(pos) {
-                    self.doc.select_point(Some(point));
-                    return Some(MenuTarget::Point(point));
-                }
-                if pos.y < map.top {
-                    let d = axis.distance(pos.x);
-                    return self.timeline.range.filter(|r| (r.0..=r.1).contains(&d)).map(|r| MenuTarget::Range(r.0, r.1));
-                }
-                if let Some((id, _)) = hit_at(pos) {
-                    if !self.doc.is_selected(id) {
-                        self.doc.select_effect(Some(id));
+            self.timeline.menu = response.interact_pointer_pos().map(|pos| {
+                let d = axis.distance(pos.x);
+                match (hit_at(pos), road_at(pos)) {
+                    (Some((EffectRef::Branch(_), _)), Some((k, along))) => match self.route_stretch() {
+                        Some((on, from, to)) if on == k && (from..=to).contains(&along) => MenuTarget::RouteRange(k, from, to),
+                        _ => MenuTarget::Route(k, along),
+                    },
+                    (Some((id, _)), _) => {
+                        if !self.doc.is_selected(id) {
+                            self.doc.select_effect(Some(id));
+                        }
+                        MenuTarget::Item(id)
                     }
-                    return Some(MenuTarget::Item(id));
+                    (None, _) => match self.timeline.range {
+                        Some((from, to)) if (from..=to).contains(&d) => MenuTarget::Range(from, to),
+                        _ => MenuTarget::Road(snapped(&axis, d)),
+                    },
                 }
-                let kind = (pos.x >= axis.x0).then(|| row_at(pos.y).and_then(kind_of)).flatten()?;
-                Some(MenuTarget::Empty { kind, at: snapped(axis.distance(pos.x)) })
             });
         }
         response.context_menu(|ui| self.timeline_menu(ui, lap));
@@ -764,226 +627,152 @@ impl TrackTab {
 
         // Draw.
         let view = timeline::clamp_view(self.timeline.view.unwrap_or((0.0, lap)), lap);
-        let axis = timeline::Axis { view, ..axis };
+        let axis = Axis { view, ..axis };
         let hovered = response.hover_pos().and_then(hit_at);
         // Hover is shared with the 3D view both ways.
         self.view3d.timeline_hover = hovered.map(|h| h.0);
         let hovered_in_3d = match self.hover {
-            Some(super::Hover::Effect(id)) => Some(id),
+            Some(super::Hover::Effect(id) | super::Hover::ItemEnd(id, _)) => Some(id),
             _ => None,
         };
-        let lanes_clip = egui::Rect::from_min_max(egui::pos2(axis.x0, rect.top()), rect.max);
-        let lanes = painter.with_clip_rect(lanes_clip);
-        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(24, 26, 32));
-        painter.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), map.top)), 0.0, egui::Color32::from_rgb(34, 37, 45));
-        painter.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(rect.left(), map.top), egui::pos2(axis.x0 - 2.0, rect.bottom())),
-            0.0,
-            egui::Color32::from_rgb(30, 32, 40),
-        );
-        painter.rect_filled(
-            egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + TOP), egui::pos2(rect.right(), map.top)),
-            0.0,
-            egui::Color32::from_rgb(28, 30, 38),
-        );
-        painter.text(egui::pos2(rect.left() + 4.0, rect.top() + TOP + POINTS / 2.0), egui::Align2::LEFT_CENTER, "Points", egui::FontId::proportional(12.0), egui::Color32::from_gray(170));
-        // Grid, ticks and labels over the visible span.
-        let (step, fine) = (axis.tick_step(), axis.grid());
-        let mut d = (view.0 / fine).floor() * fine;
+        let pal = crate::theme::palette(&ctx);
+        let small = crate::theme::small(&ctx);
+        let line = |x: f32, y: egui::Rangef, width: f32, color: egui::Color32| painter.vline(x, y, egui::Stroke::new(width, color));
+        let tall = rect.y_range();
+        painter.rect_filled(rect, 0.0, pal.bg);
+        painter.rect_filled(egui::Rect::from_x_y_ranges(rect.x_range(), rect.top()..=ruler), 0.0, pal.widget);
+        let step = axis.tick_step();
+        let mut d = (view.0 / step).floor() * step;
         while d <= view.1 {
-            let x = axis.x(d);
-            let major = (d / step - (d / step).round()).abs() < 1e-3;
-            let color = if major { egui::Color32::from_gray(52) } else { egui::Color32::from_gray(36) };
-            lanes.line_segment([egui::pos2(x, if major { rect.top() + 12.0 } else { map.top }), egui::pos2(x, rect.bottom())], egui::Stroke::new(1.0_f32, color));
-            if major {
-                lanes.text(egui::pos2(x + 2.0, rect.top() + 1.0), egui::Align2::LEFT_TOP, format!("{d:.0}"), egui::FontId::proportional(11.0), egui::Color32::from_gray(160));
-            }
-            d += fine;
+            line(axis.x(d), egui::Rangef::new(rect.top() + 9.0, rect.bottom()), 1.0, pal.border.gamma_multiply(0.7));
+            painter.text(egui::pos2(axis.x(d) + 3.0, rect.top() + 1.0), egui::Align2::LEFT_TOP, format!("{d:.0}"), small.clone(), pal.muted);
+            d += step;
         }
-        // Thin grey lines between the ruler and each row.
-        for row in 0..=rows.len() {
-            let y = map.top + LANE * row as f32;
-            painter.hline(rect.left()..=rect.right(), y, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(62)));
+        for y in tops {
+            painter.hline(rect.x_range(), y, egui::Stroke::new(1.0_f32, pal.border));
         }
-        let start = axis.x(0.0);
-        lanes.line_segment([egui::pos2(start, rect.top()), egui::pos2(start, rect.bottom())], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 230, 120)));
+        line(axis.x(0.0), tall, 2.0, egui::Color32::from_rgb(90, 230, 120));
         let mut tip = None;
-        for (row, &(p, l)) in rows.iter().enumerate() {
-            let (path, lane) = (&t.paths[p], &t.paths[p].lanes[l]);
-            let y = map.y(row);
-            // Gutter: activator and name.
-            let all_hidden = !lane.items.is_empty() && lane.items.iter().all(|i| i.hidden);
-            let eye = egui::pos2(rect.left() + EYE / 2.0 + 2.0, y);
-            if all_hidden {
-                painter.circle_stroke(eye, 5.0, egui::Stroke::new(1.5_f32, egui::Color32::from_gray(120)));
-            } else {
-                painter.circle_filled(eye, 5.0, egui::Color32::from_rgb(235, 200, 70));
-            }
-            let name = if p == 0 { lane.name.to_string() } else { format!("{} · {}", path.name, lane.name) };
-            // A route B view: the lane is lit where items may go (route B's
-            // band; for rails and profiles the part where the roads are
-            // apart) and greyed out elsewhere.
-            if let Some((k, fork, length)) = active {
-                let apart = super::live_routes(&self.preview.routes, &self.doc.layout).find(|r| r.k == k).and_then(|r| r.apart);
-                let (from, to) = timeline::route_zone(lane.kind, length, apart);
-                let rows = (y - LANE / 2.0 + 1.0)..=(y + LANE / 2.0 - 1.0);
-                let (x0, x1) = (axis.x(fork + from), axis.x(fork + to));
-                let grey = egui::Color32::from_rgba_unmultiplied(8, 9, 12, 190);
-                lanes.rect_filled(egui::Rect::from_x_y_ranges(axis.x0..=x0, rows.clone()), 0.0, grey);
-                lanes.rect_filled(egui::Rect::from_x_y_ranges(x1..=rect.right(), rows.clone()), 0.0, grey);
-                lanes.rect_filled(egui::Rect::from_x_y_ranges(x0..=x1, rows), 0.0, egui::Color32::from_rgba_unmultiplied(255, 150, 60, 22));
-            }
-            let name_color = if all_hidden { egui::Color32::from_gray(120) } else { egui::Color32::from_gray(210) };
-            painter.text(egui::pos2(rect.left() + EYE + 4.0, y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.0), name_color);
-            for item in &lane.items {
-                let base = if item.error.is_some() { egui::Color32::from_rgb(230, 60, 60) } else { self.item_colour(lane.kind, item.id) };
-                let color = if item.hidden { egui::Color32::from_gray(70) } else { base };
-                let (a, b) = timeline::item_px(&axis, item);
-                if b < axis.x0 || a > rect.right() {
-                    continue;
+        // On an in-game course: where its own road was changed for a new one.
+        let own = &self.preview.own.at;
+        if !own.is_empty() {
+            let mut from = 0.0;
+            for (a, b) in own.iter().copied().chain([(lap, lap)]) {
+                if a - from > 1.0 {
+                    let band = egui::Rect::from_x_y_ranges(axis.x(from)..=axis.x(a), (ruler - 4.0)..=(ruler - 1.0));
+                    painter.rect_filled(band, 1.0, egui::Color32::from_rgba_unmultiplied(255, 140, 40, 130));
+                    if response.hover_pos().is_some_and(|p| p.y < ruler && band.x_range().contains(p.x)) {
+                        tip = Some("New road: this stretch was changed. The rest is the course's own.".into());
+                    }
                 }
-                let body = egui::Rect::from_x_y_ranges(a..=b, (y - 8.0)..=(y + 8.0));
-                if let Some((r0, r1)) = item.ramps {
-                    let ramp = |from: f32, to: f32| egui::Rect::from_x_y_ranges(from.min(to)..=to.max(from), (y - 5.0)..=(y + 5.0));
-                    lanes.rect_filled(ramp(axis.x(r0), a), 2.0, color.gamma_multiply(0.45));
-                    lanes.rect_filled(ramp(b, axis.x(r1)), 2.0, color.gamma_multiply(0.45));
+                from = b;
+            }
+        }
+        for (placed, y) in &drawn {
+            let item = &placed.item;
+            let on = axis_on(item.id.branch(), &axis);
+            let (a, b) = timeline::item_px(&on, item);
+            if b < rect.left() || a > rect.right() {
+                continue;
+            }
+            let bar = placed.kind == LaneKind::Branches;
+            let base = if item.error.is_some() { pal.bad } else { self.item_colour(placed.kind, item.id) };
+            let color = if item.hidden { egui::Color32::from_gray(70) } else { base };
+            let body = egui::Rect::from_x_y_ranges(a..=b, *y);
+            if let Some((r0, r1)) = item.ramps {
+                for (from, to) in [(on.x(r0), a), (b, on.x(r1))] {
+                    painter.rect_filled(egui::Rect::from_x_y_ranges(from.min(to)..=to.max(from), y.min + 2.5..=y.max - 2.5), 2.0, color.gamma_multiply(0.45));
                 }
-                lanes.rect_filled(body, 3.0, color);
+            }
+            // A branch is a road that things lie on: dim, with its outline.
+            painter.rect_filled(body, 3.0, if bar { color.gamma_multiply(0.28) } else { color });
+            if bar || item.hidden {
+                painter.rect_stroke(body, 3.0, egui::Stroke::new(1.0_f32, base.gamma_multiply(if item.hidden { 0.6 } else { 1.0 })), egui::StrokeKind::Inside);
+            }
+            // (In the middle where it fits, else from its beginning.)
+            let seen = body.intersect(rect).shrink2(egui::vec2(3.0, 0.0));
+            if seen.width() > 38.0 && !item.label.is_empty() && y.span() >= 9.0 {
+                let ink = if item.hidden { egui::Color32::from_gray(150) } else if bar { pal.text } else { egui::Color32::BLACK };
+                let words = painter.layout_no_wrap(item.label.clone(), small.clone(), ink);
+                let x = if bar { seen.left() } else { (seen.center().x - words.size().x / 2.0).max(seen.left()) };
+                painter.with_clip_rect(seen).galley(egui::pos2(x, y.center() - words.size().y / 2.0), words, ink);
+            }
+            let here = hovered.map(|h| h.0) == Some(item.id);
+            if self.doc.is_selected(item.id) {
+                painter.rect_stroke(body, 3.0, egui::Stroke::new(if self.doc.effect() == Some(item.id) { 2.0_f32 } else { 1.5 }, egui::Color32::WHITE), egui::StrokeKind::Middle);
+            } else if here || hovered_in_3d == Some(item.id) {
+                painter.rect_stroke(body, 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(220)), egui::StrokeKind::Middle);
+            }
+            if here {
+                let mut text = item.tooltip.clone();
                 if item.hidden {
-                    lanes.rect_stroke(body, 3.0, egui::Stroke::new(1.0_f32, base.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                    text.push_str("\nhidden: kept here, left off the track (H shows it)");
                 }
-                if b - a > 44.0 && !item.label.is_empty() {
-                    let text = if item.hidden { egui::Color32::from_gray(150) } else { egui::Color32::BLACK };
-                    lanes.text(body.center(), egui::Align2::CENTER_CENTER, &item.label, egui::FontId::proportional(11.0), text);
+                if let Some(error) = &item.error {
+                    text.push_str(&format!("\n⚠ {error}"));
                 }
-                if self.doc.is_selected(item.id) {
-                    let width = if self.doc.effect() == Some(item.id) { 2.0_f32 } else { 1.5 };
-                    lanes.rect_stroke(body.expand(1.0), 3.0, egui::Stroke::new(width, egui::Color32::WHITE), egui::StrokeKind::Outside);
-                } else if hovered.map(|h| h.0) == Some(item.id) || hovered_in_3d == Some(item.id) {
-                    lanes.rect_stroke(body.expand(1.0), 3.0, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(220)), egui::StrokeKind::Outside);
-                }
-                if hovered.map(|h| h.0) == Some(item.id) {
-                    let mut text = item.tooltip.clone();
-                    if item.hidden {
-                        text.push_str("\nhidden: kept here, left off the track (H shows it)");
-                    }
-                    if let Some(error) = &item.error {
-                        text.push_str(&format!("\n⚠ {error}"));
-                    }
-                    tip = Some(text);
-                }
+                tip = Some(text);
             }
         }
-        // A route B view: where route B is along the lap's ruler.
-        if let Some((_, fork, length)) = active {
-            let orange = egui::Color32::from_rgb(255, 150, 60);
-            let (x0, x1) = (axis.x(fork), axis.x(fork + length));
-            lanes.rect_filled(egui::Rect::from_x_y_ranges(x0..=x1, (rect.top() + TOP - 4.0)..=(rect.top() + TOP)), 0.0, orange);
-            for (x, label, align) in [(x0, "fork", egui::Align2::LEFT_TOP), (x1, "merge", egui::Align2::RIGHT_TOP)] {
-                lanes.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], egui::Stroke::new(1.5_f32, orange));
-                let at = egui::pos2(if label == "fork" { x + 3.0 } else { x - 3.0 }, rect.top() + TOP + 2.0);
-                lanes.text(at, align, label, egui::FontId::proportional(10.0), orange);
-            }
-        }
-        // Checkpoint nodes (ticks) and control points (diamonds).
-        let band_mid = rect.top() + TOP + POINTS / 2.0;
-        for &d in &markers.nodes {
-            let x = axis.x(d);
-            lanes.line_segment([egui::pos2(x, map.top - 5.0), egui::pos2(x, map.top - 1.0)], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(110)));
-        }
-        let hovered_point = response.hover_pos().and_then(point_at);
-        let spacing = markers.points.windows(2).map(|w| axis.x(w[1]) - axis.x(w[0])).fold(f32::INFINITY, f32::min);
-        for (i, &d) in markers.points.iter().enumerate() {
-            let x = axis.x(d);
-            let selected = self.doc.selection() == Some(i);
-            let r = if selected { 6.5 } else { 5.0 };
-            let fill = match (selected, i) {
-                (true, _) => egui::Color32::from_rgb(255, 210, 60),
-                (false, 0) => egui::Color32::from_rgb(90, 230, 120),
-                _ => egui::Color32::from_gray(230),
-            };
-            let diamond = vec![egui::pos2(x, band_mid - r), egui::pos2(x + r, band_mid), egui::pos2(x, band_mid + r), egui::pos2(x - r, band_mid)];
-            let stroke = if hovered_point == Some(i) { egui::Stroke::new(1.5_f32, egui::Color32::WHITE) } else { egui::Stroke::NONE };
-            lanes.add(egui::Shape::convex_polygon(diamond, fill, stroke));
-            if spacing > 30.0 || selected || hovered_point == Some(i) {
-                lanes.text(egui::pos2(x + r + 2.0, band_mid), egui::Align2::LEFT_CENTER, format!("{i}"), egui::FontId::proportional(10.0), egui::Color32::from_gray(190));
-            }
-        }
-        // Branch nodes: smaller, in the branch's orange, under the lap's.
-        let picked_route = self.doc.route_point();
-        let hovered_route = response.hover_pos().filter(|&pos| point_at(pos).is_none()).and_then(route_point_at);
-        for &(k, i, d) in &route_marks {
-            let (x, y) = (axis.x(d), band_mid + 3.0);
-            let selected = picked_route == Some((k, i));
-            let r = if selected { 5.5 } else { 4.0 };
-            let fill = if selected { egui::Color32::from_rgb(255, 210, 60) } else { egui::Color32::from_rgb(255, 150, 60) };
-            let diamond = vec![egui::pos2(x, y - r), egui::pos2(x + r, y), egui::pos2(x, y + r), egui::pos2(x - r, y)];
-            let stroke = if hovered_route == Some((k, i)) { egui::Stroke::new(1.5_f32, egui::Color32::WHITE) } else { egui::Stroke::NONE };
-            lanes.add(egui::Shape::convex_polygon(diamond, fill, stroke));
-        }
-        if let Some((k, i)) = hovered_route {
-            tip = Some(format!("branch {k} · route B node {} — click selects it (drag it in 3D; e adds a node after it)", i + 1));
-        } else if let Some(i) = hovered_point
-            && let (Some(&d), Some(p)) = (markers.points.get(i), self.doc.layout.points.get(i))
-        {
-            tip = Some(format!(
-                "point {i}{} · lap {d:.0} · bank {:.0}° — click selects, double-click frames in 3D, right-click for options",
-                if i == 0 { " (start line)" } else { "" },
-                p.bank
-            ));
-        } else if let Some(pos) = response.hover_pos().filter(|p| band.contains(&p.y) && p.x >= axis.x0)
-            && let Some((k, &d)) = markers.nodes.iter().enumerate().min_by(|a, b| (axis.x(*a.1) - pos.x).abs().total_cmp(&(axis.x(*b.1) - pos.x).abs()))
-            && (axis.x(d) - pos.x).abs() <= 3.0
-        {
-            tip = Some(format!("checkpoint node {k} of {} · lap {d:.0}", markers.nodes.len()));
-        }
-        // The marked stretch.
+        // The marked stretch and the cursor: the lap's, and those on a branch's road.
+        let blue = |alpha: u8| egui::Color32::from_rgba_unmultiplied(80, 200, 255, alpha);
+        let orange = egui::Color32::from_rgb(255, 160, 40);
         if let Some((from, to)) = self.timeline.range {
-            let r = egui::Rect::from_x_y_ranges(axis.x(from)..=axis.x(to), rect.top()..=rect.bottom());
-            lanes.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(80, 200, 255, 22));
-            lanes.rect_filled(egui::Rect::from_x_y_ranges(r.x_range(), rect.top()..=(rect.top() + TOP)), 0.0, egui::Color32::from_rgba_unmultiplied(80, 200, 255, 90));
+            let along = axis.x(from)..=axis.x(to);
+            painter.rect_filled(egui::Rect::from_x_y_ranges(along.clone(), tall), 0.0, blue(30));
+            painter.rect_filled(egui::Rect::from_x_y_ranges(along, rect.top()..=ruler), 0.0, blue(90));
         }
-        // Cursor, pointer readout and the box being dragged.
+        if let Some(k) = self.timeline.route
+            && let Some((_, y)) = drawn.iter().find(|(p, _)| p.item.id == EffectRef::Branch(k))
+        {
+            let on = axis_on(Some(k), &axis);
+            if let Some((from, to)) = self.timeline.route_range {
+                painter.rect_filled(egui::Rect::from_x_y_ranges(on.x(from)..=on.x(to), *y), 0.0, blue(110));
+            }
+            if let Some(cursor) = self.timeline.route_cursor {
+                line(on.x(cursor), *y, 2.0, orange);
+            }
+        }
+        for at in self.goal_marks() {
+            line(axis.x(at), tall, 2.0, egui::Color32::WHITE);
+            painter.text(egui::pos2(axis.x(at) + 4.0, rect.top() + 1.0), egui::Align2::LEFT_TOP, "GOAL", small.clone(), egui::Color32::WHITE);
+        }
         if let Some(cursor) = self.timeline.cursor {
+            // (Dim while the one in use is on a branch.)
+            let orange = if self.timeline.route.is_some() { orange.gamma_multiply(0.35) } else { orange };
             let x = axis.x(cursor);
-            let orange = egui::Color32::from_rgb(255, 160, 40);
-            lanes.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], egui::Stroke::new(1.5_f32, orange));
-            lanes.add(egui::Shape::convex_polygon(
-                vec![egui::pos2(x - 5.0, rect.top()), egui::pos2(x + 5.0, rect.top()), egui::pos2(x, rect.top() + 7.0)],
-                orange,
-                egui::Stroke::NONE,
-            ));
+            line(x, tall, 1.5, orange);
+            painter.add(egui::Shape::convex_polygon(vec![egui::pos2(x - 5.0, rect.top()), egui::pos2(x + 5.0, rect.top()), egui::pos2(x, rect.top() + 7.0)], orange, egui::Stroke::NONE));
         }
-        if let Some(pos) = response.hover_pos().filter(|p| p.x >= axis.x0) {
-            painter.text(
-                egui::pos2(rect.left() + 4.0, rect.top() + 2.0),
-                egui::Align2::LEFT_TOP,
-                format!("{:.0}", snapped(axis.distance(pos.x))),
-                egui::FontId::monospace(11.0),
-                egui::Color32::from_gray(200),
-            );
+        // Where the pointer is.
+        if let Some(pos) = response.hover_pos().filter(|_| hovered.is_none()) {
+            let x = axis.x(snapped(&axis, axis.distance(pos.x)));
+            line(x, tall, 1.0, pal.muted);
+            let words = painter.layout_no_wrap(format!("{:.0}", snapped(&axis, axis.distance(pos.x))), small.clone(), pal.text);
+            let at = egui::Rect::from_min_size(egui::pos2((x + 4.0).min(rect.right() - words.size().x - 4.0), rect.top()), words.size());
+            painter.rect_filled(at.expand2(egui::vec2(2.0, 0.0)), 2.0, pal.widget);
+            painter.galley(at.min, words, pal.text);
         }
         if let Some(TimelineDrag::Marquee { from, to, .. }) = &self.timeline.drag {
             let r = egui::Rect::from_two_pos(*from, *to);
-            lanes.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(120, 170, 255, 30));
-            lanes.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 170, 255)), egui::StrokeKind::Inside);
+            painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(120, 170, 255, 30));
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 170, 255)), egui::StrokeKind::Inside);
         }
-        match &self.timeline.drag {
-            Some(TimelineDrag::Item { .. }) => ctx.set_cursor_icon(egui::CursorIcon::Grabbing),
-            Some(TimelineDrag::Ruler { .. }) => ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical),
-            Some(TimelineDrag::Pan { .. }) => ctx.set_cursor_icon(egui::CursorIcon::AllScroll),
-            _ => {
-                if let Some((_, grip)) = hovered {
-                    ctx.set_cursor_icon(if grip == timeline::Grip::Body { egui::CursorIcon::Grab } else { egui::CursorIcon::ResizeHorizontal });
-                } else if hovered_point.is_some() {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                } else if response.hover_pos().is_some_and(|p| p.y < map.top && p.x >= axis.x0) {
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                }
-            }
+        match (&self.timeline.drag, hovered) {
+            (Some(TimelineDrag::Item { grip: Grip::Body, .. }), _) => ctx.set_cursor_icon(egui::CursorIcon::Grabbing),
+            (Some(TimelineDrag::Pan { .. }), _) => ctx.set_cursor_icon(egui::CursorIcon::AllScroll),
+            (Some(TimelineDrag::Item { .. }), _) => ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+            (None, Some((_, grip))) => ctx.set_cursor_icon(if grip == Grip::Body { egui::CursorIcon::PointingHand } else { egui::CursorIcon::ResizeHorizontal }),
+            _ => {}
         }
         if let Some(tip) = tip {
             response.on_hover_text(tip);
+        }
+        if self.timeline.view.is_some() {
+            let at = egui::Rect::from_min_size(egui::pos2(rect.right() - 40.0, rect.top()), egui::vec2(40.0, RULER));
+            if ui.put(at, egui::Button::new(egui::RichText::new("Fit").font(small)).small().wrap_mode(egui::TextWrapMode::Extend)).on_hover_text("Show the whole lap").clicked() {
+                self.timeline.view = None;
+            }
         }
     }
 
@@ -996,12 +785,12 @@ impl TrackTab {
                 egui::Color32::from_rgb(r, g, b)
             }
             (LaneKind::Shape, EffectRef::RouteSection(k, i)) => match self.doc.layout.branches.get(k).and_then(|b| b.sections.get(i)).map(|s| s.shape) {
-                Some(Shape::Cylinder { .. }) => egui::Color32::from_rgb(255, 170, 90),
+                Some(Shape::Cylinder { .. } | Shape::HalfPipe { outside: true, .. }) => egui::Color32::from_rgb(255, 170, 90),
                 Some(Shape::Tunnel { .. }) => egui::Color32::from_rgb(170, 140, 255),
                 _ => egui::Color32::from_rgb(90, 170, 255),
             },
             (LaneKind::Shape, EffectRef::Section(k)) => match self.doc.layout.sections.get(k).map(|s| s.shape) {
-                Some(Shape::Cylinder { .. }) => egui::Color32::from_rgb(255, 170, 90),
+                Some(Shape::Cylinder { .. } | Shape::HalfPipe { outside: true, .. }) => egui::Color32::from_rgb(255, 170, 90),
                 Some(Shape::Tunnel { .. }) => egui::Color32::from_rgb(170, 140, 255),
                 _ => egui::Color32::from_rgb(90, 170, 255),
             },
@@ -1019,32 +808,13 @@ impl TrackTab {
         }
     }
 
-    /// The right-click menu: an item's actions, or add/paste on an empty lane.
+    /// The right-click menu, of the strip and of the 3D view.
     pub(super) fn timeline_menu(&mut self, ui: &mut egui::Ui, lap: f32) {
         let Some(target) = self.timeline.menu else { return };
         let mut result: Option<Result<(), String>> = None;
         // Menus are as wide as their longest entry: no squeezed, wrapped labels.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         match target {
-            MenuTarget::Empty { kind, at } => {
-                menu_title(ui, format!("Lane · at {at:.0}"));
-                if ui.button(format!("Add {} here", lane_default_name(kind, self.timeline.surface))).on_hover_text("Double-click the lane does this too").clicked() {
-                    result = Some(self.add_default(kind, at));
-                }
-                if kind == LaneKind::Surface {
-                    ui.horizontal(|ui| {
-                        ui.weak("adds:");
-                        for (layer, name) in crate::layout_doc::SURFACE_KINDS {
-                            ui.selectable_value(&mut self.timeline.surface, layer, name);
-                        }
-                    });
-                }
-                if ui.add_enabled(self.doc.has_clipboard(), egui::Button::new("Paste here")).on_hover_text("Ctrl+V pastes at the cursor").clicked() {
-                    // (Only the timeline opens this menu: `at` is in its view.)
-                    self.doc.paste_at(at);
-                    result = Some(Ok(()));
-                }
-            }
             MenuTarget::Point(i) => self.point_menu(ui, i, &mut result),
             MenuTarget::Plain(road, span, along) => self.plain_road_menu(ui, road, span, along, &mut result),
             MenuTarget::RoadPoint(r, i) => self.road_point_menu(ui, r, i, &mut result),
@@ -1068,6 +838,7 @@ impl TrackTab {
                     let span = self.preview.markers.points.iter().rposition(|&p| p <= at).unwrap_or(0).min(n.saturating_sub(1));
                     result = Some(self.cut_road(gx_track::roads::RoadId::Lap, span));
                 }
+                self.goal_menu(ui, at, None, &mut result);
                 self.look_menu(ui, gx_track::roads::RoadId::Lap, at, &mut result);
                 ui.menu_button("Add here", |ui| {
                     for make in Make::all() {
@@ -1137,16 +908,30 @@ impl TrackTab {
                     self.doc.select_effect(Some(EffectRef::Branch(k)));
                     result = Some(Ok(()));
                 }
+                if ui.button("Hide this branch").on_hover_text("It is kept here but left off the track (H shows it again)").clicked() {
+                    self.doc.set_hidden(&[EffectRef::Branch(k)], true);
+                    result = Some(Ok(()));
+                }
+                if ui.button("Delete this branch").clicked() {
+                    self.doc.remove_items(&[EffectRef::Branch(k)]);
+                    result = Some(Ok(()));
+                }
             }
             MenuTarget::Item(id) => {
                 let n = self.doc.selected().len();
                 let name = crate::items::clip(&self.doc.layout, id).map_or("Item".to_string(), |clip| format!("{} · {:.0} – {:.0}", clip.kind_name(), clip.span().0, clip.span().1));
                 menu_title(ui, if n > 1 { format!("{name} (+{} more)", n - 1) } else { name });
                 let hidden = crate::items::clip(&self.doc.layout, id).is_some_and(|c| c.hidden());
-                if ui.button(if hidden { "Show  (H)" } else { "Hide  (H)" }).on_hover_text("Hidden items stay in the timeline but are left off the track and out of the build").clicked() {
+                if ui.button(if hidden { "Show  (H)" } else { "Hide  (H)" }).on_hover_text("Hidden items stay on the strip but are left off the track and out of the build").clicked() {
                     let ids = self.doc.selected().to_vec();
                     self.doc.set_hidden(&ids, !hidden);
                     result = Some(Ok(()));
+                }
+                if let EffectRef::Branch(k) = id
+                    && let Some(ground) = self.doc.layout.branches.get(k).map(|b| b.ground)
+                    && ui.button(if ground { "Not solid ground" } else { "Lay as solid ground" }).on_hover_text(super::field_help("ground")).clicked()
+                {
+                    result = Some(self.doc.set_branch_ground(k, !ground));
                 }
                 if ui.button("Duplicate  (Ctrl+D)").clicked() {
                     self.doc.duplicate_selected();
@@ -1206,7 +991,7 @@ impl TrackTab {
         // Every right-click menu leads into Texture mode (left again by an F key).
         if self.mode != super::commands::Mode::Texture {
             ui.separator();
-            if ui.button("Texture mode  (F4)").on_hover_text("Designs: how roads are drawn — their meshes, textures and where each is used. F1 to F5 leave it").clicked() {
+            if ui.button("Texture mode  (F4)").on_hover_text("What the road looks like: course looks, textures and colours, stretch by stretch. F1 to F5 leave it").clicked() {
                 self.set_mode(super::commands::Mode::Texture);
                 result = Some(Ok(()));
             }
@@ -1222,33 +1007,24 @@ impl TrackTab {
     fn range_menu(&mut self, ui: &mut egui::Ui, from: f32, to: f32, lap: f32, result: &mut Option<Result<(), String>>) {
         menu_title(ui, format!("Stretch · {from:.0} – {to:.0} ({:.0} long)", to - from));
         ui.menu_button("Make this stretch", |ui| {
-            // A stretch of a route B makes pads on that route.
-            let route = self.timeline.active;
-            for make in Make::all().into_iter().filter(|m| route.is_none() || matches!(m, Make::Surface(_) | Make::Recover | Make::Boost | Make::Rails(_) | Make::Profile(_) | Make::Tube(_))) {
+            for make in Make::all() {
                 if ui.button(make.label()).clicked() {
-                    *result = Some(match route {
-                        // Along route B from its fork, inside its band.
-                        Some((k, fork, length)) if from >= fork && to <= fork + length => {
-                            self.doc.add_route_clip(k, make.clip(from - fork, to - fork, self.doc.layout.width)).map(|_| ())
-                        }
-                        Some(_) => Err("that stretch runs off route B: mark it inside the lit band".into()),
-                        None => self.doc.add_clip(make.clip(from, to, self.doc.layout.width)).map(|_| ()),
-                    });
+                    *result = Some(self.doc.add_clip(make.clip(from, to, self.doc.layout.width)).map(|_| ()));
                 }
             }
         })
         .response
         .on_hover_text("Surfaces cover the whole road width; tubes add their ramps outside the stretch");
-        if route_is_none(&self.timeline.active) && ui.button("Open a gap over it").on_hover_text("No road over this stretch: machines must jump it").clicked() {
+        if ui.button("Open a gap over it").on_hover_text("No road over this stretch: machines must jump it").clicked() {
             *result = Some(self.open_gap(from, to));
         }
         if ui.button("Select items in it").clicked() {
             let full_lap = self.samples().and_then(|t| t.1.last().map(|s| s.distance)).unwrap_or(lap);
-            let ids = timeline::items_in(&self.view_model(full_lap), 0..=usize::MAX, (from, to));
+            let ids = timeline::items_in(&timeline::lap_view(&timeline::build(&self.doc.layout, full_lap)), 0..=usize::MAX, (from, to));
             self.doc.select_effects(ids);
             *result = Some(Ok(()));
         }
-        if ui.button("Zoom timeline to it").clicked() {
+        if ui.button("Zoom the strip to it").clicked() {
             self.timeline.view = Some(timeline::frame((from, to), lap));
             *result = Some(Ok(()));
         }
@@ -1280,15 +1056,15 @@ impl TrackTab {
             self.doc.select_effects(ids);
             *result = Some(Ok(()));
         }
-        if ui.button("Zoom timeline to it").clicked() {
-            let fork = self.doc.layout.branches.get(k).map_or(0.0, |b| b.from);
-            self.show_route(Some(k));
-            self.timeline.route_state.0 = Some(timeline::frame((fork + from, fork + to), lap));
-            self.timeline.frame_route = false;
+        if ui.button("Zoom the strip to it").clicked() {
+            if let Some(scale) = RoadScale::of(&self.doc.layout, k, self.route_length(k)) {
+                let on = |d: f32| scale.on_lap(scale.fork + d);
+                self.timeline.view = Some(timeline::frame((on(from), on(to)), lap));
+            }
             *result = Some(Ok(()));
         }
         if ui.button("Clear the stretch").clicked() {
-            self.timeline.route_state.2 = None;
+            self.timeline.route_range = None;
             *result = Some(Ok(()));
         }
     }
@@ -1322,6 +1098,7 @@ impl TrackTab {
         if self.end_of(gx_track::roads::RoadId::Lap, i).is_none() && ui.button("Split here").on_hover_text("Split the lap road at this point: nothing is removed, both sides keep the point and the ends touch").clicked() {
             *result = Some(self.cut_at(gx_track::roads::RoadId::Lap, i));
         }
+        self.goal_menu(ui, d.unwrap_or(0.0), Some(i), result);
         if ui.button("Frame in 3D  (double-click)").clicked() {
             self.frame_point_in_3d(i);
             *result = Some(Ok(()));
@@ -1409,7 +1186,7 @@ impl TrackTab {
     }
 
     /// Point the 3D camera at control point `i`.
-    fn frame_point_in_3d(&mut self, i: usize) {
+    pub(super) fn frame_point_in_3d(&mut self, i: usize) {
         if let Some(p) = self.doc.layout.points.get(i) {
             let r = 150.0;
             self.camera = crate::camera::Camera::framing([p.x - r, p.y - r, p.z - r], [p.x + r, p.y + r, p.z + r]);
@@ -1422,19 +1199,14 @@ impl TrackTab {
     fn kind_options(&mut self, ui: &mut egui::Ui, id: EffectRef, result: &mut Option<Result<(), String>>) {
         match id {
             EffectRef::Section(k) => {
-                let Some(section) = self.doc.layout.sections.get(k).copied() else { return };
+                let Some(section) = self.doc.layout.sections.get(k).cloned() else { return };
                 let radius = section.shape.radius().unwrap_or(60.0);
-                let options = [
-                    ("Pipe", Shape::Pipe { radius }),
-                    ("Cylinder", Shape::Cylinder { radius }),
-                    ("Tunnel", Shape::Tunnel { radius: gx_track::generate::TUNNEL_RADIUS, flat: gx_track::generate::TUNNEL_FLAT }),
-                ];
                 ui.menu_button("Shape", |ui| {
-                    for (name, shape) in options {
-                        let current = std::mem::discriminant(&section.shape) == std::mem::discriminant(&shape);
-                        if ui.selectable_label(current, name).clicked() && !current {
-                            let transition = if matches!(shape, Shape::Tunnel { .. }) { 0.0 } else { section.transition.max(150.0) };
-                            *result = Some(self.doc.set_section(k, ShapeSection { shape, transition, ..section }));
+                    for shape in Shape::choices(radius) {
+                        let current = section.shape.name() == shape.name();
+                        if ui.selectable_label(current, shape.name()).clicked() && !current {
+                            let transition = section.transition.max(150.0);
+                            *result = Some(self.doc.set_section(k, ShapeSection { transition, ..section.clone() }.reshaped(shape)));
                         }
                     }
                 });
@@ -1506,17 +1278,12 @@ impl TrackTab {
             EffectRef::RouteSection(..) => {
                 let Some(Clip::Section(section)) = crate::items::clip(&self.doc.layout, id) else { return };
                 let radius = section.shape.radius().unwrap_or(40.0);
-                let options = [
-                    ("Pipe", Shape::Pipe { radius }),
-                    ("Cylinder", Shape::Cylinder { radius }),
-                    ("Tunnel", Shape::Tunnel { radius: gx_track::generate::TUNNEL_RADIUS, flat: gx_track::generate::TUNNEL_FLAT }),
-                ];
                 ui.menu_button("Shape", |ui| {
-                    for (name, shape) in options {
-                        let current = std::mem::discriminant(&section.shape) == std::mem::discriminant(&shape);
-                        if ui.selectable_label(current, name).clicked() && !current {
-                            let transition = if matches!(shape, Shape::Tunnel { .. }) { 0.0 } else { section.transition.max(100.0) };
-                            *result = Some(self.doc.set_item(id, Clip::Section(ShapeSection { shape, transition, ..section })));
+                    for shape in Shape::choices(radius) {
+                        let current = section.shape.name() == shape.name();
+                        if ui.selectable_label(current, shape.name()).clicked() && !current {
+                            let transition = section.transition.max(100.0);
+                            *result = Some(self.doc.set_item(id, Clip::Section(ShapeSection { transition, ..section.clone() }.reshaped(shape))));
                         }
                     }
                 });
@@ -1547,16 +1314,27 @@ impl TrackTab {
 
     /// F: point the 3D camera at the road under the selection.
     pub(crate) fn frame_selection_in_3d(&mut self) {
-        let (Some((from, to)), Some(track)) = (crate::items::extent_on_lap(&self.doc.layout, self.doc.selected()), self.samples()) else { return };
+        let Some(track) = self.samples() else { return };
         let mut bounds: Option<([f32; 3], [f32; 3])> = None;
-        for sample in track.1.iter().filter(|s| s.distance >= from - 50.0 && s.distance <= to + 50.0) {
-            for side in [-1.0, 1.0] {
-                let r = sample.half_width * side;
-                let p = [0, 1, 2].map(|k| sample.centre[k] + sample.right[k] * r);
-                bounds = Some(match bounds {
-                    None => (p, p),
-                    Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))),
-                });
+        for &id in self.doc.selected() {
+            // What is on a branch's road is measured along that road.
+            let samples = match id.branch() {
+                None => &track.1,
+                Some(k) => match super::live_routes(&self.preview.routes, &self.doc.layout).find(|r| r.k == k) {
+                    Some(route) => &route.samples,
+                    None => continue,
+                },
+            };
+            let Some((from, to)) = crate::items::clip(&self.doc.layout, id).map(|c| c.span()) else { continue };
+            for sample in samples.iter().filter(|s| s.distance >= from - 50.0 && s.distance <= to + 50.0) {
+                for side in [-1.0, 1.0] {
+                    let r = sample.half_width * side;
+                    let p = [0, 1, 2].map(|k| sample.centre[k] + sample.right[k] * r);
+                    bounds = Some(match bounds {
+                        None => (p, p),
+                        Some((lo, hi)) => ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))),
+                    });
+                }
             }
         }
         if let Some((lo, hi)) = bounds {
@@ -1566,12 +1344,14 @@ impl TrackTab {
     }
 
     fn zoom_to_selection(&mut self, lap: f32) {
-        self.timeline.view = crate::items::extent_on_lap(&self.doc.layout, self.doc.selected()).map(|extent| timeline::frame(extent, lap));
+        let spans: Vec<(f32, f32)> = self.doc.selected().iter().filter_map(|&id| self.strip_span(id)).collect();
+        let extent = spans.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        self.timeline.view = extent.map(|extent| timeline::frame(extent, lap));
     }
 
-    /// Editing keys while the pointer is over the timeline (Delete, too) or
+    /// Editing keys while the pointer is over the strip (Delete, too) or
     /// the 3D view (not Delete: the view deletes points and effects itself).
-    fn timeline_keys(&mut self, ctx: &egui::Context, over_timeline: bool, lap: f32, axis: &timeline::Axis) {
+    fn timeline_keys(&mut self, ctx: &egui::Context, over_timeline: bool, lap: f32, axis: &Axis) {
         let over_view = ctx.pointer_hover_pos().zip(self.view_rect).is_some_and(|(p, r)| r.contains(p));
         if !(over_timeline || over_view) || ctx.wants_keyboard_input() {
             return;
@@ -1580,7 +1360,7 @@ impl TrackTab {
         let pressed = |key: egui::Key| {
             events.iter().any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key))
         };
-        let at = self.timeline.cursor;
+        let at = if self.timeline.route.is_some() { self.timeline.route_cursor } else { self.timeline.cursor };
         for event in &events {
             match event {
                 egui::Event::Copy => {
@@ -1623,6 +1403,7 @@ impl TrackTab {
         // Over the 3D view Ctrl+digits save camera bookmarks.
         if over_timeline && m.command && pressed(egui::Key::Num4) {
             self.timeline.snap = !self.timeline.snap;
+            self.status = format!("lap strip: snap {}", if self.timeline.snap { "on" } else { "off (Ctrl+4)" });
         }
         if !m.command && pressed(egui::Key::Z) {
             if self.doc.selected().is_empty() {
@@ -1632,10 +1413,10 @@ impl TrackTab {
             }
         }
         if !m.command && (pressed(egui::Key::Plus) || pressed(egui::Key::Equals)) {
-            self.timeline.view = Some(timeline::zoom_about(view, lap, centre, 1.0 / 1.5));
+            self.set_strip_view(timeline::zoom_about(view, lap, centre, 1.0 / 1.5), lap);
         }
         if !m.command && pressed(egui::Key::Minus) {
-            self.timeline.view = Some(timeline::zoom_about(view, lap, centre, 1.5));
+            self.set_strip_view(timeline::zoom_about(view, lap, centre, 1.5), lap);
         }
         if !m.command && pressed(egui::Key::F) {
             self.frame_selection_in_3d();

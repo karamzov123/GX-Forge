@@ -1092,6 +1092,11 @@ pub fn vertex_layout(attributes: u32) -> Option<VertexLayout> {
 /// retail-layout GCMF, with its layout. Errors on a model that is not in the
 /// direct-f32 form or whose display lists do not parse exactly.
 fn vertex_offsets(model: &[u8]) -> Result<Vec<(usize, VertexLayout)>> {
+    Ok(vertex_strips(model)?.into_iter().flat_map(|(strip, layout)| strip.step_by(layout.stride).map(move |at| (at, layout))).collect())
+}
+
+/// [`vertex_offsets`], as the bytes of each strip's vertices.
+fn vertex_strips(model: &[u8]) -> Result<Vec<(std::ops::Range<usize>, VertexLayout)>> {
     let flags = be_u32(model, 4, "gcmf.flags")?;
     let ranges = submesh_ranges(model)?;
     if flags != 0 && !ranges.is_empty() {
@@ -1117,8 +1122,7 @@ fn vertex_offsets(model: &[u8]) -> Result<Vec<(usize, VertexLayout)>> {
                             .and_then(|size| size.checked_add(at))
                             .filter(|&end| end <= list_end)
                             .ok_or_else(|| Error::Gcmf("strip runs past its display list".into()))?;
-                        out.try_reserve(count).map_err(|_| Error::Gcmf("vertex list allocation failed".into()))?;
-                        out.extend((at..end).step_by(layout.stride).map(|v| (v, layout)));
+                        out.push((at..end, layout));
                         at = end;
                     }
                     command => return Err(Error::Gcmf(format!("unsupported display list command {command:#x}"))),
@@ -1151,6 +1155,13 @@ struct DecodedVertexSpec {
     stride: usize,
     pos_off: usize,
     tex0_off: Option<usize>,
+    /// The first of its directions: the normal.
+    normal_off: Option<usize>,
+    /// Whether it has the two others too.
+    tangents: bool,
+    color0_off: Option<usize>,
+    /// Which of the three texture coordinates it has, one after another.
+    coordinates: [bool; 3],
     quantized: bool,
 }
 
@@ -1166,7 +1177,16 @@ fn decoded_vertex_spec(attributes: u32, quantized: bool) -> Option<DecodedVertex
     let (pos_bytes, dir_bytes, uv_bytes) = if quantized { (6, 6, 4) } else { (12, 12, 8) };
     let tex0_off = (attributes & ATTR_TEX0 != 0).then_some(prefix + pos_bytes + dir_bytes * directions + 4 * colors);
     let stride = prefix + pos_bytes + dir_bytes * directions + 4 * colors + uv_bytes * textures;
-    Some(DecodedVertexSpec { stride, pos_off: prefix, tex0_off, quantized })
+    Some(DecodedVertexSpec {
+        stride,
+        pos_off: prefix,
+        tex0_off,
+        normal_off: (directions > 0).then_some(prefix + pos_bytes),
+        tangents: directions == 3,
+        color0_off: (attributes & ATTR_COLOR0 != 0).then_some(prefix + pos_bytes + dir_bytes * directions),
+        coordinates: [ATTR_TEX0, ATTR_TEX1, ATTR_TEX2].map(|bit| attributes & bit != 0),
+        quantized,
+    })
 }
 
 fn read_vertex(model: &[u8], base: usize, spec: DecodedVertexSpec, list_end: usize) -> ([f32; 3], [f32; 2]) {
@@ -1204,9 +1224,190 @@ pub fn triangles(model: &[u8]) -> Result<Vec<(usize, [[f32; 3]; 3])>> {
         .collect())
 }
 
+/// How the game draws a submesh, from its header (`+0x00` flags, `+0x11`
+/// alpha, `+0x40` blend factors; decomp `avmaterial.c`, `avdisp.c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmeshLook {
+    /// Drawn after the solid ones, without hiding what is behind it.
+    pub translucent: bool,
+    /// Added to the picture as light (destination factor `ONE`).
+    pub added: bool,
+    /// The texture's alpha counts (source factor `SRCALPHA`).
+    pub by_alpha: bool,
+    /// Seen from both sides. Otherwise a triangle is seen from the side its
+    /// corners run anticlockwise on (as [`textured_triangles`] orders them).
+    pub two_sided: bool,
+    pub fogged: bool,
+    pub alpha: u8,
+}
+
+/// One texture of a submesh: its header lists up to three, combined in turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureLayer {
+    /// TPL index.
+    pub texture: u16,
+    pub flags: u32,
+    /// `+0x10`: how its colour (bits 0-3) and alpha (4-7) join the layers
+    /// before it; 0 multiplies, 3 leaves them as they are.
+    pub blend: u32,
+}
+
+impl TextureLayer {
+    /// Its colour multiplies what is there.
+    pub fn colours(&self) -> bool {
+        self.flags & 0x2003 == 0 && self.blend & 0xf == 0
+    }
+
+    /// Its alpha multiplies what is there.
+    pub fn masks(&self) -> bool {
+        self.flags & 0x2000 != 0 || (self.flags & 3 == 0 && self.blend >> 4 & 0xf == 0)
+    }
+}
+
+/// The [`TextureLayer`]s of each submesh.
+pub fn submesh_layers(model: &[u8]) -> Result<Vec<Vec<TextureLayer>>> {
+    let configs = usize::from(be_u16(model, 0x18, "gcmf.textures")?);
+    submesh_ranges(model)?
+        .into_iter()
+        .map(|range| {
+            (0..usize::from(model[range.start + 0x12]).min(3))
+                .map(|k| be_u16(model, range.start + 0x16 + 2 * k, "gcmf.submesh.config").map(usize::from))
+                .filter(|config| config.as_ref().map_or(true, |&c| c < configs))
+                .map(|config| {
+                    let at = HEADER_SIZE + 0x20 * config?;
+                    Ok(TextureLayer { texture: be_u16(model, at + 4, "gcmf.config.texture")?, flags: be_u32(model, at, "gcmf.config.flags")?, blend: be_u32(model, at + 0x10, "gcmf.config.blend")? })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The [`SubmeshLook`] of each submesh.
+pub fn submesh_looks(model: &[u8]) -> Result<Vec<SubmeshLook>> {
+    let solid = usize::from(be_u16(model, 0x1a, "gcmf.opaque")?);
+    submesh_ranges(model)?
+        .into_iter()
+        .enumerate()
+        .map(|(k, range)| {
+            let flags = be_u32(model, range.start, "gcmf.submesh.flags")?;
+            let blend = be_u32(model, range.start + 0x40, "gcmf.submesh.blend")?;
+            let source = if flags & 0x20 != 0 { blend & 0xf } else { 4 };
+            let dest = if flags & 0x40 != 0 { blend >> 4 & 0xf } else { 5 };
+            Ok(SubmeshLook {
+                translucent: k >= solid,
+                added: dest == 1,
+                by_alpha: source == 4,
+                two_sided: flags & 2 != 0,
+                fogged: flags & 4 == 0,
+                alpha: model[range.start + 0x11],
+            })
+        })
+        .collect()
+}
+
 /// Every triangle of a retail-layout GCMF (direct f32, quantized 16-bit `flags & 1`,
 /// or skinned `flags & 4`) with its submesh index and `(position, uv0)` per vertex.
+/// The second display list is seen from the other side, so its triangles are
+/// turned: all run anticlockwise on the side they are seen from.
 pub fn textured_triangles(model: &[u8]) -> Result<Vec<(usize, [([f32; 3], [f32; 2]); 3])>> {
+    triangles_of(model, read_vertex)
+}
+
+/// A vertex with all that the game draws it by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    /// Its two other directions, which a bump map goes by (0 where it has
+    /// none): how far the bumps' shadow moves across and down the texture.
+    pub tangents: [[f32; 3]; 2],
+    pub color: [u8; 4],
+    /// Texture coordinates 0 to 2 (0 where it has none).
+    pub uv: [[f32; 2]; 3],
+}
+
+fn read_drawn_vertex(model: &[u8], base: usize, spec: DecodedVertexSpec, list_end: usize) -> DrawnVertex {
+    let (position, _) = read_vertex(model, base, spec, list_end);
+    let number = |at: usize, k: usize| if spec.quantized { f32::from(i16_be(model, at + 2 * k)) * QUANT_SCALE } else { f32::from_be_bytes(model[at + 4 * k..at + 4 * k + 4].try_into().unwrap()) };
+    let normal = spec.normal_off.map_or([0.0, 1.0, 0.0], |at| [0, 1, 2].map(|k| number(base + at, k)));
+    let size = if spec.quantized { 6 } else { 12 };
+    let tangents = [1, 2].map(|n| spec.normal_off.filter(|_| spec.tangents).map_or([0.0; 3], |at| [0, 1, 2].map(|k| number(base + at + n * size, k))));
+    let color = spec.color0_off.map_or([255; 4], |at| model[base + at..base + at + 4].try_into().unwrap());
+    let size = if spec.quantized { 4 } else { 8 };
+    // (The coordinates are the last thing in a vertex.)
+    let mut at = base + spec.stride - size * spec.coordinates.iter().filter(|c| **c).count();
+    let uv = spec.coordinates.map(|has| {
+        if !has {
+            return [0.0; 2];
+        }
+        at += size;
+        [0, 1].map(|k| number(at - size, k))
+    });
+    DrawnVertex { position, normal, tangents, color, uv }
+}
+
+/// One texture of a material, by the game's rules (decomp `avmaterial.c`):
+/// layer `k` takes the vertices' coordinate `k`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawnLayer {
+    /// TPL index.
+    pub texture: u16,
+    /// Bit 0 a reflection (looked up by the view, not by coordinates), 1 a
+    /// bump map, 13 only its alpha counts, from the channel in 18-19; the
+    /// ways it repeats in 2-3 and 4-5 (0 clamped, 1 repeated, 2 mirrored).
+    pub flags: u32,
+    pub strength: u8,
+    /// How it joins what is before it: colour in bits 0-3, alpha in 4-7.
+    pub blend: u32,
+}
+
+/// How the game draws a submesh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnMaterial {
+    pub flags: u32,
+    pub color: [u8; 4],
+    pub alpha: u8,
+    /// Source (bits 0-3) and destination (4-7) factor, where `flags` say so.
+    pub blend: u32,
+    pub translucent: bool,
+    pub layers: Vec<DrawnLayer>,
+}
+
+/// Every submesh of a model with its material and its triangles (as
+/// [`textured_triangles`] orders them).
+pub fn drawn_submeshes(model: &[u8]) -> Result<Vec<(DrawnMaterial, Vec<[DrawnVertex; 3]>)>> {
+    let solid = usize::from(be_u16(model, 0x1a, "gcmf.opaque")?);
+    let configs = usize::from(be_u16(model, 0x18, "gcmf.textures")?);
+    let mut out = Vec::new();
+    for (k, range) in submesh_ranges(model)?.into_iter().enumerate() {
+        let layers = (0..usize::from(model[range.start + 0x12]).min(3)).map(|k| be_u16(model, range.start + 0x16 + 2 * k, "gcmf.submesh.config").map(usize::from));
+        let layers = layers.filter(|config| config.as_ref().map_or(true, |&c| c < configs)).map(|config| {
+            let at = HEADER_SIZE + 0x20 * config?;
+            Ok(DrawnLayer {
+                texture: be_u16(model, at + 4, "gcmf.config.texture")?,
+                flags: be_u32(model, at, "gcmf.config.flags")?,
+                strength: be_u32(model, at + 0xc, "gcmf.config.strength")?.to_be_bytes()[0],
+                blend: be_u32(model, at + 0x10, "gcmf.config.blend")?,
+            })
+        });
+        let material = DrawnMaterial {
+            flags: be_u32(model, range.start, "gcmf.submesh.flags")?,
+            color: be_u32(model, range.start + 4, "gcmf.submesh.color")?.to_be_bytes(),
+            alpha: model[range.start + 0x11],
+            blend: be_u32(model, range.start + 0x40, "gcmf.submesh.blend")?,
+            translucent: k >= solid,
+            layers: layers.collect::<Result<_>>()?,
+        };
+        out.push((material, Vec::new()));
+    }
+    for (k, triangle) in triangles_of(model, read_drawn_vertex)? {
+        out[k].1.push(triangle);
+    }
+    Ok(out)
+}
+
+/// Every triangle with its submesh, its vertices read by `read`.
+fn triangles_of<V: Copy>(model: &[u8], read: impl Fn(&[u8], usize, DecodedVertexSpec, usize) -> V) -> Result<Vec<(usize, [V; 3])>> {
     let flags = be_u32(model, 4, "gcmf.flags")?;
     let ranges = submesh_ranges(model)?;
     const SUPPORTED_FLAGS: u32 = 0x1 | 0x4;
@@ -1218,6 +1419,7 @@ pub fn textured_triangles(model: &[u8]) -> Result<Vec<(usize, [([f32; 3], [f32; 
         let attributes = be_u32(model, range.start + 0x1c, "gcmf.submesh.attributes")?;
         let mut list_start = range.start + SUBMESH_HEADER_SIZE;
         for field in [0x28, 0x2c] {
+            let first = out.len();
             let len = be_u32(model, range.start + field, "gcmf.submesh.dl")? as usize;
             let list_end = list_start + len;
             let mut at = list_start;
@@ -1237,7 +1439,7 @@ pub fn textured_triangles(model: &[u8]) -> Result<Vec<(usize, [([f32; 3], [f32; 
                             .and_then(|size| size.checked_add(at))
                             .filter(|&end| end <= list_end)
                             .ok_or_else(|| Error::Gcmf("strip runs past its display list".into()))?;
-                        let v = |i: usize| read_vertex(model, at + i * spec.stride, spec, list_end);
+                        let v = |i: usize| read(model, at + i * spec.stride, spec, list_end);
                         if is_strip {
                             out.try_reserve(count.saturating_sub(2)).map_err(|_| Error::Gcmf("triangle list allocation failed".into()))?;
                             for i in 2..count {
@@ -1256,6 +1458,9 @@ pub fn textured_triangles(model: &[u8]) -> Result<Vec<(usize, [([f32; 3], [f32; 
                     }
                     command => return Err(Error::Gcmf(format!("unsupported display list command {command:#x}"))),
                 }
+            }
+            if field == 0x2c {
+                out[first..].iter_mut().for_each(|(_, tri)| tri.swap(1, 2));
             }
             list_start = list_end;
         }
@@ -1295,29 +1500,49 @@ pub fn vertex_positions(model: &[u8]) -> Result<Vec<[f32; 3]>> {
 /// changed. A non-finite position, or a changed non-finite direction, is
 /// refused.
 pub fn map_vertices(model: &[u8], mut map: impl FnMut([f32; 3], &mut [[f32; 3]]) -> [f32; 3]) -> Result<Option<Vec<u8>>> {
+    map_strips(model, |strip| {
+        for v in strip {
+            v.position = map(v.position, &mut v.directions[..v.count]);
+        }
+    })
+}
+
+/// A vertex as [`map_strips`] hands it over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    /// The first `count` are there: normal, or normal/binormal/tangent.
+    pub directions: [[f32; 3]; 3],
+    pub count: usize,
+}
+
+/// [`map_vertices`], a whole strip at a time.
+pub fn map_strips(model: &[u8], mut map: impl FnMut(&mut [ModelVertex])) -> Result<Option<Vec<u8>>> {
     let offsets = vertex_offsets(model)?;
     let mut out = model.to_vec();
     let mut changed = false;
-    for &(at, layout) in &offsets {
-        let position = vec3_at(model, at);
-        let mut directions = [[0.0f32; 3]; 3];
-        for (k, direction) in directions.iter_mut().take(layout.directions).enumerate() {
-            *direction = vec3_at(model, at + 12 + 12 * k);
-        }
-        let before = directions;
-        let moved = map(position, &mut directions[..layout.directions]);
-        // Retail keeps non-finite normals and tangents in a few road models
-        // (st07, st10, st11); only a changed vector must be finite.
-        let bits = |v: &[f32; 3]| v.map(f32::to_bits);
-        let bad_direction = directions.iter().zip(&before).any(|(d, b)| bits(d) != bits(b) && d.iter().any(|v| !v.is_finite()));
-        if moved.iter().any(|v| !v.is_finite()) || bad_direction {
-            return Err(Error::Gcmf("mapped vertex is not finite".into()));
-        }
-        if bits(&moved) != bits(&position) || directions.iter().map(bits).ne(before.iter().map(bits)) {
-            changed = true;
-            put_vec3(&mut out, at, moved);
-            for (k, direction) in directions.iter().take(layout.directions).enumerate() {
-                put_vec3(&mut out, at + 12 + 12 * k, *direction);
+    for (strip, layout) in vertex_strips(model)? {
+        let before: Vec<ModelVertex> = strip
+            .clone()
+            .step_by(layout.stride)
+            .map(|at| ModelVertex { position: vec3_at(model, at), directions: std::array::from_fn(|k| if k < layout.directions { vec3_at(model, at + 12 + 12 * k) } else { [0.0; 3] }), count: layout.directions })
+            .collect();
+        let mut after = before.clone();
+        map(&mut after);
+        for ((at, was), now) in strip.step_by(layout.stride).zip(&before).zip(&after) {
+            // Retail keeps non-finite normals and tangents in a few road models
+            // (st07, st10, st11); only a changed vector must be finite.
+            let bits = |v: &[f32; 3]| v.map(f32::to_bits);
+            let directions = || now.directions.iter().zip(&was.directions).take(layout.directions);
+            if now.position.iter().any(|v| !v.is_finite()) || directions().any(|(d, b)| bits(d) != bits(b) && d.iter().any(|v| !v.is_finite())) {
+                return Err(Error::Gcmf("mapped vertex is not finite".into()));
+            }
+            if bits(&now.position) != bits(&was.position) || directions().any(|(d, b)| bits(d) != bits(b)) {
+                changed = true;
+                put_vec3(&mut out, at, now.position);
+                for (k, (direction, _)) in directions().enumerate() {
+                    put_vec3(&mut out, at + 12 + 12 * k, *direction);
+                }
             }
         }
     }
@@ -1338,6 +1563,160 @@ pub fn map_vertices(model: &[u8], mut map: impl FnMut([f32; 3], &mut [[f32; 3]])
         }
     }
     Ok(Some(out))
+}
+
+/// Cut road out of a retail-layout GCMF: `along` says how far along its road
+/// each vertex of a strip is (`None`: it is not on it), on a road `lap` round, and what
+/// lies in one of the `out` stretches goes. Triangles across a stretch's end
+/// are cut there, with all that their vertices carry. A strip that keeps all
+/// of its triangles keeps its bytes. `Ok(None)`: nothing is cut.
+pub fn cut_along(model: &[u8], mut along: impl FnMut(&[[f32; 3]]) -> Vec<Option<f64>>, out: &[(f64, f64)], lap: f64) -> Result<Option<Vec<u8>>> {
+    vertex_strips(model)?; // (what follows needs it whole)
+    let ranges = submesh_ranges(model)?;
+    let Some(first) = ranges.first() else { return Ok(None) };
+    let mut bytes = model[..first.start].to_vec();
+    let mut changed = false;
+    for range in ranges {
+        let attributes = be_u32(model, range.start + 0x1c, "gcmf.submesh.attributes")?;
+        let layout = vertex_layout(attributes).ok_or_else(|| Error::Gcmf(format!("attributes {attributes:#x} are not supported")))?;
+        // (Colours are bytes, everything else is a number.)
+        let colours = 4 * [ATTR_COLOR0, ATTR_COLOR1].iter().filter(|&&bit| attributes & bit != 0).count();
+        let colours = 12 + 12 * layout.directions..12 + 12 * layout.directions + colours;
+        let between = |a: &[u8], b: &[u8], f: f64| -> Vec<u8> {
+            let mut v = Vec::with_capacity(layout.stride);
+            let mut at = 0;
+            while at < layout.stride {
+                if colours.contains(&at) {
+                    v.push((f64::from(a[at]) + (f64::from(b[at]) - f64::from(a[at])) * f).round() as u8);
+                    at += 1;
+                } else {
+                    let (x, y) = (vec1_at(a, at), vec1_at(b, at));
+                    v.extend(((f64::from(x) + (f64::from(y) - f64::from(x)) * f) as f32).to_be_bytes());
+                    at += 4;
+                }
+            }
+            v
+        };
+        let header = bytes.len();
+        bytes.extend_from_slice(&model[range.start..range.start + SUBMESH_HEADER_SIZE]);
+        let mut list_start = range.start + SUBMESH_HEADER_SIZE;
+        for field in [0x28, 0x2c] {
+            let len = be_u32(model, range.start + field, "gcmf.submesh.dl")? as usize;
+            let list = &model[list_start..list_start + len];
+            list_start += len;
+            let mut next: Vec<u8> = Vec::with_capacity(len);
+            let (mut at, mut cut) = (0, false);
+            while at < list.len() {
+                if list[at] == 0 {
+                    at += 1;
+                    continue;
+                }
+                let count = usize::from(be_u16(list, at + 1, "gcmf.strip.count")?);
+                let vertices = &list[at + 3..at + 3 + count * layout.stride];
+                let whole = &list[at..at + 3 + count * layout.stride];
+                at += whole.len();
+                let vertex = |i: usize| &vertices[i * layout.stride..(i + 1) * layout.stride];
+                let places: Vec<Option<f64>> = along(&(0..count).map(|i| vec3_at(vertex(i), 0)).collect::<Vec<_>>());
+                if places.len() != count {
+                    return Err(Error::Gcmf("a place for each vertex is needed".into()));
+                }
+                // What is left of each triangle: `None`: all of it.
+                type Piece = Vec<Vec<u8>>;
+                let mut left: Vec<Option<Vec<Piece>>> = Vec::with_capacity(count.saturating_sub(2));
+                for i in 2..count {
+                    let of = if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] };
+                    let (Some(a), Some(b), Some(c)) = (places[of[0]], places[of[1]], places[of[2]]) else {
+                        left.push(None);
+                        continue;
+                    };
+                    let near = |s: f64| a + (s - a + lap / 2.0).rem_euclid(lap) - lap / 2.0;
+                    let s = [a, near(b), near(c)];
+                    let (low, high) = (s[0].min(s[1]).min(s[2]), s[0].max(s[1]).max(s[2]));
+                    let hit: Vec<(f64, f64)> = out.iter().flat_map(|&(x, y)| [-lap, 0.0, lap].map(|turn| (x + turn, y + turn))).filter(|&(x, y)| x < high - 0.01 && y > low + 0.01).collect();
+                    if hit.is_empty() {
+                        left.push(None);
+                        continue;
+                    }
+                    let mut pieces: Vec<Vec<(f64, Vec<u8>)>> = vec![(0..3).map(|k| (s[k], vertex(of[k]).to_vec())).collect()];
+                    for (x, y) in hit {
+                        let side = |piece: &Vec<(f64, Vec<u8>)>, edge: f64, below: bool| -> Vec<(f64, Vec<u8>)> {
+                            let inside = |s: f64| if below { s <= edge } else { s >= edge };
+                            let mut kept = Vec::new();
+                            for (k, p) in piece.iter().enumerate() {
+                                let q = &piece[(k + 1) % piece.len()];
+                                if inside(p.0) {
+                                    kept.push(p.clone());
+                                }
+                                if inside(p.0) != inside(q.0) {
+                                    kept.push((edge, between(&p.1, &q.1, (edge - p.0) / (q.0 - p.0))));
+                                }
+                            }
+                            kept
+                        };
+                        pieces = pieces.iter().flat_map(|piece| [side(piece, x, true), side(piece, y, false)]).filter(|p| p.len() >= 3).collect();
+                    }
+                    left.push(Some(pieces.into_iter().map(|p| p.into_iter().map(|v| v.1).collect()).collect()));
+                }
+                if left.iter().all(Option::is_none) {
+                    next.extend_from_slice(whole);
+                    continue;
+                }
+                cut = true;
+                let mut strip = |vertices: &[&[u8]]| {
+                    next.push(GX_DRAW_TRIANGLE_STRIP);
+                    next.extend((vertices.len() as u16).to_be_bytes());
+                    next.extend(vertices.iter().copied().flatten());
+                };
+                let mut i = 0;
+                while i < left.len() {
+                    match &left[i] {
+                        None => {
+                            let from = i;
+                            while i < left.len() && left[i].is_none() {
+                                i += 1;
+                            }
+                            // (Every second triangle of a strip is turned
+                            // round: one more vertex first keeps them so.)
+                            let odd = (from % 2 == 1).then(|| vertex(from));
+                            strip(&odd.into_iter().chain((from..i + 2).map(vertex)).collect::<Vec<_>>());
+                        }
+                        Some(pieces) => {
+                            for piece in pieces {
+                                // A polygon as a strip: round it from both ends.
+                                let n = piece.len();
+                                let order: Vec<&[u8]> = (0..n).map(|k| if k % 2 == 0 { (n - k / 2) % n } else { k.div_ceil(2) }).map(|k| piece[k].as_slice()).collect();
+                                strip(&order);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if !cut {
+                bytes.extend_from_slice(list);
+                continue;
+            }
+            changed = true;
+            let start = bytes.len();
+            if !next.is_empty() {
+                bytes.push(0);
+                bytes.extend(&next);
+                let size = (bytes.len() - start).next_multiple_of(32);
+                bytes.resize(start + size, 0);
+            }
+            let size = u32::try_from(bytes.len() - start).map_err(|_| Error::Gcmf("display list grows past 4 GiB".into()))?;
+            bytes[header + field..header + field + 4].copy_from_slice(&size.to_be_bytes());
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    vertex_offsets(&bytes)?;
+    Ok(Some(bytes))
+}
+
+fn vec1_at(bytes: &[u8], at: usize) -> f32 {
+    f32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 #[cfg(test)]
@@ -1372,6 +1751,38 @@ mod strip_tests {
             t.extend([0u8; 0x20]);
         }
         t
+    }
+
+    #[test]
+    fn a_stretch_is_cut_out_of_a_road_model_exactly() {
+        let source = two_material_source();
+        let material = SourceMaterial::from_model(&source, 0).unwrap();
+        // A road along z, 4 wide, with a cross-section every 10: its texture
+        // runs with it. And one far beside it.
+        let road = |x: f32| (0..11).flat_map(|k| [x, x + 4.0].map(|x| vec![x, 0.0, 10.0 * k as f32, 0.0, 1.0, 0.0, x / 4.0, k as f32])).collect::<Vec<_>>();
+        let model = material_model(&source, &[MaterialPart { material, strips: vec![road(0.0), road(500.0)], unlit: false }]).unwrap();
+        let along = |strip: &[[f32; 3]]| strip.iter().map(|p| (p[0] < 100.0).then_some(f64::from(p[2]))).collect::<Vec<_>>();
+        assert_eq!(cut_along(&model, along, &[], 1000.0).unwrap(), None);
+        assert_eq!(cut_along(&model, along, &[(200.0, 300.0)], 1000.0).unwrap(), None);
+        for out in [(33.0, 58.0), (30.0, 50.0), (-5.0, 12.0), (0.0, 1000.0)] {
+            let cut = cut_along(&model, along, &[out], 1000.0).unwrap().unwrap();
+            let triangles = triangles(&cut).unwrap().into_iter().map(|t| t.1).collect::<Vec<_>>();
+            let (mut near, mut far) = (0.0f64, 0.0f64);
+            for t in &triangles {
+                let area = f64::from((t[1][0] - t[0][0]) * (t[2][2] - t[0][2]) - (t[2][0] - t[0][0]) * (t[1][2] - t[0][2])) / 2.0;
+                if t[0][0] > 100.0 {
+                    far += area;
+                    continue;
+                }
+                near += area;
+                for p in t {
+                    assert!(f64::from(p[2]) <= out.0 + 1e-3 || f64::from(p[2]) >= out.1 - 1e-3, "{out:?}: {t:?}");
+                }
+            }
+            let left = 100.0 - (out.1.min(100.0) - out.0.max(0.0));
+            // (Signed: every triangle still faces the way it did.)
+            assert!((near.abs() - 4.0 * left).abs() < 0.01 && (far.abs() - 400.0).abs() < 0.01, "{out:?}: {near} {far}");
+        }
     }
 
     #[test]
@@ -1706,6 +2117,17 @@ mod tests {
                     tris.iter().all(|(_, tri)| tri.iter().all(|(p, _)| p.iter().all(|v| v.is_finite()))),
                     "{path}:{target} had non-finite positions"
                 );
+                // The whole vertices are the same ones, in the same order.
+                let whole = drawn_submeshes(&gma[*s..*e]).unwrap();
+                let whole = whole.iter().enumerate().flat_map(|(k, (_, tris))| tris.iter().map(move |t| (k, t.map(|v| (v.position, v.uv[0])))));
+                assert!(whole.eq(tris), "{path}:{target}");
+                // Broken models are refused, not a crash.
+                for end in (0..e - s).step_by(((e - s) / 200).max(1)) {
+                    let _ = drawn_submeshes(&gma[*s..s + end]);
+                    let mut bent = gma[*s..*e].to_vec();
+                    bent[end] ^= 0xff;
+                    let _ = drawn_submeshes(&bent);
+                }
             }
         }
     }

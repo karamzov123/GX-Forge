@@ -33,10 +33,13 @@ Course packs for apps that run the game from the player's disc
 
 ```bash
 gx course-pack export TRACK_FOLDER --iso game.iso --slot 9 --name "Neon Spiral" \
-    [--author NAME] [--about TEXT] --out neon-spiral.fzcourse
+    [--author NAME] [--about TEXT] [--any-size] --out neon-spiral.fzcourse
 gx course-pack info neon-spiral.fzcourse
 gx course-pack apply neon-spiral.fzcourse --iso game.iso --out files/
 ```
+
+A course larger than any of the game's own is refused: it may not fit in a
+GameCube's memory. `--any-size` writes it all the same, to race on a PC.
 
 **Never pipe `gx` into `head`**: the broken pipe kills it before it saves.
 
@@ -50,6 +53,12 @@ gx iso extract game.iso stage/st01.gma.lz st01.gma.lz
 gx coli info stage/COLI_COURSE01.lz
 # Extract every FST file to a deterministic loose-files tree (source is read-only)
 gx unpack game.iso extracted-files
+# Put a disc together again from that folder, changed as you like: files may be
+# longer or shorter, new ones are added, missing ones left out. What did not
+# change stays where it was; what no longer fits moves to free space (the disc
+# has about 24 MB of it), and the disc's file table is made anew. It writes a
+# new file and never touches game.iso
+gx repack game.iso extracted-files new.iso
 # Extract a proven GFZE01 course from a read-only ISO into a project folder
 # COLI is decompressed to coli.bin; original COLI.lz is preserved under assets/
 # GMA/TPL and optional line__.bin stay opaque
@@ -60,6 +69,13 @@ gx project import-iso game.iso project --slot 1
 # stage/st##.{gma,tpl}.lz assets of the same decompressed length are padded too.
 # No relocation.
 gx project patch-iso game.iso project patched.iso
+# A new track that is a complete in-game course (by number), to change in the
+# editor; built into its own slot untouched, it is the disc's own files
+gx course-start --iso game.iso 9 my-track
+# Give that track's road normal points, which anything can be added to; it
+# stays the course's own wherever nothing is changed. Prints what new road
+# goes without
+gx course-points my-track
 # Put an imported course into another existing slot (files must fit the
 # destination extents and not decompress larger), e.g. course 36 as slot 1
 gx project import-iso game.iso course36 --slot 36
@@ -94,8 +110,6 @@ gx project edit-track project --edit edits.json --allow-stale-records
 # retail course; warnings name folds (turns tighter than half the road).
 gx project refit project --out lens.json
 gx project apply-refit project lens.json
-# ISO rebuilding is deliberately rejected until a safe FST writer exists:
-gx repack project output.iso
 ```
 
 ## Runtime validation

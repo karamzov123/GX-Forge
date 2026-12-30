@@ -389,16 +389,27 @@ fn roundtrip_rewrites_project_without_changing_opaque_bytes() {
 }
 
 #[test]
-fn repack_fails_explicitly_until_disc_rebuild_is_safe() {
+fn repack_puts_an_unpacked_disc_together_again() {
+    use gx_formats::disc_writer::{DiscFile, FstWriterOptions, build_synthetic_iso};
     let dir = tempfile::tempdir().unwrap();
-    let out = gx(&[
-        "repack".as_ref(),
-        dir.path().join("project").as_os_str(),
-        dir.path().join("out.iso").as_os_str(),
-    ]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("repack is unsupported"));
-    assert!(!dir.path().join("out.iso").exists());
+    let at = |name: &str| dir.path().join(name);
+    let files = [("stage/a.bin", vec![1; 50]), ("b.bin", vec![2; 70])].map(|(path, bytes)| DiscFile { raw_path: path.into(), bytes });
+    std::fs::write(at("game.iso"), build_synthetic_iso(&files, FstWriterOptions::default()).unwrap()).unwrap();
+    let run = |args: &[&std::path::Path]| {
+        let out = gx(&args.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    assert!(run(&["unpack".as_ref(), &at("game.iso"), &at("files")]).0);
+    std::fs::write(at("files/b.bin"), [3; 9000]).unwrap();
+    std::fs::write(at("files/stage/c.bin"), [4; 10]).unwrap();
+    let repack = || run(&["repack".as_ref(), &at("game.iso"), &at("files"), &at("out.iso")]);
+    let (ok, said) = repack();
+    assert!(ok && said.contains("moved: b.bin") && said.contains("added: stage/c.bin") && said.contains("1 files as they were"), "{said}");
+    assert!(run(&["unpack".as_ref(), &at("out.iso"), &at("again")]).0);
+    assert_eq!(std::fs::read(at("again/b.bin")).unwrap(), [3; 9000]);
+    assert_eq!(std::fs::read(at("again/stage/c.bin")).unwrap(), [4; 10]);
+    let (ok, said) = repack();
+    assert!(!ok && said.contains("exists already"), "{said}");
 }
 
 #[test]
