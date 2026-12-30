@@ -166,7 +166,9 @@ mod tests {
             assert!(files.join(name).join("notes.txt").is_file(), "{name}");
             if !cfg!(target_os = "macos") {
                 let info = std::fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap();
-                assert!(info.starts_with("[Trash Info]\nPath=/") && info.contains("My%20track%20%C3%A4\nDeletionDate=20"), "{info}");
+                // Windows has no such trash, and its paths begin with a drive.
+                let start = if cfg!(windows) { "[Trash Info]\nPath=" } else { "[Trash Info]\nPath=/" };
+                assert!(info.starts_with(start) && info.contains("My%20track%20%C3%A4\nDeletionDate=20"), "{info}");
             }
         }
         let folder = track(dir.path());
