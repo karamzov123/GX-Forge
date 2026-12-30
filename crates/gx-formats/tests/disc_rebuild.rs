@@ -78,6 +78,10 @@ fn what_cannot_be_on_a_disc_is_refused_and_nothing_is_written() {
         assert!(!to.exists());
     };
     for (name, what) in [(".DS_Store", "hidden"), ("A.BIN", "capitals"), ("ü.bin", "plain letters")] {
+        // Where capitals make no other name (Windows), the two cannot both be there.
+        if folder.join(name).exists() {
+            continue;
+        }
         fs::write(folder.join(name), b"x").unwrap();
         refused(what);
         fs::remove_file(folder.join(name)).unwrap();
