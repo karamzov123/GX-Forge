@@ -28,6 +28,13 @@ pub const PC_GAME: Entry = entry(
     "The program \"F-Zero GX\" in the folder of a game made with FZGX-Native (USA version). Build & Test races your track in it",
     false,
 );
+pub const MODS: Entry = entry(
+    "mods_dir",
+    "GX_MODS",
+    "Mods folder",
+    "Where finished tracks go: File → Export as a mod, and Grand Prix mods. Empty: the mods folder of the FZGX-Native game above, whose menu has a page to switch them on and off. Build & Test does not use it",
+    true,
+);
 pub const DOLPHIN: Entry = entry("dolphin", "GX_DOLPHIN", "Dolphin", "The Dolphin emulator's program, for Build & Test with a GameCube disc image", false);
 pub const DOLPHIN_USER: Entry = entry(
     "dolphin_user",
@@ -111,7 +118,23 @@ pub fn find(ctx: &egui::Context, entry: &Entry) -> Option<(PathBuf, From)> {
     let chosen = settings::get::<String>(ctx, entry.pref).filter(|t| !t.trim().is_empty()).map(|t| (expand(&t), From::Chosen));
     chosen
         .or_else(|| std::env::var_os(entry.var).filter(|v| !v.is_empty()).map(|v| (PathBuf::from(v), From::Variable)))
-        .or_else(|| usual_place(entry.pref.name).map(|p| (p, From::Found)))
+        .or_else(|| {
+            let usual = if entry.pref.name == MODS.pref.name { usual_mods(find(ctx, &PC_GAME).map(|f| f.0).as_deref()) } else { usual_place(entry.pref.name) };
+            usual.map(|p| (p, From::Found))
+        })
+}
+
+/// The mods folder of the game `program`. A portable one (it has a file
+/// `portable.txt`) keeps its own beside it.
+fn usual_mods(program: Option<&Path>) -> Option<PathBuf> {
+    // (The game takes the second name too: Windows hides the ending of the first.)
+    let portable = |dir: &&Path| ["portable.txt", "portable.txt.txt"].iter().any(|name| dir.join(name).exists());
+    program.and_then(Path::parent).filter(portable).map(|dir| dir.join("user").join("mods")).or_else(gx_project::fzgx_pc_mods_dir)
+}
+
+/// Where finished mods go.
+pub fn mods_dir(ctx: &egui::Context) -> Option<PathBuf> {
+    find(ctx, &MODS).map(|(path, _)| path)
 }
 
 /// The paths Build & Test uses, found once when it starts.
@@ -215,7 +238,7 @@ pub fn show(ui: &mut egui::Ui, iso: &mut String, choosing: &mut Choosing) {
         match rx.try_recv() {
             Ok(Some(path)) if name == DISC => *iso = path.display().to_string(),
             Ok(Some(path)) => {
-                if let Some(entry) = [PC_GAME, DOLPHIN, DOLPHIN_USER, HELPER, HELPER_DOL, TRACE, PYTHON].into_iter().find(|e| e.pref.name == name) {
+                if let Some(entry) = [PC_GAME, MODS, DOLPHIN, DOLPHIN_USER, HELPER, HELPER_DOL, TRACE, PYTHON].into_iter().find(|e| e.pref.name == name) {
                     let _ = settings::set(ui.ctx(), entry.pref, path.display().to_string());
                 }
             }
@@ -250,6 +273,9 @@ pub fn show(ui: &mut egui::Ui, iso: &mut String, choosing: &mut Choosing) {
     });
     ui.weak("One of the two games is enough. An empty field is looked for by itself.");
     ui.add_space(8.0);
+    ui.strong("Finished tracks");
+    grid(ui, "paths_mods", &mut |ui| row(ui, &MODS, choosing));
+    ui.add_space(8.0);
     egui::CollapsingHeader::new("Race traces from Dolphin (for finding faults in a course)").show(ui, |ui| {
         ui.weak("Not needed for racing. With the first three set, a test in Dolphin also writes where every machine drove.");
         grid(ui, "paths_trace", &mut |ui| {
@@ -278,6 +304,18 @@ mod tests {
         assert_eq!(find(&ctx, &TRACE), Some((home().unwrap().join("trace.py"), From::Chosen)));
         settings::set(&ctx, TRACE.pref, "  ".to_string()).unwrap();
         assert_eq!(find(&ctx, &TRACE), None, "an emptied field is as if never set");
+    }
+
+    #[test]
+    fn mods_go_to_the_chosen_games_folder() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        settings::set(&ctx, PC_GAME.pref, dir.path().join("F-Zero GX").display().to_string()).unwrap();
+        assert_eq!(mods_dir(&ctx), gx_project::fzgx_pc_mods_dir());
+        std::fs::write(dir.path().join("portable.txt"), "").unwrap();
+        assert_eq!(mods_dir(&ctx), Some(dir.path().join("user").join("mods")), "a portable game has its own");
+        settings::set(&ctx, MODS.pref, "/my/mods".to_string()).unwrap();
+        assert_eq!(mods_dir(&ctx), Some(PathBuf::from("/my/mods")));
     }
 
     #[test]

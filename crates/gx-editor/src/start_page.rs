@@ -1360,8 +1360,8 @@ impl StartPageState {
         ui.label(egui::RichText::new("INSTALLED FZGX-NATIVE MODS").strong().color(pal.accent));
         ui.add_space(6.0);
         card_box(ui, m.content_w, 0.0, pal, pal.border, |ui| {
-            let Some(mods_dir) = gx_project::fzgx_pc_mods_dir() else {
-                ui.weak("FZGX-Native's mods folder was not found.");
+            let Some(mods_dir) = crate::paths::mods_dir(ui.ctx()) else {
+                ui.weak("Choose a mods folder in File → Paths…");
                 return;
             };
             let mut entries: Vec<(String, PathBuf, bool)> = std::fs::read_dir(&mods_dir)

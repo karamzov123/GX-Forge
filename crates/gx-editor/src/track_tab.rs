@@ -727,6 +727,8 @@ pub struct TrackTab {
     paths: crate::paths::Paths,
     /// Ask the app to open that window: something in it is missing.
     pub(super) wants_paths: bool,
+    /// Where finished mods go (File → Paths…), as the Export window last saw it.
+    pub(super) mods_dir: Option<PathBuf>,
     /// Last successful build's `(doc_revision, slot, report)` for exact GC capability meters.
     last_build_report: Option<(u64, u8, gx_project::BuildReport)>,
     /// Build & Test's controller (remembered in egui's persisted memory).
@@ -1042,6 +1044,7 @@ impl TrackTab {
             test_target: crate::dolphin::TestTarget::Pc,
             paths: Default::default(),
             wants_paths: false,
+            mods_dir: None,
             last_build_report: None,
             controls: crate::dolphin::Controls::Keyboard,
             controls_loaded: false,
@@ -5266,6 +5269,7 @@ mod tests {
             test_target: crate::dolphin::TestTarget::Pc,
             paths: Default::default(),
             wants_paths: false,
+            mods_dir: None,
             last_build_report: None,
             controls: crate::dolphin::Controls::Adapter,
             controls_loaded: false,

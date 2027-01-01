@@ -409,7 +409,7 @@ fn kill_group(child: &mut Child) {
 }
 
 /// Format [`crate::direct::Start`] for FZGX-Native's `FZGX_START` environment
-/// variable (`stage:mode:racers:machine`, and `:laps` if they are not 3; games up to 0.2.4 take no notice of the
+/// variable (`stage:mode:racers:machine`, and `:laps` if they are not 3; games up to 0.2.8 take no notice of the
 /// laps and race 3).
 pub fn pc_start_env(start: crate::direct::Start) -> String {
     let (mode, racers) = match start.race {

@@ -270,7 +270,7 @@ and on cylinders; nothing on raised roads and half pipes).
 
 **One goal is 1 lap.** In the game choose Practice or VS Battle and set the laps
 to 1: the Grand Prix and Time Attack always want 3, and would never end. Build &
-Test sets 1 lap by itself; FZGX-Native up to 0.2.4 cannot, so choose **Menus** as
+Test sets 1 lap by itself; FZGX-Native up to 0.2.8 cannot, so choose **Menus** as
 its start there and set the laps yourself. Three goals fit every mode. The other racers stay on the lap: none
 of them takes a way out.
 

@@ -344,8 +344,9 @@ impl Editor {
             }
             start_page::StartAction::BuildGrandPrixMod { name, assignments, bgm } => {
                 let iso = PathBuf::from(&self.iso_path);
+                let mods = paths::mods_dir(context);
                 self.start_page.gp_build_rx = Some(jobs::start(move || {
-                    let mods = gx_project::fzgx_pc_mods_dir().ok_or("Could not find FZGX-Native's mods folder (HOME / APPDATA unset)")?;
+                    let mods = mods.ok_or("Choose a mods folder in File → Paths…")?;
                     grand_prix::install_mod(&mods, &name, &assignments, &bgm, &iso)
                 }));
                 self.start_page.gp_status = None;

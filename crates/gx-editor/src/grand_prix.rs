@@ -6,7 +6,7 @@ use gx_track::CourseSlot;
 use std::path::{Path, PathBuf};
 
 /// The file that marks a mod folder as made here.
-const MARK: &str = ".gx-forge";
+pub const MARK: &str = ".gx-forge";
 
 /// The track folder for each course slot.
 pub type Assignments = Vec<(u8, PathBuf)>;
@@ -29,14 +29,25 @@ fn folder_name(name: &str) -> Result<String, String> {
     if clean.is_empty() { Err("Give the mod a name first".into()) } else { Ok(clean) }
 }
 
+/// The folder of the mod `name` in `mods`. One that is switched off (a dot
+/// before its name) is switched on, or the mod would be there twice.
+pub fn place_for(mods: &Path, name: &str) -> PathBuf {
+    let (on, off) = (mods.join(name), mods.join(format!(".{name}")));
+    if off.join(MARK).is_file() && !on.exists() {
+        let _ = std::fs::rename(&off, &on);
+    }
+    on
+}
+
 /// Install the tracks (and `.adx` music) as the mod `name` in `mods`. A mod
 /// of that name made here is replaced once the new one is whole; another
 /// one is the player's and is refused.
 pub fn install_mod(mods: &Path, name: &str, tracks: &Assignments, music: &[(u8, PathBuf)], iso: &Path) -> Result<String, String> {
-    let out = mods.join(folder_name(name)?);
+    let name = folder_name(name)?;
     if tracks.is_empty() && music.is_empty() {
         return Err("Give at least one course a track first".into());
     }
+    let out = place_for(mods, &name);
     replace::replace_folder(&out, MARK, |dir| {
         for (slot, folder) in tracks {
             let (course, workspace, layout) = track(*slot, folder)?;
@@ -83,6 +94,18 @@ pub fn export_iso(out: &Path, tracks: &Assignments, iso: &Path) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mod_that_is_off_is_switched_on_when_it_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let off = dir.path().join(".Cup");
+        std::fs::create_dir(&off).unwrap();
+        assert_eq!(place_for(dir.path(), "Cup"), dir.path().join("Cup"));
+        assert!(off.is_dir(), "somebody else's stays as it is");
+        std::fs::write(off.join(MARK), "").unwrap();
+        place_for(dir.path(), "Cup");
+        assert!(!off.exists() && dir.path().join("Cup").is_dir());
+    }
 
     #[test]
     fn the_source_disc_and_an_older_export_survive() {

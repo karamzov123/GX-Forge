@@ -293,7 +293,7 @@ fn a_track_is_exported_in_one_of_three_forms() {
     tab.run_command("file.export_pack").unwrap();
     frame(&ctx, &mut tab, vec![]);
     let text = frame_text(&ctx, &mut tab, vec![]);
-    assert!(text.contains("Course pack to share") && text.contains("Folder for FZGX-Native") && text.contains("Disc image"), "{text}");
+    assert!(text.contains("Course pack to share") && text.contains("Mod for FZGX-Native") && text.contains("Disc image"), "{text}");
     assert!(!text.to_lowercase().contains("map set"), "{text}");
 }
 
@@ -459,4 +459,27 @@ fn a_click_on_a_note_over_the_view_goes_to_the_view() {
         // (Nothing is there: with a tool in hand it says so, else nothing is selected.)
         assert!(if in_hand { !tab.status.is_empty() } else { tab.doc.selection().is_none() }, "in hand: {in_hand}, {}", tab.status);
     }
+}
+
+#[test]
+fn an_exported_mod_goes_to_the_mods_folder_and_over_no_other_mod() {
+    let Some(iso) = std::env::var_os("GX_RETAIL_ISO").map(PathBuf::from) else { return };
+    let (_, mut tab) = ready(layout());
+    let dir = tempfile::tempdir().unwrap();
+    let mods = dir.path().join("mods");
+    tab.workspace = TrackWorkspace::create(&iso, &dir.path().join("track"), &tab.doc.layout).unwrap();
+    tab.retail_iso = iso;
+    tab.mods_dir = Some(mods.clone());
+    tab.pack_export.form = export_ui::Form::NativeFolder;
+    let export = |tab: &mut TrackTab| {
+        tab.start_export(mods.join("Mine"));
+        tab.pack_export.rx.take().unwrap().recv().unwrap()
+    };
+    let done = export(&mut tab).unwrap();
+    assert!(done.path == mods.join("Mine") && done.path.join("mapset.json").is_file() && done.path.join("stage").is_dir());
+    std::fs::rename(mods.join("Mine"), mods.join(".Mine")).unwrap();
+    export(&mut tab).unwrap();
+    assert_eq!(std::fs::read_dir(&mods).unwrap().count(), 1, "one that was off is not there twice");
+    std::fs::remove_file(mods.join("Mine").join(".gx-forge")).unwrap();
+    assert!(export(&mut tab).is_err(), "another's mod stays");
 }

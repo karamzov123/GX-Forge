@@ -209,7 +209,7 @@ forms:
 | Form | What it is |
 |---|---|
 | **Course pack to share** (`.fzcourse`) | Small, and holds nothing of the game: the only form to give to others. [Course packs](course-packs.md) |
-| **Folder for FZGX-Native** | goes into the native game's `mods` folder |
+| **Mod for FZGX-Native** | goes into your mods folder (**File → Paths…**; the game's own unless you choose another) and is in the game from its next start on. **Elsewhere…** asks for a folder |
 | **Disc image** (`.iso`) | the whole game (1.46 GB) with your track in its slot, for Dolphin or a GameCube |
 
 For a pack and a disc image the window shows how the track stands against the
@@ -228,7 +228,8 @@ open track is closed, nothing is lost).
   from one; *Open a pack…* takes one from anywhere.
 - **Grand Prix Mods**: put your tracks in the places of several courses, with
   music if you like, and install them as one mod for FZGX-Native or as one disc
-  image. Installed mods are switched on and off below.
+  image. Installed mods are switched on and off below, or on the page Mods of the
+  game's own settings: both show the same.
 - **Machines**: the machines' values and how they compare.
 
 ## Messages

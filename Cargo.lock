@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "gx-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1568,7 +1568,7 @@ dependencies = [
 
 [[package]]
 name = "gx-editor"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "gx-formats",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "gx-formats"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "png",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "gx-project"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gx-formats",
  "gx-track",
@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "gx-test"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gx-formats",
  "serde",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "gx-track"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gx-formats",
  "serde",

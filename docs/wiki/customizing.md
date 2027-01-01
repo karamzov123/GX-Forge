@@ -183,6 +183,7 @@ track's folder and your Places are listed.
 |---|---|---|
 | `GX_SETTINGS` | the settings file | `~/.config/gx-forge/settings.json`; on Windows `%APPDATA%\gx-forge\settings.json` |
 | `GX_PC_BIN` | the FZGX-Native game | looked for |
+| `GX_MODS` | the folder for finished mods | the game's own |
 | `GX_DOLPHIN` | the Dolphin program | looked for |
 | `GX_DOLPHIN_PROFILE` | the Dolphin user folder for the GC adapter choice (and the base of the keyboard profile) | none |
 | `GX_DOLPHIN_ARGS` | extra Dolphin arguments | none |

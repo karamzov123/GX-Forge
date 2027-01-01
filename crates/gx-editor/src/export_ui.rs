@@ -28,7 +28,7 @@ impl Form {
     fn label(self) -> &'static str {
         match self {
             Form::Pack => "Course pack to share (.fzcourse)",
-            Form::NativeFolder => "Folder for FZGX-Native",
+            Form::NativeFolder => "Mod for FZGX-Native",
             Form::Iso => "Disc image for Dolphin or a GameCube (.iso)",
         }
     }
@@ -36,7 +36,7 @@ impl Form {
     fn about(self) -> &'static str {
         match self {
             Form::Pack => "Small, and holds nothing of the game: each player's editor makes the course from their own disc.",
-            Form::NativeFolder => "Goes into the native game's mods folder. For yourself: it holds files made from your disc.",
+            Form::NativeFolder => "Goes into your mods folder; the game's settings have a page to switch it on and off. For yourself: it holds files made from your disc.",
             Form::Iso => "The whole game, 1.46 GB, with your track in its slot. For yourself: it is your disc.",
         }
     }
@@ -149,6 +149,7 @@ impl TrackTab {
         );
         let slot = self.slot;
         let form = self.pack_export.form;
+        let in_mods = form == Form::NativeFolder && path.parent() == self.mods_dir.as_deref();
         let info = gx_project::pack::PackInfo {
             name: self.pack_export.name.clone(),
             author: self.pack_export.author.clone(),
@@ -166,15 +167,23 @@ impl TrackTab {
                 };
                 match form {
                     Form::NativeFolder => {
-                        let built = workspace
-                            .export_pc_map_set(&layout, slot, &iso, &visuals, &info, &path)
-                            .map_err(|e| e.to_string())?;
+                        let write = |dir: &std::path::Path| workspace.export_pc_map_set(&layout, slot, &iso, &visuals, &info, dir).map_err(|e| e.to_string());
+                        let built = if in_mods {
+                            if let (Some(mods), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+                                std::fs::create_dir_all(mods).map_err(|e| format!("{}: {e}", mods.display()))?;
+                                crate::grand_prix::place_for(mods, name);
+                            }
+                            // Another's mod of this name is not written over.
+                            gx_project::replace::replace_folder(&path, crate::grand_prix::MARK, write)?
+                        } else {
+                            write(&path)?
+                        };
                         Ok(Exported {
-                            path: built.dir.clone(),
+                            path,
                             summary: format!("Folder written ({} files)", built.files.len()),
                             detail: format!(
-                                "Put the folder {} into FZGX-Native's mods folder. It holds files made from your disc: to share the track, export a course pack",
-                                built.dir.display()
+                                "{}. It holds files made from your disc: to share the track, export a course pack",
+                                if in_mods { "The game uses it from its next start on" } else { "Put the folder into FZGX-Native's mods folder" }
                             ),
                         })
                     }
@@ -236,6 +245,9 @@ impl TrackTab {
         }
         let mut open = true;
         let mut go = false;
+        let mut elsewhere = false;
+        self.mods_dir = crate::paths::mods_dir(ctx);
+        let into_mods = self.mods_dir.clone().filter(|_| self.pack_export.form == Form::NativeFolder);
         let gc_caps = (self.pack_export.form != Form::NativeFolder).then(|| self.gc_capabilities());
 
         crate::kit::dialog(ctx, "Export", &mut open)
@@ -314,11 +326,17 @@ impl TrackTab {
                     {
                         go = true;
                     }
+                    if into_mods.is_some() && ui.add_enabled(!busy, egui::Button::new("Elsewhere…")).on_hover_text("Choose a folder for this export").clicked() {
+                        (go, elsewhere) = (true, true);
+                    }
                     if busy {
                         ui.spinner();
                         ui.weak("exporting…");
                     }
                 });
+                if let Some(mods) = &into_mods {
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Into {} (File → Paths… changes it)", mods.display())).weak()).wrap());
+                }
 
                 match &self.pack_export.last {
                     Some(Ok(result)) => {
@@ -340,6 +358,11 @@ impl TrackTab {
                 if s.is_empty() { format!("course-{:02}", self.slot) } else { s }
             };
             let form = self.pack_export.form;
+            if let Some(mods) = into_mods.filter(|_| !elsewhere) {
+                self.start_export(mods.join(stem));
+                self.pack_export.open = open;
+                return;
+            }
             self.ask_for_file(move || {
                 let picked = match form {
                     Form::NativeFolder => rfd::FileDialog::new().set_title("Where to put the track's folder").pick_folder().map(|dir| dir.join(&stem)),
